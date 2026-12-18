@@ -235,6 +235,26 @@ describe("the rows as published", () => {
     expect(requestsOf("/api/feeds/acme-post/instruments")).toHaveLength(0);
   });
 
+  it("paged, keep their cursor with the feed and day it came from, even once a newer day arrives", async () => {
+    answers["/api/feeds/acme-post/rows"] = ROWS;
+    const router = await mount("/?tab=rows");
+    await until(() => expect(container.textContent).toContain("Next"));
+    await click("Next");
+    await until(() => expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(2));
+    const saved = new URLSearchParams(router.state.location.search);
+    expect([saved.get("feed"), saved.get("day"), saved.get("page")]).toEqual(["acme-post", DAY, "page-2"]);
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    requests = [];
+    const newer = { ...FEEDS[0].days[0], day: "2026-01-06" };
+    answers["/api/feeds"] = [{ ...FEEDS[0], days: [newer, ...FEEDS[0].days] }];
+    await mount(`/?${saved}`);
+    await until(() => expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(1));
+    const [again] = requestsOf("/api/feeds/acme-post/rows");
+    expect([again.query.get("day"), again.query.get("cursor")]).toEqual([DAY, "page-2"]);
+  });
+
   it("are no longer asked for once their tab is left, and nothing replaces them", async () => {
     await open("/?tab=rows");
     const rows = requestOf("/api/feeds/acme-post/rows");

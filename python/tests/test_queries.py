@@ -147,6 +147,8 @@ def test_a_cursor_comes_back_as_it_was_handed_out():
         b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f",2147483648]}',
         b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f"]}',
         b'{"b":false,"k":["yesterday","f",1]}',
+        b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f\\u0000",1]}',  # no text column holds a NUL
+        b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f\\ud800",1]}',  # a lone surrogate is not UTF-8
     ],
 )
 def test_anything_but_a_cursor_is_refused(body):

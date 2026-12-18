@@ -357,6 +357,15 @@ def cursor_token(c: Cursor) -> str:
     return urlsafe_b64encode(body).rstrip(b"=").decode()
 
 
+def _text_param(s: str) -> bool:
+    """Whether PostgreSQL can take `s` as text: UTF-8 without a NUL (a lone surrogate is not)."""
+    try:
+        s.encode()
+    except UnicodeEncodeError:
+        return False
+    return "\x00" not in s
+
+
 def parse_cursor(token: str) -> Cursor:
     """A token from cursor_token. Raises ValueError for anything else: it is read from a URL."""
     try:
@@ -375,6 +384,7 @@ def parse_cursor(token: str) -> Cursor:
         and len(key) == 3
         and isinstance(key[0], str)
         and isinstance(key[1], str)
+        and _text_param(key[1])
         and type(key[2]) is int
         and 0 <= key[2] <= _LINE_MAX
     ):

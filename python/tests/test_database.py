@@ -494,6 +494,12 @@ def test_a_deep_page_is_read_from_the_index_not_by_counting_rows(conn, store):
             cursor,
             chunks,
         )
+        # The cursor bounds the index scan, so the scan starts at the page; as a filter after the
+        # scan it would read every row before the page first.
+        if cursor is not None and cursor.key is not None:
+            bound = f"(ROW(ts, file, line) {'<' if cursor.before else '>'} ROW("
+            assert all(bound in n.get("Index Cond", "") for n in chunks), (cursor, chunks)
+            assert not any("ROW(ts" in n.get("Filter", "") for n in chunks), (cursor, chunks)
         assert not [n for n in nodes if "Sort" in n["Node Type"] and n.get("Plan Rows", 0) > 201], cursor
     for cursor in (None, queries.Cursor(False, deep)):
         nodes = plan_of(conn, pre, "ZZ0000000005", cursor)

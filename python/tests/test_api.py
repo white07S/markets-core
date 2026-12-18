@@ -100,7 +100,9 @@ def test_rows_are_paged_by_the_cursor_of_an_earlier_answer(monkeypatch):
     assert c.get("/api/feeds/lse-pre/rows?day=2026-01-05").status_code == 200
     assert c.get(f"/api/feeds/lse-pre/rows?day=2026-01-05&cursor={token}").status_code == 200
     assert seen == [None, queries.Cursor(False, key)]
-    for bad in ("3", "x" * 1025, queries.cursor_token(queries.Cursor(False, None))):
+    # A file name the database could not take as a parameter is refused here, not failed on there.
+    odd = [queries.cursor_token(queries.Cursor(False, key._replace(file=f))) for f in ("a\x00b", "a\ud800b")]
+    for bad in ("3", "x" * 1025, queries.cursor_token(queries.Cursor(False, None)), *odd):
         assert c.get(f"/api/feeds/lse-pre/rows?day=2026-01-05&cursor={bad}").status_code == 422
     assert len(seen) == 2
 
