@@ -2,7 +2,7 @@
 # errors, the tests (doc-tests included), and no tracked build output. The toolchain is the one
 # rust/rust-toolchain.toml names. The Python package (python/) is formatted, linted and tested,
 # its database tests against TimescaleDB in a service container; the explorer (web/) is
-# type-checked and built.
+# type-checked and built; the reference-data SQL and its tests run on PostgreSQL 17.
 name: ci
 
 on:
@@ -90,6 +90,44 @@ jobs:
         run: npx vitest run
       - name: vite build
         run: npx vite build
+
+  # The reference-data schema (sql/reference_data.sql) on PostgreSQL 17: applied next to the
+  # main schema, applied twice (it must be re-runnable), then the worked rows and the as-of tests
+  # (sql/tests/reference_data_test.sql), which fail on any broken assertion.
+  sql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Server version
+        run: psql -X -Atc 'SELECT version()'
+      - name: The main schema
+        run: psql -X -q -v ON_ERROR_STOP=1 -f sql/schema.sql
+      - name: The reference-data schema, twice
+        run: |
+          psql -X -q -v ON_ERROR_STOP=1 -f sql/reference_data.sql
+          psql -X -q -v ON_ERROR_STOP=1 -f sql/reference_data.sql
+      - name: The worked rows
+        run: psql -X -q -v ON_ERROR_STOP=1 -f sql/reference_data_examples.sql
+      - name: The as-of tests
+        run: psql -X -q -v ON_ERROR_STOP=1 -f sql/tests/reference_data_test.sql
 
   no-build-output:
     runs-on: ubuntu-24.04

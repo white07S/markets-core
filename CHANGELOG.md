@@ -21,6 +21,15 @@ no stable API: a minor version may change any public item, and the entry says ho
   the prototype are no longer read; the README's Configuration table lists every option, and
   `examples/minimal.toml` and `examples/full.toml` are starting points.
 
+- The reference-data model (`docs/REFERENCE_DATA.md`): legal entities, instruments, venues,
+  listings and series with dated identifiers, two clocks and a resolution record for every link;
+  its tables in `sql/reference_data.sql` (schema `ref`, PostgreSQL 17), with database guards,
+  checked at commit, for append-only history, evidence, decision times, series links that agree
+  with the feed's key, its ISIN's assignments and their listing's periods, feed conventions, and
+  what a model may not decide; anything derived from a model's decision is published as a
+  model's; concurrent writers are serialised per listing and per ISIN. Worked rows and as-of
+  tests run in CI, on their own and next to the main schema from the Python suite.
+
 - The working prototype: a Python package (`python/`, `markets_core`) with the collector
   (`markets-collect`) for the eight LSEG DMD feeds, the HTTP API that also serves the explorer
   (`markets-api`) and the schema step (`markets-migrate`, `sql/schema.sql`); the explorer
