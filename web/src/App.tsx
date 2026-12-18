@@ -271,11 +271,9 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
   const summary = useSummary(scope);
   const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
   const instruments = useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page });
-  const rows = useRows(scope, null, null, view.tab === "rows" ? view.page : 0);
   // A trades instrument is opened in one currency: "" for trades that state none.
   const currency = feed.kind === "post" && view.isin ? (view.ccy ?? "") : null;
   const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
-  const glossary = useGlossary();
   const [typed, setTyped] = useState(view.q);
   const gaps = useMemo(() => gapSpans(day.day, coverage?.gaps ?? []), [day.day, coverage]);
   const span = useMemo(
@@ -287,7 +285,6 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
 
   const shownInstruments = outcome(instruments);
-  const shownRows = outcome(rows);
   const selected = shownInstruments.state === "ready" ? shownInstruments.data.items.find((i) => rowKey(i) === selectedKey) : undefined;
 
   return (
@@ -360,21 +357,8 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
           ) : (
             <Empty>Loading instruments…</Empty>
           )
-        ) : shownRows.state === "error" ? (
-          <Empty>Could not load rows: {shownRows.message}</Empty>
-        ) : shownRows.state === "ready" ? (
-          <>
-            <RawTable data={shownRows.data} glossary={glossary.data} />
-            <Pager
-              page={view.page}
-              total={shownRows.data.total}
-              size={200}
-              maxOffset={MAX_ROWS_OFFSET}
-              onPage={(p) => view.set({ page: String(p) })}
-            />
-          </>
         ) : (
-          <Empty>Loading rows…</Empty>
+          <RowsView scope={scope} page={view.page} onPage={(p) => view.set({ page: String(p) })} />
         )}
       </Card>
       <InstrumentPanel
@@ -388,6 +372,20 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
         onInterval={(iv) => view.set({ iv })}
         onClose={() => view.set({ isin: null, ccy: null })}
       />
+    </>
+  );
+}
+
+/** The feed's rows as published, one page; asked for only while this tab is shown. */
+function RowsView({ scope, page, onPage }: { scope: Scope; page: number; onPage: (page: number) => void }) {
+  const rows = outcome(useRows(scope, null, null, page));
+  const glossary = useGlossary();
+  if (rows.state === "error") return <Empty>Could not load rows: {rows.message}</Empty>;
+  if (rows.state === "loading") return <Empty>Loading rows…</Empty>;
+  return (
+    <>
+      <RawTable data={rows.data} glossary={glossary.data} />
+      <Pager page={page} total={rows.data.total} size={200} maxOffset={MAX_ROWS_OFFSET} onPage={onPage} />
     </>
   );
 }

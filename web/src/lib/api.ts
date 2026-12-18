@@ -72,8 +72,13 @@ export type Glossary = { flags: Record<string, string>; mics: Record<string, str
 /** One feed, one UTC day, and a window in it ("HH:MM", both optional: the whole day). */
 export type Scope = { feed: string; day: string; start: string; end: string };
 
-async function get<T>(path: string): Promise<T> {
-  const response = await fetch(`/api${path}`);
+/**
+ * A GET of the API. React Query's `signal` aborts it once no view on screen needs the answer any
+ * more (its panel closed, its tab left, its page or window changed), so a slow request does not
+ * keep running unseen.
+ */
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(`/api${path}`, { signal });
   if (!response.ok) throw new Error(`${response.status} ${(await response.text()).slice(0, 200)}`);
   return response.json() as Promise<T>;
 }
@@ -96,12 +101,12 @@ export const MAX_ROWS_OFFSET = 20_000;
 // The data of a day still being taken in changes each minute; a past day's does not.
 const live = (day: string) => (day === new Date().toISOString().slice(0, 10) ? 60_000 : false);
 
-export const useFeeds = () => useQuery({ queryKey: ["feeds"], queryFn: () => get<Feed[]>("/feeds"), refetchInterval: 60_000 });
+export const useFeeds = () => useQuery({ queryKey: ["feeds"], queryFn: ({ signal }) => get<Feed[]>("/feeds", signal), refetchInterval: 60_000 });
 
 export const useSummary = (s: Scope) =>
   useQuery({
     queryKey: ["summary", s],
-    queryFn: () => get<Summary>(`/feeds/${s.feed}/summary?${params(s)}`),
+    queryFn: ({ signal }) => get<Summary>(`/feeds/${s.feed}/summary?${params(s)}`, signal),
     enabled: !!s.day,
     refetchInterval: live(s.day),
   });
@@ -115,7 +120,7 @@ export const coverageKey = (feed: string, day: Day) => ["coverage", feed, day.da
 export const useCoverage = (feed: string, day: Day) =>
   useQuery({
     queryKey: coverageKey(feed, day),
-    queryFn: () => get<Coverage>(`/feeds/${feed}/coverage?day=${day.day}`),
+    queryFn: ({ signal }) => get<Coverage>(`/feeds/${feed}/coverage?day=${day.day}`, signal),
     enabled: !!day.day,
     refetchInterval: live(day.day),
   });
@@ -126,8 +131,8 @@ export const PAGE = 100;
 export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) =>
   useQuery({
     queryKey: ["instruments", s, p.q, { sort: p.sort, desc: p.desc, page: p.page }],
-    queryFn: () =>
-      get<Page<T>>(`/feeds/${s.feed}/instruments?${params(s, { q: p.q, sort: p.sort, desc: p.desc, limit: PAGE, offset: p.page * PAGE })}`),
+    queryFn: ({ signal }) =>
+      get<Page<T>>(`/feeds/${s.feed}/instruments?${params(s, { q: p.q, sort: p.sort, desc: p.desc, limit: PAGE, offset: p.page * PAGE })}`, signal),
     enabled: !!s.day,
     refetchInterval: live(s.day),
     // The previous page or sort may stand in while the next loads; a new feed, day, window or
@@ -139,8 +144,8 @@ export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) =>
 export const useRows = (s: Scope, isin: string | null, currency: string | null, page: number, size = 200) =>
   useQuery({
     queryKey: ["rows", s, isin, currency, size, page],
-    queryFn: () =>
-      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, offset: page * size }), currency)}`),
+    queryFn: ({ signal }) =>
+      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, offset: page * size }), currency)}`, signal),
     enabled: !!s.day,
     placeholderData: (previous, query) => (sameView(query?.queryKey, ["rows", s, isin, currency, size], 5) ? previous : undefined),
   });
@@ -149,9 +154,9 @@ export const useRows = (s: Scope, isin: string | null, currency: string | null, 
 export const useCandles = (s: Scope, isin: string | null, currency: string | null, interval: string) =>
   useQuery({
     queryKey: ["candles", s, isin, currency, interval],
-    queryFn: () => get<Candle[]>(`/feeds/${s.feed}/candles?${withCurrency(params(s, { isin, interval }), currency)}`),
+    queryFn: ({ signal }) => get<Candle[]>(`/feeds/${s.feed}/candles?${withCurrency(params(s, { isin, interval }), currency)}`, signal),
     enabled: !!s.day && !!isin,
     refetchInterval: live(s.day),
   });
 
-export const useGlossary = () => useQuery({ queryKey: ["glossary"], queryFn: () => get<Glossary>("/glossary"), staleTime: Infinity });
+export const useGlossary = () => useQuery({ queryKey: ["glossary"], queryFn: ({ signal }) => get<Glossary>("/glossary", signal), staleTime: Infinity });

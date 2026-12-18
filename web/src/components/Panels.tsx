@@ -42,16 +42,7 @@ function Side({ open, onClose, title, sub, children }: { open: boolean; onClose:
   );
 }
 
-export function InstrumentPanel({
-  feed,
-  scope,
-  isin,
-  currency,
-  row,
-  interval,
-  onInterval,
-  onClose,
-}: {
+type InstrumentProps = {
   feed: Feed;
   scope: Scope;
   isin: string | null;
@@ -61,19 +52,32 @@ export function InstrumentPanel({
   interval: string;
   onInterval: (interval: string) => void;
   onClose: () => void;
-}) {
-  const candles = useCandles(scope, isin, currency, interval);
-  const [page, setPage] = useState(0);
-  const rows = useRows(scope, isin, currency, page, 100);
-  const glossary = useGlossary();
-  const shownCandles = outcome(candles);
-  const shownRows = outcome(rows);
+};
+
+/** The panel of one instrument; it asks for its prices and rows only while it is open. */
+export function InstrumentPanel(props: InstrumentProps) {
+  const { feed, isin, currency, row, onClose } = props;
   const title = row?.name ?? isin ?? "";
   const shownCurrency = currency === null ? null : currency || "no currency stated";
   const sub = [row?.name ? isin : null, row?.ticker, row?.security_type, shownCurrency, feed.title].filter(Boolean).join(" · ");
 
   return (
     <Side open={!!isin} onClose={onClose} title={title} sub={sub}>
+      {isin && <InstrumentDetail {...props} isin={isin} />}
+    </Side>
+  );
+}
+
+function InstrumentDetail({ feed, scope, isin, currency, row, interval, onInterval }: InstrumentProps & { isin: string }) {
+  const candles = useCandles(scope, isin, currency, interval);
+  const [page, setPage] = useState(0);
+  const rows = useRows(scope, isin, currency, page, 100);
+  const glossary = useGlossary();
+  const shownCandles = outcome(candles);
+  const shownRows = outcome(rows);
+
+  return (
+    <>
       {row && (
         <div className="grid grid-cols-2 gap-(--block-gap) border-b border-rule px-(--page-pad) py-4 sm:grid-cols-4">
           {"updates" in row ? (
@@ -119,49 +123,55 @@ export function InstrumentPanel({
       ) : (
         <Empty>Loading rows…</Empty>
       )}
-    </Side>
+    </>
   );
 }
 
 export function GuidePanel({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const glossary = useGlossary();
-  const g = glossary.data;
   return (
     <Side open={open} onClose={onClose} title="Reading the data" sub="LSEG Delayed Market Data (DMD)">
-      <div className="space-y-6 px-(--page-pad) py-5 text-sm text-ink">
-        <section>
-          <h3 className="mb-2 text-base font-semibold">What these files are</h3>
-          <ul className="list-disc space-y-1.5 pl-5 text-muted">{g?.notes.map((n) => <li key={n}>{n}</li>)}</ul>
-          <p className="mt-3 text-xs text-muted">
-            Source:{" "}
-            <a className="text-accent underline-offset-2 hover:underline" href="https://dmd.lseg.com/dmd" target="_blank" rel="noreferrer">
-              dmd.lseg.com
-            </a>{" "}
-            and its{" "}
-            <a
-              className="text-accent underline-offset-2 hover:underline"
-              href="https://dmd.lseg.com/assets/delayed-market-data-notes.pdf"
-              target="_blank"
-              rel="noreferrer"
-            >
-              notes on interpretation
-            </a>
-            .
-          </p>
-        </section>
-        <section>
-          <h3 className="mb-2 text-base font-semibold">Trade flags (MiFID II)</h3>
-          <p className="mb-3 text-xs text-muted">
-            Each trade carries a comma-separated list with a fixed place per flag. Codes not listed here are in LSEG's GTP specification.
-          </p>
-          <Definitions entries={g?.flags} />
-        </section>
-        <section>
-          <h3 className="mb-2 text-base font-semibold">Venue codes</h3>
-          <Definitions entries={g?.mics} />
-        </section>
-      </div>
+      {open && <Guide />}
     </Side>
+  );
+}
+
+/** The guide's text; the glossary is asked for when the guide is first opened. */
+function Guide() {
+  const g = useGlossary().data;
+  return (
+    <div className="space-y-6 px-(--page-pad) py-5 text-sm text-ink">
+      <section>
+        <h3 className="mb-2 text-base font-semibold">What these files are</h3>
+        <ul className="list-disc space-y-1.5 pl-5 text-muted">{g?.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+        <p className="mt-3 text-xs text-muted">
+          Source:{" "}
+          <a className="text-accent underline-offset-2 hover:underline" href="https://dmd.lseg.com/dmd" target="_blank" rel="noreferrer">
+            dmd.lseg.com
+          </a>{" "}
+          and its{" "}
+          <a
+            className="text-accent underline-offset-2 hover:underline"
+            href="https://dmd.lseg.com/assets/delayed-market-data-notes.pdf"
+            target="_blank"
+            rel="noreferrer"
+          >
+            notes on interpretation
+          </a>
+          .
+        </p>
+      </section>
+      <section>
+        <h3 className="mb-2 text-base font-semibold">Trade flags (MiFID II)</h3>
+        <p className="mb-3 text-xs text-muted">
+          Each trade carries a comma-separated list with a fixed place per flag. Codes not listed here are in LSEG's GTP specification.
+        </p>
+        <Definitions entries={g?.flags} />
+      </section>
+      <section>
+        <h3 className="mb-2 text-base font-semibold">Venue codes</h3>
+        <Definitions entries={g?.mics} />
+      </section>
+    </div>
   );
 }
 
