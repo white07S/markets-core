@@ -273,3 +273,26 @@ def test_an_ip_address_is_a_valid_host(tmp_path, host):
 def test_the_settings_name_their_secrets_for_the_logs_to_hide():
     assert load(EXAMPLES / "full.toml", SECRETS).secrets() == ["example-password", "example-key"]
     assert load(EXAMPLES / "minimal.toml", {}).secrets() == []
+
+
+# Second review: each case below was accepted before.
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["postgresql://", "postgresql:///", "postgresql://db.example.com", "host=db.example.com", "user=markets"],
+)
+def test_a_url_that_names_no_database_is_refused(tmp_path, url):
+    with pytest.raises(SettingsError, match="database.url: names no database"):
+        load(write(tmp_path, f'[database]\nurl = "{url}"\n'), {})
+
+
+@pytest.mark.parametrize("agent", ["Café/1.0", " agent/1.0", "agent/1.0 ", "agent/1.0\u00a0x"])
+def test_a_user_agent_that_cannot_be_sent_as_a_header_is_refused(tmp_path, agent):
+    with pytest.raises(SettingsError, match="collector.user_agent"):
+        load(write(tmp_path, DB + f'[collector]\nuser_agent = "{agent}"\n'), {})
+
+
+def test_a_path_under_an_unknown_user_is_refused_naming_the_key(tmp_path):
+    with pytest.raises(SettingsError, match="originals.dir"):
+        load(write(tmp_path, DB + '[originals]\ndir = "~no-such-user-here/originals"\n'), {})

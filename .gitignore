@@ -11,4 +11,4 @@ node_modules/
 # Original feed files kept by a local run (originals.dir's default).
 originals/
 # A local configuration (examples/ has the shared ones).
-/markets.toml
+markets.toml
