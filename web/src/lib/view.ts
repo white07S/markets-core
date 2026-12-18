@@ -20,6 +20,13 @@ export const shownIndex = (active: number | null, length: number) =>
   active !== null && active >= 0 && active < length ? active : length - 1;
 
 /**
+ * The points a chart labels under its axis: the first, the last and those a third and two thirds
+ * along, each once. A series of fewer than four points labels each of its points.
+ */
+export const tickIndices = (length: number) =>
+  length === 0 ? [] : [...new Set([0, 1 / 3, 2 / 3, 1].map((part) => Math.round(part * (length - 1))))];
+
+/**
  * Pages a pager offers: enough for `total` rows, but none whose offset the API would refuse
  * (`maxOffset`, when the endpoint has one).
  */
@@ -122,10 +129,13 @@ export function coverageNote(c: { expected: number; empty: number; missing: numb
   return parts.join(" · ");
 }
 
-/** What to show for a query: its error first, even over an earlier result, then its data. */
-export type Outcome<T> = { state: "error"; message: string } | { state: "loading" } | { state: "ready"; data: T };
+/**
+ * What to show for a query: its error first, even over an earlier result, then its data. Data
+ * that stands in for a newer answer still loading (a placeholder) is `refreshing`.
+ */
+export type Outcome<T> = { state: "error"; message: string } | { state: "loading" } | { state: "ready"; data: T; refreshing: boolean };
 
-export function outcome<T>(query: { isError: boolean; error: Error | null; data: T | undefined }): Outcome<T> {
+export function outcome<T>(query: { isError: boolean; error: Error | null; data: T | undefined; isPlaceholderData: boolean }): Outcome<T> {
   if (query.isError) return { state: "error", message: query.error?.message ?? "request failed" };
-  return query.data === undefined ? { state: "loading" } : { state: "ready", data: query.data };
+  return query.data === undefined ? { state: "loading" } : { state: "ready", data: query.data, refreshing: query.isPlaceholderData };
 }

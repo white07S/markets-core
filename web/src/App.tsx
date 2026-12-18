@@ -10,6 +10,7 @@ import { Card, Empty, Pager, Segmented, Stat } from "./components/ui";
 import {
   MAX_ROWS_OFFSET,
   PAGE,
+  edition,
   useFeeds,
   useGlossary,
   useInstruments,
@@ -151,7 +152,7 @@ export function App() {
 
 function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const day = feed.days.find((d) => d.day === view.day) ?? feed.days[0];
-  const scope: Scope = { feed: feed.id, day: day.day, start: view.start, end: view.end };
+  const scope: Scope = { feed: feed.id, day: day.day, edition: edition(day), start: view.start, end: view.end };
   const group = market(feed);
   // An error wins over an earlier answer: gaps from a failed refresh would look current.
   const coverage = outcome(useCoverage(feed.id, day));
@@ -264,6 +265,7 @@ function CoverageNote({ coverage }: { coverage: Outcome<Coverage> }) {
     >
       {" · "}
       {coverageNote(c)}
+      {coverage.refreshing && <span className="text-faint"> (refreshing…)</span>}
     </span>
   );
 }

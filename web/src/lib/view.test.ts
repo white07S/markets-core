@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { chartDomain, coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, windowEnd } from "./view";
+import { chartDomain, coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, tickIndices, windowEnd } from "./view";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -70,14 +70,29 @@ describe("the end-time input", () => {
 
 describe("outcome", () => {
   it("shows a request's error even over an earlier result", () => {
-    expect(outcome({ isError: true, error: new Error("422 offset too deep"), data: { rows: [] } })).toEqual({
+    expect(outcome({ isError: true, error: new Error("422 offset too deep"), data: { rows: [] }, isPlaceholderData: false })).toEqual({
       state: "error",
       message: "422 offset too deep",
     });
   });
   it("shows loading until there is data, then the data", () => {
-    expect(outcome({ isError: false, error: null, data: undefined })).toEqual({ state: "loading" });
-    expect(outcome({ isError: false, error: null, data: 1 })).toEqual({ state: "ready", data: 1 });
+    expect(outcome({ isError: false, error: null, data: undefined, isPlaceholderData: false })).toEqual({ state: "loading" });
+    expect(outcome({ isError: false, error: null, data: 1, isPlaceholderData: false })).toEqual({ state: "ready", data: 1, refreshing: false });
+  });
+  it("marks an earlier answer standing in for the next as refreshing", () => {
+    expect(outcome({ isError: false, error: null, data: 1, isPlaceholderData: true })).toEqual({ state: "ready", data: 1, refreshing: true });
+  });
+});
+
+describe("tickIndices", () => {
+  it("labels each point of a short series once", () => {
+    expect(tickIndices(1)).toEqual([0]);
+    expect(tickIndices(2)).toEqual([0, 1]);
+    expect(tickIndices(3)).toEqual([0, 1, 2]);
+  });
+  it("labels the ends and two points between of a longer one", () => {
+    expect(tickIndices(10)).toEqual([0, 3, 6, 9]);
+    expect(tickIndices(0)).toEqual([]);
   });
 });
 

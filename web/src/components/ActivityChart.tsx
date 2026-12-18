@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 import { epoch } from "../lib/format";
-import { chartDomain, everyMinute, gapAreas, hhmm, missingAt, shownIndex, windowEnd, type GapSpan } from "../lib/view";
+import { chartDomain, everyMinute, gapAreas, hhmm, missingAt, shownIndex, tickIndices, windowEnd, type GapSpan } from "../lib/view";
 
 /**
  * One measure over the day: trades or quote updates per minute, in the theme's chart colour.
@@ -48,7 +48,7 @@ export function ActivityChart({
 
   const shown = data[shownIndex(active, data.length)];
   const areas = gapAreas(gaps, data[0].t, data[data.length - 1].t);
-  const ticks = [0, 1 / 3, 2 / 3, 1].map((part) => data[Math.round(part * (data.length - 1))].t);
+  const ticks = tickIndices(data.length).map((i) => data[i].t);
   const indexAt = (state: { activeTooltipIndex?: unknown }) => {
     const i = Number(state.activeTooltipIndex);
     return Number.isInteger(i) ? i : null;
@@ -135,8 +135,8 @@ export function ActivityChart({
         </ResponsiveContainer>
       </div>
       <div className="mt-1.5 flex justify-between font-mono text-[11px] text-faint">
-        {ticks.map((t, index) => (
-          <span key={`${t}-${index}`}>{hhmm(t)}</span>
+        {ticks.map((t) => (
+          <span key={t}>{hhmm(t)}</span>
         ))}
       </div>
     </div>

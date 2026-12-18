@@ -59,4 +59,18 @@ describe("ActivityChart", () => {
     expect(shown).not.toContain("Nothing taken in");
     expect(shown).toContain("no file");
   });
+
+  it("labels each minute of a short window once", () => {
+    const shown = text({
+      title: "Trades per minute",
+      points: [
+        { t: "2026-01-05T10:00:00Z", n: 1 },
+        { t: "2026-01-05T10:01:00Z", n: 2 },
+      ],
+      gaps: [],
+      span: { from: minute("10:00"), to: minute("10:01") },
+      onPick: pick,
+    });
+    expect(shown.match(/10:00/g)).toHaveLength(1);
+  });
 });

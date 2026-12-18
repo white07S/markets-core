@@ -22,6 +22,16 @@ no stable API: a minor version may change any public item, and the entry says ho
   for trades, their `CANC` and `AMND` flags. The series key no longer includes the price
   notation; `docs/DESIGN.md` section 3 describes the change.
 
+- `markets-migrate` stops a continuous aggregate's TimescaleDB jobs before rebuilding it, so a
+  refresh still running no longer fails the rebuild with "tuple concurrently deleted".
+
+- The explorer asks again for a day's summary, instruments, rows and candles when `/api/feeds`
+  reports another file count or session for it, so a backfilled day no longer shows its first
+  totals. While the new answer loads, the previous one stays visible; the coverage in the day's
+  header is marked "refreshing" instead of "checking coverage" each minute on the current day.
+
+- The activity chart labels each minute of a short window once.
+
 ## [0.1.0] - 2026-12-18
 
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,

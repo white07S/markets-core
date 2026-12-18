@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 
 import { sameView } from "./view";
 
@@ -69,8 +69,16 @@ export type Rows = { total: number; columns: string[]; rows: (string | null)[][]
 export type Candle = { t: string; open: number; high: number; low: number; close: number; volume: number | null };
 export type Glossary = { flags: Record<string, string>; mics: Record<string, string>; notes: string[] };
 
-/** One feed, one UTC day, and a window in it ("HH:MM", both optional: the whole day). */
-export type Scope = { feed: string; day: string; start: string; end: string };
+/**
+ * What /feeds last reported a day held: its file count and its session. A backfill changes it,
+ * and with it the key of every query about that day, so an answer read before the backfill is
+ * never kept as the current one.
+ */
+export type Edition = readonly [files: number, first: string | null, last: string | null];
+export const edition = (day: Day): Edition => [day.files, day.first, day.last];
+
+/** One feed, one UTC day as /feeds reported it, and a window in it ("HH:MM", both optional: the whole day). */
+export type Scope = { feed: string; day: string; edition: Edition; start: string; end: string };
 
 /**
  * A GET of the API. React Query's `signal` aborts it once no view on screen needs the answer any
@@ -103,57 +111,76 @@ const live = (day: string) => (day === new Date().toISOString().slice(0, 10) ? 6
 
 export const useFeeds = () => useQuery({ queryKey: ["feeds"], queryFn: ({ signal }) => get<Feed[]>("/feeds", signal), refetchInterval: 60_000 });
 
-export const useSummary = (s: Scope) =>
-  useQuery({
-    queryKey: ["summary", s],
+/**
+ * A query's key: what is looked at (the feed, the day and the window, then `parts`), and last the
+ * day's edition. `n` parts from the front name the view: under a new edition, or a new page or
+ * sort, the previous answer stands in while the next loads, never under another view.
+ */
+function scoped(name: string, s: Scope, view: unknown[], more: unknown[] = []) {
+  const { edition, ...where } = s;
+  const queryKey: unknown[] = [name, where, ...view, ...more, edition];
+  const n = 2 + view.length;
+  return {
+    queryKey,
+    placeholderData: <T,>(previous: T | undefined, query?: { queryKey: readonly unknown[] }) =>
+      sameView(query?.queryKey, queryKey, n) ? previous : undefined,
+  };
+}
+
+export const summaryQuery = (s: Scope) =>
+  queryOptions({
+    ...scoped("summary", s, []),
     queryFn: ({ signal }) => get<Summary>(`/feeds/${s.feed}/summary?${params(s)}`, signal),
     enabled: !!s.day,
     refetchInterval: live(s.day),
   });
+export const useSummary = (s: Scope) => useQuery(summaryQuery(s));
 
 /**
- * A day's coverage is asked for again whenever /feeds reports another file count or session for
- * it: the collector backfills past days, whose answers would otherwise never be refreshed.
+ * A day's coverage, asked for again under each new edition of the day. Until the new answer
+ * arrives, the previous one for the same feed and day stands in (`isPlaceholderData`): on the
+ * current day the edition moves every minute.
  */
-export const coverageKey = (feed: string, day: Day) => ["coverage", feed, day.day, day.files, day.first, day.last];
-
-export const useCoverage = (feed: string, day: Day) =>
-  useQuery({
-    queryKey: coverageKey(feed, day),
+export const coverageQuery = (feed: string, day: Day) => {
+  const queryKey = ["coverage", feed, day.day, edition(day)];
+  return queryOptions({
+    queryKey,
     queryFn: ({ signal }) => get<Coverage>(`/feeds/${feed}/coverage?day=${day.day}`, signal),
     enabled: !!day.day,
     refetchInterval: live(day.day),
+    placeholderData: (previous, query) => (sameView(query?.queryKey, queryKey, 3) ? previous : undefined),
   });
+};
+export const useCoverage = (feed: string, day: Day) => useQuery(coverageQuery(feed, day));
 
 export type InstrumentQuery = { q: string; sort: string; desc: boolean; page: number };
 export const PAGE = 100;
 
-export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) =>
-  useQuery({
-    queryKey: ["instruments", s, p.q, { sort: p.sort, desc: p.desc, page: p.page }],
+// The previous page or sort may stand in while the next loads; a new feed, day, window or search
+// may not.
+export const instrumentsQuery = <T,>(s: Scope, p: InstrumentQuery) =>
+  queryOptions({
+    ...scoped("instruments", s, [p.q], [{ sort: p.sort, desc: p.desc, page: p.page }]),
     queryFn: ({ signal }) =>
       get<Page<T>>(`/feeds/${s.feed}/instruments?${params(s, { q: p.q, sort: p.sort, desc: p.desc, limit: PAGE, offset: p.page * PAGE })}`, signal),
     enabled: !!s.day,
     refetchInterval: live(s.day),
-    // The previous page or sort may stand in while the next loads; a new feed, day, window or
-    // search may not.
-    placeholderData: (previous, query) => (sameView(query?.queryKey, ["instruments", s, p.q], 3) ? previous : undefined),
   });
+export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) => useQuery(instrumentsQuery<T>(s, p));
 
 /** Rows as published: the whole feed's, or one instrument's (in one currency, for trades). */
 export const useRows = (s: Scope, isin: string | null, currency: string | null, page: number, size = 200) =>
   useQuery({
-    queryKey: ["rows", s, isin, currency, size, page],
+    ...scoped("rows", s, [isin, currency, size], [page]),
     queryFn: ({ signal }) =>
       get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, offset: page * size }), currency)}`, signal),
     enabled: !!s.day,
-    placeholderData: (previous, query) => (sameView(query?.queryKey, ["rows", s, isin, currency, size], 5) ? previous : undefined),
   });
 
 /** Candles of one instrument; for trades, in one currency. */
 export const useCandles = (s: Scope, isin: string | null, currency: string | null, interval: string) =>
   useQuery({
-    queryKey: ["candles", s, isin, currency, interval],
+    ...scoped("candles", s, [isin, currency, interval]),
     queryFn: ({ signal }) => get<Candle[]>(`/feeds/${s.feed}/candles?${withCurrency(params(s, { isin, interval }), currency)}`, signal),
     enabled: !!s.day && !!isin,
     refetchInterval: live(s.day),
