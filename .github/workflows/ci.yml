@@ -231,7 +231,8 @@ jobs:
       - name: The README's command applies an edited markets.toml
         run: |
           # The command in the README's Quick start, after "After editing `markets.toml`".
-          apply=$(grep -A3 'After editing `markets.toml`' README.md | grep '^docker compose')
+          apply=$(grep -A3 'After editing `markets.toml`' README.md | grep '^docker compose') \
+            || { echo "::error::no command after \"After editing \`markets.toml\`\" in README.md"; exit 1; }
           echo "README: $apply"
           before=$(docker compose ps --quiet collector)
           sed -i 's/^round_seconds = 5$/round_seconds = 6/' markets.toml   # a new file, as editors write

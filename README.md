@@ -36,7 +36,7 @@ You need [Docker](https://docs.docker.com/get-docker/) with Compose v2.24 or lat
 ```sh
 git clone https://github.com/white07S/markets-core && cd markets-core
 cp examples/compose.toml markets.toml
-echo "MARKETS_DATABASE_PASSWORD=$(openssl rand -hex 16)" > .env   # before the first start
+(umask 077; echo "MARKETS_DATABASE_PASSWORD=$(openssl rand -hex 16)" > .env)   # yours only
 docker compose up --detach
 ```
 
@@ -48,11 +48,17 @@ everything and keeps the data, `docker compose down --volumes` deletes it.
 [Deployment](#deployment) has the services, a database of your own and the S3 store.
 
 `markets.toml` chooses the feeds and the rest (see [Configuration](#configuration)). Every
-program reads it once, when it starts. After editing `markets.toml`, apply it with:
+program reads it once, when it starts, and Compose does not see a change to the file's
+contents, so a plain `docker compose up` keeps the old settings running.
+After editing `markets.toml`, apply it with:
 
 ```sh
-docker compose up --detach
+docker compose up --detach --force-recreate
 ```
+
+That starts every container again on the new file (the data stays in the volumes), and
+`migrate` applies a changed `retention.days` first. `.env` holds the database password: set it
+before the first start, which fixes it, and keep the file readable by you only.
 
 ### Without Docker
 
