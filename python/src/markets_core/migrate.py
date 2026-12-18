@@ -30,11 +30,13 @@ def apply_schema(conn: psycopg.Connection, sql: str) -> None:
 
 
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
-    """Replaces every retention job of RETAINED with one for `days`, or with none."""
-    for name in RETAINED:
-        conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])
-        if days is not None:
-            conn.execute("SELECT add_retention_policy(%s, make_interval(days => %s))", [name, days])
+    """Replaces every retention job of RETAINED with one for `days`, or with none, in one
+    transaction: a failure part way leaves the policies as they were."""
+    with conn.transaction():
+        for name in RETAINED:
+            conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])
+            if days is not None:
+                conn.execute("SELECT add_retention_policy(%s, make_interval(days => %s))", [name, days])
 
 
 def main() -> None:

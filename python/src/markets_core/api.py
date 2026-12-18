@@ -4,7 +4,7 @@ It reads only the database; the collector (markets_core.collect) fills it. Run w
 """
 
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
@@ -18,6 +18,9 @@ from markets_core.settings import Settings, load_or_exit
 # "HH:MM" UTC, a bound of the window in a day. One Annotated type, so each parameter gets its own
 # Query: FastAPI changes a Query object it is handed, and one shared by two parameters mixes them up.
 HHMM = Annotated[str | None, Query(pattern=r"^([01]\d|2[0-3]):[0-5]\d$|^24:00$")]
+# Rows as published are paged with OFFSET, which gets slower the deeper it goes; the explorer's
+# pager stops at the same place (web/src/lib/api.ts, MAX_ROWS_OFFSET).
+MAX_ROWS_OFFSET = 20_000
 
 
 def create_app(settings: Settings, pool: Any = None) -> FastAPI:
@@ -46,6 +49,14 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
 
     FeedDep = Annotated[Feed, Depends(feed)]
 
+    def window(day: date, start: HHMM = None, end: HHMM = None) -> tuple[datetime, datetime]:
+        try:
+            return queries.window(day, start, end)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+
+    Window = Annotated[tuple[datetime, datetime], Depends(window)]
+
     @app.get("/healthz", response_class=PlainTextResponse)
     def healthz() -> str:
         return "ok\n"
@@ -67,16 +78,14 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
         ]
 
     @app.get("/api/feeds/{feed_id}/summary")
-    def summary(f: FeedDep, day: date, start: HHMM = None, end: HHMM = None) -> dict:
+    def summary(f: FeedDep, w: Window) -> dict:
         with pool.connection() as conn:
-            return queries.summary(conn, f, *queries.window(day, start, end))
+            return queries.summary(conn, f, *w)
 
     @app.get("/api/feeds/{feed_id}/instruments")
     def instruments(
         f: FeedDep,
-        day: date,
-        start: HHMM = None,
-        end: HHMM = None,
+        w: Window,
         q: str = "",
         sort: str = "",
         desc: bool = True,
@@ -84,31 +93,32 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> dict:
         with pool.connection() as conn:
-            return queries.instruments(
-                conn, f, *queries.window(day, start, end), q.strip(), sort, desc, limit, offset
-            )
+            return queries.instruments(conn, f, *w, q.strip(), sort, desc, limit, offset)
 
     @app.get("/api/feeds/{feed_id}/candles")
     def candles(
-        f: FeedDep, day: date, isin: str, interval: str = "1m", start: HHMM = None, end: HHMM = None
+        f: FeedDep, w: Window, isin: str, interval: str = "1m", currency: str | None = None
     ) -> list[dict]:
+        """`currency` is required for trades ("" for trades that state none): prices in
+        different currencies never share a candle."""
         if interval not in queries.INTERVALS:
             raise HTTPException(400, f"interval is one of {', '.join(queries.INTERVALS)}")
+        if f.kind == "post" and currency is None:
+            raise HTTPException(400, "currency is required for trades")
         with pool.connection() as conn:
-            return queries.candles(conn, f, isin, *queries.window(day, start, end), interval)
+            return queries.candles(conn, f, isin, currency, *w, interval)
 
     @app.get("/api/feeds/{feed_id}/rows")
     def rows(
         f: FeedDep,
-        day: date,
-        start: HHMM = None,
-        end: HHMM = None,
+        w: Window,
         isin: str | None = None,
+        currency: str | None = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 200,
-        offset: Annotated[int, Query(ge=0, le=20_000)] = 0,
+        offset: Annotated[int, Query(ge=0, le=MAX_ROWS_OFFSET)] = 0,
     ) -> dict:
         with pool.connection() as conn:
-            return queries.rows(conn, f, *queries.window(day, start, end), isin, limit, offset)
+            return queries.rows(conn, f, *w, isin, limit, offset, currency)
 
     @app.get("/api/glossary")
     def glossary() -> dict:

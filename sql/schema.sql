@@ -98,6 +98,7 @@ SELECT feed, isin, venue, currency, time_bucket(INTERVAL '1 minute', published) 
        sum(qty)                AS qty,
        sum(notional)           AS notional,
        sum(price * qty)        AS price_qty,
+       sum(qty) FILTER (WHERE price IS NOT NULL) AS priced_qty,  -- VWAP's denominator
        min(published)          AS first_at,
        max(published)          AS last_at,
        first(price, published) AS open,
