@@ -320,8 +320,8 @@ def claim_together(store, other, connect_db):
             with connect_db() as c:
                 start.wait()
                 results.append(store(c, pre, PRE_FILE, text))
-        except (psycopg.Error, threading.BrokenBarrierError) as e:
-            start.abort()  # release the other worker at once; anything else times the barrier out
+        except Exception as e:  # noqa: BLE001 - re-raised on the joining thread
+            start.abort()  # release the other worker even if connecting failed
             errors.append(e)
 
     threads = [threading.Thread(target=load, args=(text,), daemon=True) for text in (PRE, other)]
@@ -330,7 +330,8 @@ def claim_together(store, other, connect_db):
     for t in threads:
         t.join(30)
     assert not any(t.is_alive() for t in threads), "a worker did not finish"
-    assert errors == []
+    if errors:
+        raise ExceptionGroup("claim workers failed", errors)
     return results
 
 
@@ -405,7 +406,7 @@ def test_rebuild_refuses_and_names_dependent_views(conn):
     conn.execute("CREATE VIEW daily_counts AS SELECT trades FROM trades_1m")
     conn.execute("CREATE MATERIALIZED VIEW daily_prices AS SELECT high FROM trades_1m")
     sql = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text()
-    with pytest.raises(RuntimeError, match="trades_1m") as failure:
+    with pytest.raises(migrate.AggregateError, match="trades_1m") as failure:
         migrate.apply_aggregate(conn, "trades_1m", sql.replace("AS high", "AS peak"))
     assert "daily_counts" in str(failure.value) and "daily_prices" in str(failure.value)
     assert oid(conn, "trades_1m") == before
@@ -413,8 +414,8 @@ def test_rebuild_refuses_and_names_dependent_views(conn):
     assert not migrate.apply_aggregate(conn, "trades_1m", sql)
 
 
-@pytest.mark.parametrize("failure", ["create", "policy", "record"])
-def test_failed_rebuild_keeps_the_original_and_its_hash(conn, failure):
+@pytest.mark.parametrize("failure", ["create", "policy", "refresh", "late_dependency", "record"])
+def test_failed_rebuild_keeps_the_original_and_its_hash(conn, store, failure):
     before = oid(conn, "trades_1m")
     sql = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text()
     edited = sql.replace("AS high", "AS peak")
@@ -422,10 +423,21 @@ def test_failed_rebuild_keeps_the_original_and_its_hash(conn, failure):
         edited = edited.replace("max(price)", "max(missing_column)")
     elif failure == "policy":
         edited = edited.replace("add_continuous_aggregate_policy", "missing_policy")
+    elif failure == "refresh":
+        store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+        edited = edited.replace("sum(qty)", "sum(qty / (qty - qty))")
+    elif failure == "late_dependency":
+        # After the preflight, before the swap, the old name must still be readable.
+        edited += "\nCREATE VIEW late_reader AS SELECT high FROM trades_1m;"
     else:
         conn.execute("ALTER TABLE aggregate_definitions ADD CHECK (name <> 'trades_1m') NOT VALID")
-    with pytest.raises(RuntimeError, match="trades_1m"):
+    with pytest.raises(migrate.AggregateError, match="trades_1m") as error:
         migrate.apply_aggregate(conn, "trades_1m", edited)
+    if failure == "late_dependency":
+        assert "late_reader" in str(error.value)
+        conn.execute("SELECT * FROM late_reader")
+    if failure == "refresh":
+        assert "division by zero" in str(error.value)
     assert oid(conn, "trades_1m") == before
     conn.execute("SELECT high FROM trades_1m")
     assert not migrate.apply_aggregate(conn, "trades_1m", sql)

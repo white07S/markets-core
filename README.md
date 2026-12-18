@@ -106,9 +106,11 @@ null `raw_share_estimate` and `raw_share_sampling_error`.
 **Upgrading.** Run `markets-migrate` after pulling a newer version (Compose runs it on every
 `up`). It refuses a database whose
 schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose
-definition (`sql/aggregates/`) changed, including those made by an earlier unversioned schema:
-it drops the aggregate, creates it again and refreshes it over all the rows held. That can take
-a while on a large database, and each rebuild is logged.
+definition (`sql/aggregates/`) changed, including those made by an earlier unversioned schema.
+A rebuild stops and names dependent objects so you can review them before retrying. It builds
+and refreshes the replacement over all retained rows under a temporary name, then swaps it in
+and records its hash in one transaction. A failure leaves the old aggregate available. Allow
+time and disk space for both copies during the rebuild. Each rebuild is logged.
 
 The Rust workspace builds and tests on its own:
 

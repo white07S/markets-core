@@ -7,7 +7,7 @@ start; `markets-migrate` runs it.
 3. **Continuous aggregates** (sql/aggregates/<name>.sql, one each): each is built from its file.
    The SHA-256 of the definition it was built from is kept in `aggregate_definitions`; when the file
    says something else (or the aggregate predates that record, as one made by the prototype's
-   schema does), the aggregate is dropped, created again and refreshed over all the data held.
+   schema does), a replacement is built and refreshed before it takes the original name.
    That can take a while on a large database, and is logged as it happens.
 4. **Retention:** with retention.days set, rows and per-minute aggregates older than that
    many days are dropped by TimescaleDB's retention jobs; unset, any such job is removed.
@@ -17,10 +17,13 @@ import hashlib
 import logging
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import psycopg
 import sqlparse
 from psycopg.rows import tuple_row
+from psycopg.sql import SQL as Statement
+from psycopg.sql import Identifier, Literal
 
 from markets_core import db, logs
 from markets_core.settings import ROOT, load_or_exit
@@ -38,6 +41,10 @@ log = logging.getLogger("markets_core.migrate")
 
 
 class SchemaTooNew(RuntimeError):
+    pass
+
+
+class AggregateError(RuntimeError):
     pass
 
 
@@ -76,32 +83,77 @@ def apply_schema(conn: psycopg.Connection, sql: str) -> None:
 def definition_hash(sql: str) -> str:
     """The SHA-256 of a definition with its comments and spacing set aside, so that rewording a
     comment does not rebuild an aggregate."""
-    return hashlib.sha256("\n".join(" ".join(s.split()) for s in _statements(sql)).encode()).hexdigest()
+    normalized = "\n".join(sqlparse.format(s, strip_whitespace=True) for s in _statements(sql))
+    return hashlib.sha256(normalized.encode()).hexdigest()
+
+
+def _check_dependents(conn: psycopg.Connection, name: str) -> None:
+    """Report normal dependencies before doing an expensive refresh. Views depend via rewrite rules."""
+    dependents = _one(
+        conn,
+        """
+        SELECT string_agg(DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid), ', ')
+        FROM pg_depend d
+        LEFT JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+        WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = %s::regclass
+          AND d.deptype = 'n' AND r.ev_class IS DISTINCT FROM d.refobjid
+        """,
+        name,
+    )
+    if dependents:
+        raise AggregateError(f"cannot rebuild {name}: dependent objects: {dependents}")
 
 
 def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
-    """Builds the aggregate `name` from `sql` unless it was built from that definition already.
-    Returns True if it was (re)built."""
-    digest = definition_hash(sql)
+    """Build and refresh under a unique name, then publish the result and its hash atomically."""
+    # Hash the definition with its public name to keep existing records valid. Only the generated
+    # identifier (safe both unquoted and in the policy's regclass literal) goes into executed SQL.
+    digest = definition_hash(sql.replace("{aggregate}", name))
     recorded = _one(conn, "SELECT sha256 FROM aggregate_definitions WHERE name = %s", name)
     exists = _one(conn, "SELECT to_regclass(%s) IS NOT NULL", name)
     if exists and recorded == digest:
         return False
     if exists:
+        _check_dependents(conn, name)
         why = "its definition changed" if recorded else "it predates recorded definitions"
-        log.warning("rebuilding %s: %s; dropping it", name, why)
-        conn.execute(f"DROP MATERIALIZED VIEW {name} CASCADE")
+        log.warning("rebuilding %s: %s", name, why)
     else:
         log.info("creating %s", name)
+
     began = time.monotonic()
-    apply_schema(conn, sql)
-    # Refresh over everything held (NULL to NULL), so no minute waits for the refresh policy.
-    conn.execute(f"CALL refresh_continuous_aggregate('{name}', NULL, NULL)")
-    conn.execute(
-        "INSERT INTO aggregate_definitions (name, sha256) VALUES (%s, %s)"
-        " ON CONFLICT (name) DO UPDATE SET sha256 = excluded.sha256, built_at = now()",
-        [name, digest],
-    )
+    stage = f"aggregate_build_{uuid4().hex}"
+    created = False
+    try:
+        # The first statement creates the aggregate. Never clean up a name we failed to create.
+        create, *policies = _statements(sql.replace("{aggregate}", stage))
+        conn.execute(create)
+        created = True
+        for policy in policies:
+            conn.execute(policy)
+        conn.execute(Statement("CALL refresh_continuous_aggregate({}, NULL, NULL)").format(Literal(stage)))
+
+        with conn.transaction():
+            if exists:
+                # RESTRICT also protects dependencies added while we were building.
+                conn.execute(Statement("DROP MATERIALIZED VIEW {} RESTRICT").format(Identifier(name)))
+            conn.execute(
+                Statement("ALTER MATERIALIZED VIEW {} RENAME TO {}").format(
+                    Identifier(stage), Identifier(name)
+                )
+            )
+            conn.execute(
+                "INSERT INTO aggregate_definitions (name, sha256) VALUES (%s, %s)"
+                " ON CONFLICT (name) DO UPDATE SET sha256 = excluded.sha256, built_at = now()",
+                [name, digest],
+            )
+    except (psycopg.Error, ValueError) as exc:
+        message = f"failed to build {name} as {stage}: {exc}"
+        if created:
+            try:
+                conn.execute(Statement("DROP MATERIALIZED VIEW {} RESTRICT").format(Identifier(stage)))
+            except psycopg.Error as cleanup:
+                message += f"; failed to remove {stage}: {cleanup}"
+        raise AggregateError(message) from exc
     log.info("%s built and refreshed in %.1f s", name, time.monotonic() - began)
     return True
 
@@ -133,7 +185,7 @@ def main() -> None:
         conn.execute("SET client_min_messages = warning")
         try:
             migrate(conn, settings.retention_days)
-        except SchemaTooNew as e:
+        except (SchemaTooNew, AggregateError) as e:
             raise SystemExit(f"markets-migrate: {e}") from None
     kept = f"{settings.retention_days} days" if settings.retention_days else "everything"
     log.info("schema version %d applied; retention: %s", SCHEMA_VERSION, kept)
