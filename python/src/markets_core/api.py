@@ -130,7 +130,7 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
 
 def _mount_web(app: FastAPI, settings: Settings) -> None:
     """The built explorer, when there is one. /theme.css is the deployment's theme
-    (MARKETS_THEME_CSS), loaded after the built-in one so that its variables win."""
+    (api.theme_css), loaded after the built-in one so that its variables win."""
 
     @app.get("/theme.css", include_in_schema=False)
     def theme() -> Response:

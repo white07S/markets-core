@@ -20,7 +20,6 @@ from markets_core.ingest import store
 from markets_core.settings import Settings, load_or_exit
 
 log = logging.getLogger("markets_core.collect")
-WORKERS = 4
 ROUND = 400  # files per round, so that a backfill shows up as it goes
 
 
@@ -61,7 +60,7 @@ def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
 
 def files_loop(settings: Settings, stop: threading.Event) -> None:
     client = Client(dmd.http_client(settings.user_agent))
-    with ThreadPoolExecutor(WORKERS) as pool:
+    with ThreadPoolExecutor(settings.concurrency) as pool:
         while not stop.is_set():
             try:
                 with db.connect(settings.database_url) as conn:
@@ -85,7 +84,7 @@ def files_loop(settings: Settings, stop: threading.Event) -> None:
                         refresh(conn, done)
             except Exception:
                 log.exception("the round failed")
-            stop.wait(30)
+            stop.wait(settings.round_seconds)
 
 
 def names_loop(settings: Settings, stop: threading.Event) -> None:

@@ -38,7 +38,8 @@ database for it, then:
 
 ```sh
 git clone https://github.com/white07S/markets-core && cd markets-core
-export MARKETS_DATABASE_URL=postgresql://markets:secret@127.0.0.1:5432/markets
+cp examples/minimal.toml markets.toml        # then set database.url to your database
+export MARKETS_CONFIG=$PWD/markets.toml MARKETS_DATABASE_PASSWORD=secret
 
 # the explorer, built once into web/dist
 (cd web && npm ci && npm run build)
@@ -48,15 +49,15 @@ uv run markets-migrate      # creates or upgrades the schema; safe to run on eve
 uv run markets-collect      # fetches the feeds' files as they appear; runs until stopped
 ```
 
-In a second shell, with the same `MARKETS_DATABASE_URL`:
+In a second shell, with the same two variables:
 
 ```sh
 cd markets-core/python && uv run markets-api
 ```
 
 and open <http://127.0.0.1:8000>. On first start the collector takes in the two days the source
-keeps, oldest first, so the explorer fills as it goes. Original files land in `./originals`
-(`MARKETS_ORIGINALS_DIR`). To work on the explorer with reloading, run `npm run dev` in `web/`
+keeps, oldest first, so the explorer fills as it goes. Original files land in `originals/` beside
+`markets.toml` (`originals.dir`). To work on the explorer with reloading, run `npm run dev` in `web/`
 and open <http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
 
 Run `uv run markets-sizes` in `python/` (add `--json` for scripts) for table and aggregate bytes,
@@ -91,8 +92,8 @@ use.
 ### What the prototype does
 
 - **Collects** every minute file of the configured DMD feeds as it appears, checking the
-  catalogue every 30 seconds with four downloads at a time; keeps each file's original bytes
-  (with its SHA-256) before loading it; loads each file in one transaction, exactly once.
+  catalogue every 30 seconds with four downloads at a time (both configurable); keeps each
+  file's original bytes (with its SHA-256) before loading it; loads each file in one transaction, exactly once.
 - **Normalises** the three layouts the feeds use (pre-trade, UK post-trade, EU post-trade) into
   `quotes` and `trades` hypertables, keeping every original line; a zero price is no order,
   percentage-quoted bonds get the right notional, trades are placed by publication time. What
@@ -142,31 +143,38 @@ The full design, with its reasons and its open questions, is [docs/DESIGN.md](do
 
 ## Configuration
 
-For now every setting is an environment variable, read and checked when a program starts: a
-value that is set but not valid stops it with a message naming the variable. Unset or empty
-means the default. A validated configuration file replaces these later.
+One TOML file configures a deployment: `markets.toml` in the working directory, or the path in
+the environment variable `MARKETS_CONFIG`. Every program reads and checks it when it starts; an
+unknown key, a value of the wrong type or out of range, or a missing required option stops it
+with a message naming the key. Relative paths in the file are taken from the file's directory.
 
-| Variable | Used by | Meaning | Default |
+Secrets are never written in the file. An option ending in `_env` holds the *name* of an
+environment variable, and the program reads the secret from that variable, which must then be
+set. A database URL that holds a password is refused.
+
+[`examples/minimal.toml`](examples/minimal.toml) has only what is required;
+[`examples/full.toml`](examples/full.toml) sets every option. Both are loaded by the tests.
+
+| Option | Type | Default | Meaning |
 |---|---|---|---|
-| `MARKETS_DATABASE_URL` | all | PostgreSQL connection URL (libpq form); the password may also come from `PGPASSWORD` or `~/.pgpass` | `postgresql:///markets` (local socket) |
-| `MARKETS_FEEDS` | collector, API | comma-separated feed ids to collect and show: `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post` | all eight |
-| `MARKETS_ORIGINALS_DIR` | collector | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `originals` (relative to the working directory) |
-| `MARKETS_USER_AGENT` | collector | the User-Agent sent to the feed and to OpenFIGI; name yourself and a contact | `markets-core/<version> (+https://github.com/white07S/markets-core)` |
-| `MARKETS_OPENFIGI_KEY` | collector | an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups | none (works without, more slowly) |
-| `MARKETS_RETENTION_DAYS` | migrate | drop rows and minute aggregates older than this many days (a whole number, 1 or more); unset removes any such policy | unset: keep everything |
-| `MARKETS_HOST` | API | address to listen on | `127.0.0.1` |
-| `MARKETS_PORT` | API | port to listen on | `8000` |
-| `MARKETS_WEB_DIR` | API | the built explorer (`npm run build` in `web/`) | `web/dist` in the checkout |
-| `MARKETS_THEME_CSS` | API | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding | none |
+| `database.url` | string | required | PostgreSQL with TimescaleDB, as a libpq URL or `key=value` string, without the password |
+| `database.password_env` | string | unset: `PGPASSWORD` or `~/.pgpass`, as libpq does | the environment variable that holds the database password |
+| `collector.feeds` | list of strings | all eight | the feeds to collect and show: `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post` |
+| `collector.round_seconds` | integer | `30` | seconds between two checks of the feeds' catalogues (1 or more) |
+| `collector.concurrency` | integer | `4` | files downloaded at the same time (1 to 16) |
+| `collector.user_agent` | string | `markets-core/<version> (+https://github.com/white07S/markets-core)` | the User-Agent sent to the feed and to OpenFIGI; name yourself and a contact |
+| `originals.dir` | string | `originals` | where each file's original bytes are kept, as `<feed>/<date>/<name>` |
+| `retention.days` | integer | unset: keep everything | drop rows and per-minute aggregates older than this many days (1 or more), applied by `markets-migrate` |
+| `api.host` | string | `127.0.0.1` | the address the API listens on |
+| `api.port` | integer | `8000` | the port the API listens on (1 to 65535) |
+| `api.web_dir` | string | `web/dist` in the checkout | the built explorer (`npm run build` in `web/`) |
+| `api.theme_css` | string | unset | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding |
+| `names.openfigi_key_env` | string | unset: no key, slower lookups | the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups |
 
 **The explorer's look** is the CSS variables in [`web/src/theme/default.css`](web/src/theme/default.css):
 fonts, colours (light and dark), corners and spacing. Replace that file before building, or set
-`MARKETS_THEME_CSS` to a file that overrides some of the variables, for example:
-
-```css
-:root { --accent: #0b7a75; --chart-line: #0b7a75; --candle-up: #0b7a75; }
-:root[data-scheme="dark"] { --accent: #4cc3bd; --chart-line: #4cc3bd; --candle-up: #4cc3bd; }
-```
+`api.theme_css` to a file that overrides some of the variables, like
+[`examples/theme.css`](examples/theme.css).
 
 ## Deployment
 
