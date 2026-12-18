@@ -228,6 +228,22 @@ jobs:
         run: |
           curl -fsS http://127.0.0.1:7100/ | grep -q '<div id="root">'
           curl -fsS http://127.0.0.1:7100/api/feeds | tee /dev/stderr | grep -q lse-pre
+      - name: The README's command applies an edited markets.toml
+        run: |
+          # The command in the README's Quick start, after "After editing `markets.toml`".
+          apply=$(grep -A3 'After editing `markets.toml`' README.md | grep '^docker compose')
+          echo "README: $apply"
+          before=$(docker compose ps --quiet collector)
+          sed -i 's/^round_seconds = 5$/round_seconds = 6/' markets.toml   # a new file, as editors write
+          grep -qx 'round_seconds = 6' markets.toml
+          $apply
+          test "$(docker compose ps --quiet collector)" != "$before" || { echo "::error::the collector was not restarted"; exit 1; }
+          for service in collector api; do
+            docker compose exec -T "$service" grep -qx 'round_seconds = 6' /srv/markets/markets.toml \
+              || { echo "::error::$service does not see the edited markets.toml"; exit 1; }
+          done
+          for _ in $(seq 60); do curl -fsS http://127.0.0.1:7100/healthz && exit 0; sleep 1; done
+          echo "::error::the API did not come back"; exit 1
       - name: The profile s3 made its bucket and refuses unsigned requests
         if: matrix.profiles == 's3'
         run: |
