@@ -1,6 +1,8 @@
 # What every pull request and every release must pass: formatting, clippy with warnings as
 # errors, the tests (doc-tests included), and no tracked build output. The toolchain is the one
-# rust/rust-toolchain.toml names.
+# rust/rust-toolchain.toml names. The Python package (python/) is formatted, linted and tested,
+# its database tests against TimescaleDB in a service container; the explorer (web/) is
+# type-checked and built.
 name: ci
 
 on:
@@ -35,6 +37,58 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: python
+    services:
+      db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MARKETS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: uv sync --locked
+        run: uv sync --locked
+      - name: ruff format --check
+        run: uv run ruff format --check .
+      - name: ruff check
+        run: uv run ruff check .
+      - name: pytest
+        run: uv run pytest -v -rs
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: npm ci
+        run: npm ci
+      - name: tsc --noEmit
+        run: npx tsc --noEmit
+      - name: vite build
+        run: npx vite build
+
   no-build-output:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -42,6 +96,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: No build output is tracked
         run: |
-          if git ls-files | grep -E '(^|/)(target|__pycache__|dist|\.venv)/|\.(pyc|so)$'; then
+          if git ls-files | grep -E '(^|/)(target|__pycache__|dist|\.venv|node_modules)/|\.(pyc|so)$'; then
             echo "::error::build output is tracked (above); remove it and rely on .gitignore"; exit 1
           fi
