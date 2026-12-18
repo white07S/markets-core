@@ -25,7 +25,7 @@ import {
   type TradeRow,
 } from "./lib/api";
 import { clock, compact, count } from "./lib/format";
-import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome, sessionSpan } from "./lib/view";
+import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome, sessionSpan, type Outcome } from "./lib/view";
 
 /** Everything you are looking at lives in the address, so a view can be shared or reloaded. */
 function useView() {
@@ -153,7 +153,9 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const day = feed.days.find((d) => d.day === view.day) ?? feed.days[0];
   const scope: Scope = { feed: feed.id, day: day.day, start: view.start, end: view.end };
   const group = market(feed);
-  const coverage = useCoverage(feed.id, day.day).data;
+  // An error wins over an earlier answer: gaps from a failed refresh would look current.
+  const coverage = outcome(useCoverage(feed.id, day.day));
+  const known = coverage.state === "ready" ? coverage.data : undefined;
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-(--block-gap)">
@@ -176,13 +178,13 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
         />
       </div>
       <WindowBar day={day} coverage={coverage} view={view} />
-      <FileView feed={feed} scope={scope} day={day} coverage={coverage} view={view} />
+      <FileView feed={feed} scope={scope} day={day} coverage={known} view={view} />
     </div>
   );
 }
 
 /** The window of the day: the whole day unless narrowed, by presets, two times, or a drag on the chart. */
-function WindowBar({ day, coverage, view }: { day: Day; coverage: Coverage | undefined; view: View }) {
+function WindowBar({ day, coverage, view }: { day: Day; coverage: Outcome<Coverage>; view: View }) {
   const whole = !view.start && !view.end;
   const first = day.first?.slice(0, 5) ?? "00:00";
   const last = day.last?.slice(0, 5) ?? "23:59";
@@ -237,17 +239,31 @@ function WindowBar({ day, coverage, view }: { day: Day; coverage: Coverage | und
       </div>
       <span className="ml-auto text-xs text-muted">
         {count(day.files)} minute files taken in · {first}–{last} UTC
-        {coverage && coverage.expected > 0 && (
-          <span
-            title={`Of the ${count(coverage.expected)} minutes from the first file to the last: ${count(coverage.seen)} with rows, ${count(coverage.empty)} with an empty file, ${count(coverage.missing)} with no file.`}
-            className={coverage.missing > 0 ? "font-medium text-ink" : undefined}
-          >
-            {" · "}
-            {coverageNote(coverage)}
-          </span>
-        )}
+        <CoverageNote coverage={coverage} />
       </span>
     </div>
+  );
+}
+
+/** The day's coverage in the header, or that it is not known: loading, or the request failed. */
+function CoverageNote({ coverage }: { coverage: Outcome<Coverage> }) {
+  if (coverage.state === "loading") return <span> · checking coverage…</span>;
+  if (coverage.state === "error")
+    return (
+      <span title={coverage.message} className="font-medium text-ink">
+        {" · "}coverage unavailable, gaps not marked
+      </span>
+    );
+  const c = coverage.data;
+  if (c.expected === 0) return null;
+  return (
+    <span
+      title={`Of the ${count(c.expected)} minutes from the first file to the last: ${count(c.seen)} with lines, ${count(c.empty)} with an empty file, ${count(c.missing)} with no file.`}
+      className={c.missing > 0 ? "font-medium text-ink" : undefined}
+    >
+      {" · "}
+      {coverageNote(c)}
+    </span>
   );
 }
 
