@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 import { epoch } from "../lib/format";
-import { everyMinute, gapAreas, hhmm, missingAt, shownIndex, windowEnd, type GapSpan } from "../lib/view";
+import { chartDomain, everyMinute, gapAreas, hhmm, missingAt, shownIndex, windowEnd, type GapSpan } from "../lib/view";
 
 /**
  * One measure over the day: trades or quote updates per minute, in the theme's chart colour.
@@ -112,7 +112,7 @@ export function ActivityChart({
               </pattern>
             </defs>
             <CartesianGrid vertical={false} stroke="var(--rule)" />
-            <XAxis dataKey="t" type="number" domain={["dataMin", "dataMax"]} hide />
+            <XAxis dataKey="t" type="number" domain={chartDomain(data[0].t, data[data.length - 1].t)} hide />
             <YAxis hide />
             {areas.map((a) => (
               <ReferenceArea key={a.x1} x1={a.x1} x2={a.x2} fill={`url(#${hatch})`} fillOpacity={0.6} strokeOpacity={0} />
