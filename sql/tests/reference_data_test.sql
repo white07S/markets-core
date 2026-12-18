@@ -636,6 +636,21 @@ BEGIN
     ASSERT bad IS NULL, format('listed outside their instrument''s life: %s', bad);
 END $$;
 
+-- A warrant is the same as another only if its issuer, its underlying and every option term
+-- agree: a European-style warrant otherwise like 231 is another warrant, and so is one settled
+-- otherwise or struck in another currency.
+DO $$
+DECLARE w jsonb := '{"put_call":"call","exercise_style":"american","strike":50,"strike_currency":"EUR","expiry":"2027-12-17",
+                     "multiplier":0.1,"deliverable_units":0.1,"settlement":"cash"}';
+BEGIN
+    ASSERT (SELECT array_agg(instrument_id) FROM ref.warrants_with_terms(129, 211, w, '2026-06-01', now())) = ARRAY[231]::bigint[];
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.warrants_with_terms(129, 211, w || '{"exercise_style":"european"}', '2026-06-01', now()));
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.warrants_with_terms(129, 211, w || '{"settlement":"physical"}', '2026-06-01', now()));
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.warrants_with_terms(129, 211, w || '{"strike_currency":"USD"}', '2026-06-01', now()));
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.warrants_with_terms(124, 211, w, '2026-06-01', now())), 'another issuer';
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.warrants_with_terms(129, 212, w, '2026-06-01', now())), 'another underlying';
+END $$;
+
 -- The class-to-terms mapping the terms check reads cannot be withdrawn under it.
 DO $$
 BEGIN

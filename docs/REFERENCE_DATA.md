@@ -850,7 +850,11 @@ method, evidence (both records), confidence, and the candidates rejected. What d
      instruments with otherwise equal terms. `ref.option_series_with_terms` is this rule.
    - Futures product: the exchange's operating MIC and its product code.
    - Futures contract: its product and its delivery month.
-   - Warrant: the issuer, the underlying, put or call, strike, expiry and ratio.
+   - Warrant: the issuer, the underlying, and every column of `option_terms`: put or call,
+     exercise style, strike and strike currency, expiry, ratio (multiplier and deliverable) and
+     settlement. A European warrant and an American one with otherwise equal terms give
+     different rights and are two instruments. `ref.warrants_with_terms`, defined with the
+     extension, is this rule.
    - Share class, fund unit, bond: no set of terms is enough. A record without an ISIN is a new
      instrument; two such instruments are joined only by a person or a rule with stronger
      evidence, as a `duplicate` succession. Names never join records.
@@ -887,7 +891,8 @@ The procedure, worked in [`sql/reference_data_warrant.sql`](../sql/reference_dat
    `sql/reference_data.sql` (the fact triggers and `check_terms_class`) and in `terms_class`.
 4. **Its roles:** rows in `party_role` for roles not there yet.
 5. **Its identity rule:** which identifiers and which terms decide that two records are the
-   same instrument, as above.
+   same instrument, as above; where terms decide, every column of its terms table, as a
+   function the resolver calls (`ref.option_terms_key` gives an option-terms row's key).
 
 Nothing else changes: no existing row, column or id, and every query gives the same answers for
 the instruments that were there before. For warrants: a class `warrant`; `MONE`; the option's
