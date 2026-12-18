@@ -13,8 +13,10 @@ times. Never commit rows from a licensed feed, even a few, even altered.
 ## Toolchain
 
 The Rust workspace is in `rust/`. `rust/rust-toolchain.toml` pins the toolchain (with `rustfmt`
-and `clippy`); with [rustup](https://rustup.rs) installed, it is fetched on first use. Run the
-commands below from `rust/`.
+and `clippy`); with [rustup](https://rustup.rs) installed, it is fetched on first use.
+
+The Python package is in `python/` and uses [uv](https://docs.astral.sh/uv/) (Python 3.13). The
+explorer is in `web/` and needs Node.js 22.22 or later.
 
 ## What CI runs
 
@@ -25,7 +27,23 @@ cd rust
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+
+cd ../python
+uv run ruff format --check .
+uv run ruff check .
+uv run pytest
+
+cd ../web
+npm ci
+npx tsc --noEmit
+npx vitest run
+npx vite build
 ```
+
+The Python tests never use the network. Those in `python/tests/test_database.py` need a
+PostgreSQL database with TimescaleDB that they may empty and fill: name it in
+`MARKETS_TEST_DATABASE_URL` (CI runs them against a TimescaleDB container); without it they are
+skipped.
 
 CI also fails when a build output file is tracked, and runs `leaks`, which scans the code, the
 commit messages and the pull request text for secrets and for text that must not go public.

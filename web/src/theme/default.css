@@ -1,0 +1,77 @@
+/*
+ * The explorer's default theme: every colour, font, corner and spacing the components use.
+ * It is deliberately plain. To restyle the explorer, either replace this file before building,
+ * or keep it and give the server a CSS file of your own (MARKETS_THEME_CSS): it is served as
+ * /theme.css, loaded after this one, so any variable it sets wins. Colours are #rrggbb.
+ *
+ * The scheme follows the device (prefers-color-scheme) until the switch in the header picks one,
+ * which sets data-scheme="light" or "dark" on <html>.
+ */
+
+:root {
+  color-scheme: light;
+
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-data: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  --page: #f5f5f6;
+  --panel: #ffffff;
+  --subtle: #ececee;
+  --ink: #1b1c1f;
+  --muted: #5d6068;
+  --faint: #979aa2;
+  --rule: #dedfe3;
+  --accent: #2f62d9;
+  --chart-line: #2f62d9;
+  --chart-fill: 0.18;
+  --candle-up: #2f62d9;
+  --candle-down: #8a8d96;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+
+  --corner-small: 4px;
+  --corner-medium: 6px;
+  --corner-large: 8px;
+  --corner-control: 6px;
+
+  --page-pad: 20px;
+  --block-gap: 16px;
+  --control-h: 32px;
+  --row-h: 40px;
+}
+
+:root[data-scheme="dark"] {
+  color-scheme: dark;
+  --page: #121315;
+  --panel: #1a1b1e;
+  --subtle: #26282c;
+  --ink: #e9eaec;
+  --muted: #a2a5ad;
+  --faint: #6c6f77;
+  --rule: #2e3035;
+  --accent: #7ea2f2;
+  --chart-line: #7ea2f2;
+  --chart-fill: 0.22;
+  --candle-up: #7ea2f2;
+  --candle-down: #7d8089;
+  --shadow: none;
+}
+
+/* Before the switch has set data-scheme (or without JavaScript), follow the device. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-scheme]) {
+    color-scheme: dark;
+    --page: #121315;
+    --panel: #1a1b1e;
+    --subtle: #26282c;
+    --ink: #e9eaec;
+    --muted: #a2a5ad;
+    --faint: #6c6f77;
+    --rule: #2e3035;
+    --accent: #7ea2f2;
+    --chart-line: #7ea2f2;
+    --chart-fill: 0.22;
+    --candle-up: #7ea2f2;
+    --candle-down: #7d8089;
+    --shadow: none;
+  }
+}
