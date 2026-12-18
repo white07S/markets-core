@@ -6,16 +6,22 @@ with case, spaces and punctuation ignored. The original line is kept beside the 
 """
 
 import csv
+import logging
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import UTC, date, datetime, time
+from pathlib import Path
 
 import psycopg
+from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
+from markets_core import dmd, originals
 from markets_core.feeds import Feed, Kind
+
+log = logging.getLogger("markets_core.ingest")
 
 PRE = {
     "ts": ["distributiontime"],
@@ -158,28 +164,72 @@ def parse(text: str, feed: Feed, file: str) -> Parsed:
     return parsed
 
 
-def store(
-    conn: psycopg.Connection, feed: Feed, file: str, text: str, sha256: str | None = None
-) -> Parsed | None:
-    """Takes the file in whole, once, in one transaction: if anything fails, nothing of it is kept
-    and it can be taken in again. Returns what was taken in, or None if it was there already."""
-    m = NAME.match(file)
-    if not m:
-        raise ValueError(f"not a minute file: {file}")
-    parsed = parse(text, feed, file)
-    table, columns = ("quotes", QUOTE_COLUMNS) if feed.kind == "pre" else ("trades", TRADE_COLUMNS)
-    with conn.transaction():
-        claimed = conn.execute(
-            "INSERT INTO files (feed, name, day, minute, header, rows, sha256, problems)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING 1",
-            [
-                feed.id, file, date.fromisoformat(m[2]), time(int(m[3]), int(m[4])), parsed.header,
-                len(parsed.rows), sha256, Jsonb(dict(parsed.problems)) if parsed.problems else None,
-            ],
-        ).fetchone()  # fmt: skip
-        if not claimed:
+@dataclass(frozen=True)
+class Original:
+    feed: Feed
+    ref: dmd.FileRef
+    content: bytes = field(repr=False)
+    sha256: str
+    kept_at: datetime
+
+
+def land(root: Path, feed: Feed, ref: dmd.FileRef, content: bytes) -> Original:
+    """Keep the original before opening a database connection or decoding the bytes."""
+    _, digest = originals.keep(root, feed.id, ref.date, ref.name, content)
+    return Original(feed, ref, content, digest, datetime.now(UTC))
+
+
+def _record_resend(cur: psycopg.Cursor, original: Original) -> bool:
+    """Return whether the name is already claimed. Only new digests await review."""
+    feed, name, digest = original.feed.id, original.ref.name, original.sha256
+    key = (feed, name)
+    # Serialize the first claim and all its successors, even before a files row exists.
+    # A hash collision only makes two unrelated names wait for one another.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))", key)
+    first = cur.execute("SELECT sha256 FROM files WHERE feed = %s AND name = %s", key).fetchone()
+    if first is None:
+        return False
+    if first[0] == digest:
+        return True
+    latest = cur.execute(
+        "SELECT version, sha256 FROM file_versions WHERE feed = %s AND name = %s"
+        " ORDER BY version DESC LIMIT 1",
+        key,
+    ).fetchone()
+    version, previous = latest or (1, first[0])
+    added = cur.execute(
+        "INSERT INTO file_versions (feed, name, version, sha256, bytes, kept_at, replaces_sha256)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+        " ON CONFLICT (feed, name, sha256) DO NOTHING RETURNING 1",
+        (feed, name, version + 1, digest, len(original.content), original.kept_at, previous),
+    ).fetchone()
+    if added:
+        log.warning("%s %s: changed original, version %d awaits review", feed, name, version + 1)
+    return True
+
+
+def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
+    """Publish the first version and its rows atomically. A resend leaves published rows
+    alone and returns None, even when its bytes have changed."""
+    feed, ref = original.feed, original.ref
+    m = NAME.fullmatch(ref.name)
+    if not m or m[2] != ref.date:
+        raise ValueError(f"not a minute file for {ref.date}: {ref.name}")
+    with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+        if _record_resend(cur, original):
             return None
-        with conn.cursor().copy(f"COPY {table} ({', '.join(columns)}) FROM STDIN") as copy:
+        parsed = parse(dmd.text(ref, original.content), feed, ref.name)
+        cur.execute(
+            "INSERT INTO files (feed, name, day, minute, header, rows, sha256, bytes, kept_at, problems)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            [
+                feed.id, ref.name, date.fromisoformat(m[2]), time(int(m[3]), int(m[4])), parsed.header,
+                len(parsed.rows), original.sha256, len(original.content), original.kept_at,
+                Jsonb(dict(parsed.problems)) if parsed.problems else None,
+            ],
+        )  # fmt: skip
+        table, columns = ("quotes", QUOTE_COLUMNS) if feed.kind == "pre" else ("trades", TRADE_COLUMNS)
+        with cur.copy(f"COPY {table} ({', '.join(columns)}) FROM STDIN") as copy:
             for row in parsed.rows:
                 copy.write_row(row)
     return parsed

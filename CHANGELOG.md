@@ -11,6 +11,11 @@ no stable API: a minor version may change any public item, and the entry says ho
   runs of missing minutes. The explorer shows the count in the day's header and hatches the gaps
   on the activity chart.
 
+- The collector records the byte count and time each original was kept. It rechecks recent
+  minute files by SHA-256 and keeps changed versions for review without counting rows twice.
+  Run `markets-migrate` before restarting the collector. Python callers of `ingest.store` now
+  pass the original returned by `ingest.land` in place of decoded text and an optional digest.
+
 - `markets-sizes` reports storage by table, continuous aggregate and day, including chunk
   compression and the daily share of logical row bytes used by `raw`. Use `--json` for scripts.
 
@@ -25,6 +30,15 @@ no stable API: a minor version may change any public item, and the entry says ho
   round) and `collector.concurrency`. `database.url` is required. The `MARKETS_*` variables of
   the prototype are no longer read; the README's Configuration table lists every option, and
   `examples/minimal.toml` and `examples/full.toml` are starting points.
+
+- The reference-data model (`docs/REFERENCE_DATA.md`): legal entities, instruments, venues,
+  listings and series with dated identifiers, two clocks and a resolution record for every link;
+  its tables in `sql/reference_data.sql` (schema `ref`, PostgreSQL 17), with database guards,
+  checked at commit, for append-only history, evidence, decision times, series links that agree
+  with the feed's key, its ISIN's assignments and their listing's periods, feed conventions, and
+  what a model may not decide; anything derived from a model's decision is published as a
+  model's; concurrent writers are serialised per listing and per ISIN. Worked rows and as-of
+  tests run in CI, on their own and next to the main schema from the Python suite.
 
 - The working prototype: a Python package (`python/`, `markets_core`) with the collector
   (`markets-collect`) for the eight LSEG DMD feeds, the HTTP API that also serves the explorer

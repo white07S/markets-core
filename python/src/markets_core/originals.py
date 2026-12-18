@@ -29,20 +29,36 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
     digest = hashlib.sha256(content).hexdigest()
     folder = _folder(root, feed, date, name)
     folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    # A routine recheck should never write even a temporary copy. A previous attempt
+    # might have stopped between the link and the directory sync.
+    alternate = folder / f"{name}.{digest}"
+    if path.exists() and _sha256(path) == digest:
+        _fsync_dir(folder)
+        return path, digest
+    if alternate.exists():
+        _verify(alternate, digest)
+        _fsync_dir(folder)
+        return alternate, digest
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{name}.", suffix=".part")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-        path = folder / name
         if not _link(tmp, path) and _sha256(path) != digest:
-            path = folder / f"{name}.{digest}"
-            _link(tmp, path)  # if it exists, it holds these very bytes: its name is their digest
+            path = alternate
+            if not _link(tmp, path):
+                _verify(path, digest)
     finally:
         Path(tmp).unlink(missing_ok=True)
     _fsync_dir(folder)
     return path, digest
+
+
+def _verify(path: Path, digest: str) -> None:
+    if path.is_symlink() or _sha256(path) != digest:
+        raise OSError(f"{path}: existing file does not match its digest")
 
 
 def _folder(root: Path, feed: str, date: str, name: str) -> Path:
