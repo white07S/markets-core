@@ -5,7 +5,10 @@ from fastapi.testclient import TestClient
 
 from markets_core import queries
 from markets_core.api import create_app
-from markets_core.settings import load
+from markets_core.feeds import BY_ID
+from markets_core.settings import ROOT, load
+
+BASE = load(ROOT / "examples" / "minimal.toml", {})
 
 
 class FakePool:
@@ -13,8 +16,8 @@ class FakePool:
         return nullcontext(None)
 
 
-def client(env=None, **settings) -> TestClient:
-    return TestClient(create_app(replace(load(env or {}), **settings), pool=FakePool()))
+def client(**settings) -> TestClient:
+    return TestClient(create_app(replace(BASE, **settings), pool=FakePool()))
 
 
 def test_healthz_answers_ok():
@@ -36,7 +39,7 @@ def test_a_window_reaches_the_query_with_both_bounds(monkeypatch):
 
 def test_only_the_configured_feeds_are_listed_and_served(monkeypatch):
     monkeypatch.setattr(queries, "days", lambda conn: {"lse-post": [{"day": "2026-01-05"}]})
-    c = client({"MARKETS_FEEDS": "lse-post"})
+    c = client(feeds=(BY_ID["lse-post"],))
     assert [f["id"] for f in c.get("/api/feeds").json()] == ["lse-post"]
     assert c.get("/api/feeds/lse-pre/summary?day=2026-01-05").status_code == 404
 

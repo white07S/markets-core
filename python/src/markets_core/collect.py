@@ -7,27 +7,28 @@ Run with `markets-collect`; it runs until stopped.
 
 import logging
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import psycopg
 
-from markets_core import db, dmd, names, originals
-from markets_core.dmd import Client, DownloadError, FileRef
+from markets_core import db, dmd, logs, names, originals
+from markets_core.dmd import Client, DownloadError, FileRef, files
 from markets_core.feeds import Feed
 from markets_core.ingest import store
 from markets_core.settings import Settings, load_or_exit
 
 log = logging.getLogger("markets_core.collect")
-WORKERS = 4
 ROUND = 400  # files per round, so that a backfill shows up as it goes
 
 
 def missing(conn: psycopg.Connection, client: Client, feeds: tuple[Feed, ...]) -> list[tuple[Feed, FileRef]]:
     """The minute files in the catalogue not yet taken in, oldest first."""
     have = {(f, n) for f, n in conn.execute("SELECT feed, name FROM files WHERE day >= current_date - 3")}
-    todo = [(f, r) for f in feeds for r in client.files(f) if not r.archive and (f.id, r.name) not in have]
+    catalogue = client.catalogue()
+    todo = [
+        (f, r) for f in feeds for r in files(catalogue, f) if not r.archive and (f.id, r.name) not in have
+    ]
     return sorted(todo, key=lambda fr: (fr[1].date, fr[1].time or ""))
 
 
@@ -61,7 +62,7 @@ def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
 
 def files_loop(settings: Settings, stop: threading.Event) -> None:
     client = Client(dmd.http_client(settings.user_agent))
-    with ThreadPoolExecutor(WORKERS) as pool:
+    with ThreadPoolExecutor(settings.concurrency) as pool:
         while not stop.is_set():
             try:
                 with db.connect(settings.database_url) as conn:
@@ -85,7 +86,7 @@ def files_loop(settings: Settings, stop: threading.Event) -> None:
                         refresh(conn, done)
             except Exception:
                 log.exception("the round failed")
-            stop.wait(30)
+            stop.wait(settings.round_seconds)
 
 
 def names_loop(settings: Settings, stop: threading.Event) -> None:
@@ -102,21 +103,25 @@ def names_loop(settings: Settings, stop: threading.Event) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = load_or_exit()
+    logs.setup(settings.secrets())
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     log.info("feeds: %s; originals in %s", ", ".join(f.id for f in settings.feeds), settings.originals_dir)
-    stop = threading.Event()
-    threads = [
-        threading.Thread(target=loop, args=(settings, stop), daemon=True) for loop in (files_loop, names_loop)
-    ]
-    for t in threads:
-        t.start()
+    stop, ended = threading.Event(), threading.Event()
+
+    def run(loop) -> None:
+        try:
+            loop(settings, stop)
+        finally:
+            ended.set()
+
+    for loop in (files_loop, names_loop):
+        threading.Thread(target=run, args=(loop,), daemon=True).start()
     try:
-        while all(t.is_alive() for t in threads):
-            time.sleep(5)
+        ended.wait()  # the loops run until stopped, so a loop that returns has failed
     finally:
         stop.set()
+    raise SystemExit("markets-collect: a collector loop stopped (see the log); exiting")
 
 
 if __name__ == "__main__":

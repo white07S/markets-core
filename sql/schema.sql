@@ -1,6 +1,7 @@
 -- The markets database: delayed quotes and trades in TimescaleDB.
 -- Applied by `markets-migrate`; every statement can run again without harm. How long rows are
--- kept is not set here: the migrate step applies MARKETS_RETENTION_DAYS (unset: keep everything).
+-- kept is not set here: the migrate step applies the configuration's retention.days (unset:
+-- keep everything).
 
 CREATE EXTENSION IF NOT EXISTS timescaledb;
 

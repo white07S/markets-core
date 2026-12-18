@@ -14,6 +14,7 @@ from pathlib import Path
 import psycopg
 import pytest
 from fixtures import POST_UK, PRE
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
 from markets_core import migrate, queries, sizes
@@ -315,7 +316,7 @@ def test_sizes_rejects_non_daily_chunks(conn):
         sizes.report(conn)
 
 
-def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys):
+def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys, tmp_path):
     conn.execute("CALL remove_columnstore_policy('quotes')")
     conn.execute("CALL remove_columnstore_policy('trades')")
     store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
@@ -331,7 +332,13 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys):
         " SELECT 'ZZ0000000001', 'ok', string_agg(md5(i::text), '') FROM generate_series(1, 500) i"
     )
 
-    monkeypatch.setenv("MARKETS_DATABASE_URL", URL)
+    # The program reads the database from the configuration file, its password from a variable.
+    parts = conninfo_to_dict(URL)
+    password = parts.pop("password", "")
+    config = tmp_path / "markets.toml"
+    config.write_text(f'[database]\nurl = "{make_conninfo(**parts)}"\npassword_env = "TEST_DB_PASSWORD"\n')
+    monkeypatch.setenv("MARKETS_CONFIG", str(config))
+    monkeypatch.setenv("TEST_DB_PASSWORD", password)
     monkeypatch.setattr(sys, "argv", ["markets-sizes", "--json"])
     sizes.main()
     report = json.loads(capsys.readouterr().out)

@@ -1,0 +1,6 @@
+# The smallest configuration: only the database is required; every other option keeps its
+# default (see the README's Configuration table, or full.toml). The password is not written
+# here: libpq reads PGPASSWORD or ~/.pgpass, or name a variable in database.password_env.
+
+[database]
+url = "postgresql://markets@127.0.0.1:5432/markets"
