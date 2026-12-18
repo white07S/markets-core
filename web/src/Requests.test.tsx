@@ -2,7 +2,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
@@ -111,18 +111,23 @@ afterEach(() => {
 /** Waits for `check` to pass, letting React apply the answers that arrive meanwhile. */
 const until = (check: () => void) => act(() => vi.waitFor(check));
 
-async function open(address: string) {
+/** Shows the app at `address`; the router it returns moves through its history as a browser does. */
+async function mount(address: string) {
   // The app's own defaults (an answer stays fresh for a while), without retries.
   const client = new QueryClient({ defaultOptions: { queries: { ...QUERY_DEFAULTS.defaultOptions?.queries, retry: false } } });
+  const router = createMemoryRouter([{ path: "/", element: <App /> }], { initialEntries: [address] });
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[address]}>
-          <App />
-        </MemoryRouter>
+        <RouterProvider router={router} />
       </QueryClientProvider>,
     ),
   );
+  return router;
+}
+
+async function open(address: string) {
+  await mount(address);
   // Settle: the feeds' answer leads to the day's requests, whose answers lead to no more.
   await until(() => expect(container.textContent).toContain("Trades per minute"));
   await act(async () => {});
@@ -158,6 +163,24 @@ describe("the default view", () => {
     answers["/api/feeds/acme-post/day"] = FAILED;
     await open("/");
     await until(() => expect(container.textContent).toContain("Example plc"));
+    expect(paths()).toEqual([
+      "/api/feeds",
+      "/api/feeds/acme-post/coverage",
+      "/api/feeds/acme-post/day",
+      "/api/feeds/acme-post/instruments",
+      "/api/feeds/acme-post/summary",
+    ]);
+  });
+
+  it("gives way to a narrower window reached while the day's request is pending", async () => {
+    delete answers["/api/feeds/acme-post/day"];
+    const router = await mount("/");
+    await until(() => expect(requestOf("/api/feeds/acme-post/day")).toBeDefined());
+    const day = requestOf("/api/feeds/acme-post/day")!;
+    await act(() => router.navigate("/?from=08:00&to=09:00"));
+    await until(() => expect(container.textContent).toContain("Example plc"));
+    expect(day.signal?.aborted).toBe(true);
+    expect(live()).toEqual([]);
     expect(paths()).toEqual([
       "/api/feeds",
       "/api/feeds/acme-post/coverage",

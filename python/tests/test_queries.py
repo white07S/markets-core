@@ -99,12 +99,14 @@ class Recording:
 
 
 @pytest.mark.parametrize("feed", ["lse-pre", "lse-post"])
-def test_a_whole_day_sends_every_statement_in_one_pipeline_before_reading_any(feed):
+def test_a_whole_day_sends_every_statement_in_one_pipeline_and_reads_after_it(feed):
+    """Psycopg waits for the server when a result is read inside a pipeline, and again for the
+    Sync when the pipeline closes: reading only after it closes keeps the day to one wait."""
     conn = Recording()
     out = queries.day(conn, BY_ID[feed], date(2026, 1, 5), 10)
-    sends = [e for e in conn.events if e[0] == "send"]
-    first_read = next(i for i, e in enumerate(conn.events) if e[0] == "read")
-    assert all(piped for _, piped in conn.events)
-    assert len(sends) == first_read  # one round trip: nothing is read until all is sent
+    sends = [piped for event, piped in conn.events if event == "send"]
+    reads = [piped for event, piped in conn.events if event == "read"]
+    assert sends and all(sends)
+    assert reads and not any(reads)
     assert set(out) == {"summary", "coverage", "instruments"}
     assert out["instruments"]["sort"] == ("updates" if feed == "lse-pre" else "notional")

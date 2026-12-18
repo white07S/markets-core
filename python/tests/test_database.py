@@ -24,6 +24,7 @@ import psycopg
 import pytest
 from botocore.exceptions import ClientError
 from fixtures import POST_UK, PRE
+from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
@@ -816,6 +817,31 @@ def test_a_whole_day_in_one_call_answers_what_the_separate_queries_do(conn, stor
     empty_day = queries.day(conn, post, date(2026, 1, 7), 10)
     assert empty_day["summary"]["rows"] == 0 and empty_day["instruments"]["total"] == 0
     assert empty_day["coverage"]["expected"] == 0
+
+
+@pytest.mark.parametrize("feed", ["lse-pre", "lse-post"])
+def test_a_whole_day_is_one_round_trip_to_the_database(conn, store, tmp_path, feed):
+    """From libpq's trace: the client sends every statement and the one Sync before it receives
+    anything, so it waits once. (Closing the pipeline also sends a Flush after the Sync, which
+    adds no wait; a read inside the pipeline would instead receive results before the Sync.)"""
+    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
+    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+    trace = tmp_path / "libpq.trace"
+    with trace.open("w") as out:
+        conn.pgconn.trace(out.fileno())
+        conn.pgconn.set_trace_flags(pq.Trace.SUPPRESS_TIMESTAMPS | pq.Trace.REGRESS_MODE)
+        try:
+            queries.day(conn, BY_ID[feed], date(2026, 1, 5), 10)
+        finally:
+            conn.pgconn.untrace()
+    # A message is a line "F|B<tab>length<tab>type..."; a statement's own newlines continue it.
+    lines = trace.read_text().splitlines()
+    messages = [tuple(line.split("\t")[::2][:2]) for line in lines if line[:2] in ("F\t", "B\t")]
+    first_received = next(i for i, (side, _) in enumerate(messages) if side == "B")
+    before, after = messages[:first_received], messages[first_received:]
+    assert [m for _, m in before].count("Execute") >= 5 and ("F", "Sync") in before, messages
+    assert {m for side, m in after if side == "F"} <= {"Flush"}, messages
+    assert [m for _, m in messages].count("Sync") == 1
 
 
 def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn, store):
