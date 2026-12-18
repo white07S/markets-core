@@ -242,7 +242,7 @@ beside `compose.yaml`:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `MARKETS_DATABASE_PASSWORD` | the database password, given to the programs as `PGPASSWORD`; for `db`, set it before the first start, which fixes it | `markets` (the database is not published on the host) |
+| `MARKETS_DATABASE_PASSWORD` | the database password, given to the programs as `PGPASSWORD`; for `db`, set it before the first start, which fixes it. Compose refuses to start without it: `db` is not published on the host, but the host's users can still reach it on its bridge address | required |
 | `MARKETS_PORT` | the explorer's port on the host | `7100` |
 | `MARKETS_IMAGE` | the image to run | `markets-core:local`, built from the `Dockerfile` |
 | `OPENFIGI_API_KEY` | passed to `collector` and `api`, for `names.openfigi_key_env = "OPENFIGI_API_KEY"` | empty |
