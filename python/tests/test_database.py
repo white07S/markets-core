@@ -14,7 +14,7 @@ from base64 import b64encode
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -92,7 +92,6 @@ def conn(bare):
     """A database at the current schema."""
     migrate.migrate(bare, None)
     migrate.migrate(bare, None)  # a second run changes nothing
-    quiet(bare)
     return bare
 
 
@@ -1196,9 +1195,38 @@ def test_retention_drops_rows_and_their_summaries_together(conn, store):
     assert queries.summary(conn, post, *WHOLE)["rows"] == 1
 
 
+def utc_date(t: datetime) -> date:
+    return t.astimezone(UTC).date()
+
+
 def waiting(conn, pid: int) -> bool:
     row = conn.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", [pid]).fetchone()
     return row is not None and row["wait_event_type"] == "Lock"
+
+
+def in_thread(errors: list):
+    """`run(target, connection, *args)` starts target in a daemon thread, keeping its database
+    errors in `errors` for the test to assert on."""
+
+    def run(target, c, *args) -> threading.Thread:
+        def body():
+            try:
+                target(c, *args)
+            except psycopg.Error as e:  # reported by the test's assertion
+                errors.append(e)
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        return thread
+
+    return run
+
+
+def wait_for_lock(conn, pid: int, what: str) -> None:
+    deadline = time.monotonic() + 20
+    while not waiting(conn, pid):
+        assert time.monotonic() < deadline, f"{what} did not start"
+        time.sleep(0.05)
 
 
 def test_a_rebuild_holds_back_files_of_its_day_only_and_loses_none(conn, store):
@@ -1207,17 +1235,7 @@ def test_a_rebuild_holds_back_files_of_its_day_only_and_loses_none(conn, store):
     post = BY_ID["lse-post"]
     store(conn, post, POST_FILE, POST_UK)
     errors: list[psycopg.Error] = []
-
-    def run(target, c, *args) -> threading.Thread:
-        def body():
-            try:
-                target(c, *args)
-            except psycopg.Error as e:  # reported by the assertion below
-                errors.append(e)
-
-        thread = threading.Thread(target=body, daemon=True)
-        thread.start()
-        return thread
+    run = in_thread(errors)
 
     # Closed in reverse order: the blocker first, so a failure here cannot leave the threads stuck.
     with connect() as rebuilder, connect() as loader, connect() as blocker:
@@ -1226,10 +1244,7 @@ def test_a_rebuild_holds_back_files_of_its_day_only_and_loses_none(conn, store):
         blocker.execute("SELECT * FROM serving.trades_day WHERE day = '2026-01-05' FOR UPDATE")
         pid = rebuilder.info.backend_pid
         rebuild = run(serving.rebuild, rebuilder, date(2026, 1, 5))
-        deadline = time.monotonic() + 20
-        while not waiting(conn, pid):
-            assert time.monotonic() < deadline, "the rebuild did not start"
-            time.sleep(0.05)
+        wait_for_lock(conn, pid, "the rebuild")
 
         with connect() as other:
             other.execute("SET lock_timeout = '5s'")
@@ -1246,4 +1261,86 @@ def test_a_rebuild_holds_back_files_of_its_day_only_and_loses_none(conn, store):
         assert not rebuild.is_alive() and not late.is_alive() and errors == []
 
     assert count(conn, "SELECT count(*) AS n FROM trades") == 5 + 1 + 1
+    assert summaries(conn) == recomputed(conn)
+
+
+def test_a_file_of_an_expired_day_waits_for_retention_and_keeps_its_summaries(conn, store):
+    """While the retention job runs, a file of a day it has expired waits; afterwards its rows and
+    summaries are both there."""
+    post = BY_ID["lse-post"]
+    store(conn, post, POST_FILE, POST_UK)  # 2026-01-05, long past 30 days
+    migrate.apply_retention(conn, 30)
+    quiet(conn)
+    job = conn.execute(
+        "SELECT job_id FROM timescaledb_information.jobs WHERE proc_schema = 'serving'"
+    ).fetchone()["job_id"]
+    errors: list[psycopg.Error] = []
+    run = in_thread(errors)
+    with connect() as retention, connect() as loader, connect() as blocker:
+        # Hold a summary row of the expired day, so the job stays in progress.
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT * FROM serving.trades_day WHERE day = '2026-01-05' FOR UPDATE")
+        running = run(lambda c: c.execute("CALL run_job(%s)", [job]), retention)
+        wait_for_lock(conn, retention.info.backend_pid, "the retention job")
+
+        late = trades_file("ZZ0000000001;10;5;GBP;XLON;2026-01-07T10:00:10Z")
+        backfill = run(store, loader, post, "XLON-post-2026-01-07T10_00.csv", late)
+        time.sleep(0.5)
+        assert backfill.is_alive(), "a file loaded while the retention job ran"
+        blocker.execute("COMMIT")
+        running.join(30)
+        backfill.join(30)
+        assert not running.is_alive() and not backfill.is_alive() and errors == []
+    assert count(conn, "SELECT count(*) AS n FROM trades") == 1
+    assert summaries(conn) == recomputed(conn)
+
+
+def test_an_upgrade_stops_the_old_retention_of_rows_before_it_builds_summaries(conn, monkeypatch):
+    """A database from before the summaries drops rows with TimescaleDB's own retention policies.
+    They are gone before the upgrade builds the summaries, or one could drop rows already summed."""
+    for table in ("quotes", "trades"):
+        conn.execute("SELECT add_retention_policy(%s, INTERVAL '30 days')", [table])
+    conn.execute("UPDATE schema_version SET version = %s", [migrate.SERVING_SINCE - 1])
+    policies = (
+        "SELECT count(*) AS n FROM timescaledb_information.jobs"
+        " WHERE proc_name = 'policy_retention' AND hypertable_name IN ('quotes', 'trades')"
+    )
+    seen = []
+    build = serving.rebuild_all
+
+    def spy(c):
+        seen.append(count(c, policies))
+        build(c)
+
+    monkeypatch.setattr(serving, "rebuild_all", spy)
+    migrate.migrate(conn, 30)
+    assert seen == [0]
+    assert _retention(conn) == dict.fromkeys(migrate.RETAINED, "30 days")
+
+
+def test_retention_keeps_the_summaries_of_rows_a_longer_chunk_still_holds(conn, store):
+    """Chunks made under a longer interval stay after the interval is set back to a day; one that
+    straddles the cut-off keeps its rows, and so their summaries."""
+    post = BY_ID["lse-post"]
+    conn.execute("SELECT set_chunk_time_interval('trades', INTERVAL '7 days')")
+    today = datetime.now(UTC).date()
+    for back in range(60, 68):  # a day that is not the last of its chunk
+        held = today - timedelta(days=back)
+        text = trades_file(f"ZZ0000000001;10;5;GBP;XLON;{held}T10:00:10Z")
+        store(conn, post, f"XLON-post-{held}T10_00.csv", text)
+        at = datetime(held.year, held.month, held.day, 10, tzinfo=UTC)
+        end = conn.execute(
+            "SELECT range_end FROM timescaledb_information.chunks WHERE hypertable_name = 'trades'"
+            " AND range_start <= %s AND range_end > %s",
+            [at, at],
+        ).fetchone()["range_end"]
+        if utc_date(end) > held + timedelta(days=1):
+            break
+    else:
+        pytest.fail("every day tried was the last of its chunk")
+    conn.execute("SELECT set_chunk_time_interval('trades', INTERVAL '1 day')")
+    migrate.apply_retention(conn, (today - held).days - 1)  # the cut-off: the day after `held`
+    retention_jobs(conn)
+    cut = at.replace(hour=0) + timedelta(days=1)
+    assert count(conn, "SELECT count(*) AS n FROM trades WHERE published < %s", cut) >= 1
     assert summaries(conn) == recomputed(conn)
