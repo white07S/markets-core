@@ -116,8 +116,8 @@ def instruments(
     else:
         agg = """SELECT isin, currency, sum(trades)::bigint AS trades, sum(qty) AS volume,
                    sum(notional) AS notional, sum(price_qty) / nullif(sum(priced_qty), 0) AS vwap,
-                   first(open, first_at) FILTER (WHERE open IS NOT NULL) AS first_price,
-                   last(close, last_at) FILTER (WHERE close IS NOT NULL) AS last_price,
+                   first(open, priced_first_at) FILTER (WHERE open IS NOT NULL) AS first_price,
+                   last(close, priced_last_at) FILTER (WHERE close IS NOT NULL) AS last_price,
                    min(low) AS low, max(high) AS high,
                    string_agg(DISTINCT venue, ' ') AS venues, max(last_at) AS last
                  FROM trades_1m WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s
@@ -151,17 +151,19 @@ def candles(
     for quotes (`currency` is then ignored). Trades need a currency."""
     width = INTERVALS.get(interval, "1 minute")
     p = [width, feed.id, isin, start, end]
+    # Open and close are ordered by the times of the rows that set them: for trades, priced ones.
     if feed.kind == "pre":
-        view, volume, only = "quotes_1m", "sum(updates)::float8", ""
+        view, volume, only, first_at, last_at = "quotes_1m", "sum(updates)::float8", "", "first_at", "last_at"
     else:
         if currency is None:
             raise ValueError("trade candles are per currency")
         view, volume, only = "trades_1m", "sum(qty)", " AND coalesce(currency, '') = %s"
+        first_at, last_at = "priced_first_at", "priced_last_at"
         p.append(currency)
     return conn.execute(
         f"""SELECT time_bucket(%s::interval, bucket) AS t,
-                   first(open, first_at) FILTER (WHERE open IS NOT NULL) AS open, max(high) AS high,
-                   min(low) AS low, last(close, last_at) FILTER (WHERE close IS NOT NULL) AS close,
+                   first(open, {first_at}) FILTER (WHERE open IS NOT NULL) AS open, max(high) AS high,
+                   min(low) AS low, last(close, {last_at}) FILTER (WHERE close IS NOT NULL) AS close,
                    {volume} AS volume
             FROM {view} WHERE feed = %s AND isin = %s AND bucket >= %s AND bucket < %s{only}
             GROUP BY 1 HAVING count(close) > 0 ORDER BY 1""",
