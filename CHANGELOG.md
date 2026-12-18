@@ -6,6 +6,11 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- The collector records the byte count and time each original was kept. It rechecks recent
+  minute files by SHA-256 and keeps changed versions for review without counting rows twice.
+  Run `markets-migrate` before restarting the collector. Python callers of `ingest.store` now
+  pass the original returned by `ingest.land` in place of decoded text and an optional digest.
+
 - `markets-sizes` reports storage by table, continuous aggregate and day, including chunk
   compression and the daily share of logical row bytes used by `raw`. Use `--json` for scripts.
 
