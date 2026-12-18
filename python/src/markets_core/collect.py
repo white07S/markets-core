@@ -95,7 +95,7 @@ def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
 
 
 def files_loop(settings: Settings, stop: threading.Event) -> None:
-    client = Client(dmd.http_client(settings.user_agent))
+    client = Client(dmd.http_client(settings.user_agent), settings.dmd_url)
     after = ("", "")
     with ThreadPoolExecutor(settings.concurrency) as pool:
         while not stop.is_set():

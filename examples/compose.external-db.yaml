@@ -1,0 +1,11 @@
+# A database of your own instead of the stack's `db` service. Name it in markets.toml
+# (database.url) and give its password in MARKETS_DATABASE_PASSWORD, then:
+#
+#   docker compose -f compose.yaml -f examples/compose.external-db.yaml up
+#
+# (or set COMPOSE_FILE=compose.yaml:examples/compose.external-db.yaml in .env). The database
+# needs the TimescaleDB extension available; markets-migrate creates the schema.
+services:
+  db: !reset null
+  migrate:
+    depends_on: !reset {}

@@ -6,6 +6,16 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,
+  the schema step, the collector and the API with the explorer (on `localhost:7100`) from one
+  image (`Dockerfile`), with an optional S3-compatible store under the profile `s3` (Versity S3
+  Gateway, its bucket created on start). `examples/compose.external-db.yaml` leaves the database
+  out for one of your own. Each release tag publishes the image to
+  `ghcr.io/white07s/markets-core:<tag>`, with its digest in the release notes.
+
+- New option `collector.dmd_url`: the DMD site's API the collector asks (default
+  `https://dmd.lseg.com/api/web`), for a mirror or a test feed.
+
 - Coverage per feed and day: `GET /api/feeds/{feed}/coverage?day=YYYY-MM-DD` gives the minutes
   expected (the feed's first to last file of the day), seen, confirmed empty and missing, and the
   runs of missing minutes. The explorer shows the count in the day's header and hatches the gaps

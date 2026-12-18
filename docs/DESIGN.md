@@ -327,4 +327,5 @@ with a different command; it is built and smoke-tested in CI and published for e
 - **Open:** price scales and units per feed and notation.
 - **Open:** exactly which fields define a series per feed.
 - **Open:** segment-by choice for sparse series in the columnstore.
-- **Open:** which S3-compatible store the `s3` profile runs (licence, image upkeep, footprint).
+- **Decided:** the `s3` profile runs the Versity S3 Gateway (Apache-2.0, released about monthly,
+  a 39 MB image, objects kept as plain files); MinIO's community images are no longer published.
