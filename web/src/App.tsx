@@ -223,10 +223,11 @@ function WindowBar({ day, coverage, view }: { day: Day; coverage: Outcome<Covera
           type="time"
           step={60}
           value={view.end ? lastMinuteOf(view.end) : last}
-          onChange={(e) => view.set({ to: e.target.value ? endAfter(e.target.value) : null, page: null })}
+          onChange={(e) => view.set({ to: e.target.value || view.end === "00:00" ? endAfter(e.target.value) : null, page: null })}
           className={input}
         />
         <span>UTC</span>
+        {view.end === "00:00" && <span>Empty window (ends at 00:00)</span>}
         {!whole && (
           <button
             type="button"

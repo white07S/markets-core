@@ -46,11 +46,12 @@ const clock = (total: number) => `${String(Math.floor(total / 60)).padStart(2, "
 /**
  * The window's end as a time input shows it: the last minute inside the window, since the API's
  * exclusive end can be "24:00", which a time input cannot hold. "24:00" shows as "23:59".
+ * At "00:00" there is no included minute, so the input is empty.
  */
-export const lastMinuteOf = (end: string) => clock(Math.max(0, minutes(end) - 1));
+export const lastMinuteOf = (end: string) => end === "00:00" ? "" : clock(minutes(end) - 1);
 
 /** The API's exclusive end for a window through the minute `through`: "23:59" gives "24:00". */
-export const endAfter = (through: string) => clock(Math.min(24 * 60, minutes(through) + 1));
+export const endAfter = (through: string) => through ? clock(Math.min(24 * 60, minutes(through) + 1)) : "00:00";
 
 /** A gap as seconds since the epoch: its first and last missing minute. */
 export type GapSpan = { from: number; to: number };
