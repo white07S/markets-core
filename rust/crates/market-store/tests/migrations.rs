@@ -70,6 +70,89 @@ fn timescaledb_migrations() -> Result {
         &SqlState::INSUFFICIENT_PRIVILEGE,
     )?;
     tx.rollback()?;
+    upgrade_from_v2(&mut client)?;
+    Ok(())
+}
+
+/// A v2 store with a compressed trade chunk takes migration 3, which replaces the trade price
+/// checks: a report without a price may then keep its unit and notation, and need not give a
+/// reason.
+fn upgrade_from_v2(client: &mut postgres::Client) -> Result {
+    let v2 = concat!(
+        include_str!("../migrations/002_ledger.sql"),
+        include_str!("../migrations/002_events.sql"),
+        include_str!("../migrations/002_serving.sql"),
+        include_str!("../migrations/002_roles.sql"),
+    );
+    let mut tx = client.transaction()?;
+    tx.batch_execute(
+        "CREATE SCHEMA ingestion;
+         CREATE TABLE ingestion.schema_version (
+             version integer PRIMARY KEY,
+             checksum bytea NOT NULL CHECK (octet_length(checksum) = 32)
+         );",
+    )?;
+    tx.batch_execute(v2)?;
+    tx.execute(
+        "INSERT INTO ingestion.schema_version VALUES (2, sha256($1))",
+        &[&v2.as_bytes()],
+    )?;
+    let report = |line: i64, price: &str, unit: &str, notation: &str, missing: &str| {
+        format!(
+            "INSERT INTO market.trade_reports
+                (chunk_time, batch_id, feed_id, series_id, file_version_id, line, raw_line,
+                 received_ns, published_ns, lifecycle, flags, price, price_unit, notation, missing_price)
+             VALUES ('epoch', 1, 'example', 1, 1, {line}, 'report', 1001, 0, 'new', '{{}}',
+                     {price}, {unit}, {notation}, {missing})"
+        )
+    };
+    tx.batch_execute(&format!(
+        "INSERT INTO ingestion.file_versions
+            (feed_id, logical_name, sha256, header, received_ns, available_ns, availability)
+         VALUES ('example', 'post', sha256('post'), '{{}}', 1001, 1001, 'observed');
+         INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
+             VALUES ('example', 'isin', 'QZ4417020139', 'ZXAA', 'EUR');
+         INSERT INTO ingestion.batches VALUES (1, 1, 2000, 3, 0, 0);
+         {};
+         {};
+         DO $$
+         DECLARE chunk regclass;
+         BEGIN
+             SELECT public.show_chunks('market.trade_reports') INTO STRICT chunk;
+             CALL public.convert_to_columnstore(chunk);
+         END $$;",
+        report(1, "1.5", "'EUR'", "'MONE'", "NULL"),
+        report(2, "NULL", "NULL", "NULL", "'PNDG'"),
+    ))?;
+    // Refused by v2: a unit and notation without a price, and no reason.
+    refused(
+        &mut tx,
+        &report(3, "NULL", "'EUR'", "'PERC'", "NULL"),
+        &SqlState::CHECK_VIOLATION,
+    )?;
+    migrate(&mut tx)?;
+    tx.batch_execute(&report(3, "NULL", "'EUR'", "'PERC'", "NULL"))?;
+    tx.batch_execute(&report(4, "NULL", "'EUR'", "'PERC'", "'NOAP'"))?;
+    // Still refused: both a price and a reason, and a price on a late quote row.
+    refused(
+        &mut tx,
+        &report(5, "1", "'EUR'", "NULL", "'PNDG'"),
+        &SqlState::CHECK_VIOLATION,
+    )?;
+    refused(
+        &mut tx,
+        "INSERT INTO market.late_events
+            (chunk_time, batch_id, feed_id, series_id, file_version_id, line, raw_line,
+             received_ns, distributed_ns, stream, price_unit)
+         VALUES (market.floor_micros(1001), 1, 'example', 1, 1, 6, 'late', 1001, 0, 'quote', 'EUR')",
+        &SqlState::CHECK_VIOLATION,
+    )?;
+    check(
+        &mut tx,
+        "SELECT count(*) = 4 AND count(*) FILTER (WHERE price IS NULL AND price_unit = 'EUR') = 2
+           FROM market.trade_reports",
+    )?;
+    tx.rollback()?;
     Ok(())
 }
 

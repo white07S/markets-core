@@ -106,9 +106,6 @@ pub enum RowProblem {
     OtherFeed,
     /// Its line does not follow the previous row's: lines must be unique and ascending.
     LineOrder,
-    /// A trade report without a price and without a reason for it. Schema v2 requires one of
-    /// the two.
-    MissingPriceWithoutReason,
     /// The raw line contains a NUL character, which PostgreSQL text cannot hold.
     NulInRawLine,
 }
@@ -276,12 +273,6 @@ fn check_rows(version: &FileVersion, rows: &[Row<'_>]) -> Result<(), LedgerError
         }
         if row.raw.contains('\0') {
             return Err(fail(RowProblem::NulInRawLine));
-        }
-        if let Event::Trade(trade) = row.event
-            && let TradePrice::Missing(missing) = &trade.fields().price
-            && missing.reason.is_none()
-        {
-            return Err(fail(RowProblem::MissingPriceWithoutReason));
         }
         previous = Some(source.line);
     }
@@ -498,7 +489,7 @@ struct Trade<'a> {
 }
 
 fn trade(fields: &TradeFields) -> Trade<'_> {
-    // Schema v2 stores a unit and notation only with a price.
+    // A report without a price keeps its unit, its notation and its reason, if it gives one.
     let (price, unit, notation, missing) = match &fields.price {
         TradePrice::Reported(price) => (
             Some(Numeric(price.value)),
@@ -506,7 +497,12 @@ fn trade(fields: &TradeFields) -> Trade<'_> {
             price.notation.map(Notation::code),
             None,
         ),
-        TradePrice::Missing(missing) => (None, None, None, missing.reason.map(|reason| reason.code())),
+        TradePrice::Missing(missing) => (
+            None,
+            Some(unit(&missing.unit)),
+            missing.notation.map(Notation::code),
+            missing.reason.map(|reason| reason.code()),
+        ),
     };
     Trade {
         published: fields.published.map(|at| at.utc().nanos()),

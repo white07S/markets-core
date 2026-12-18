@@ -19,6 +19,8 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -32,6 +34,7 @@ use market_core::{
     TransactionId, UtcNanos,
 };
 use market_core::{DistributedAt, EventTime};
+use market_ingest::{dmd_feed, parse};
 use market_store::ledger::{self, Commit, Content, File, LedgerError, Opened, Row, RowProblem};
 use market_store::migrate;
 use postgres::error::SqlState;
@@ -74,8 +77,8 @@ impl Scratch {
                 "the ledger test creates the markets_* roles; run it on a cluster without them".into(),
             );
         }
-        // Each on its own: neither may run inside a transaction block.
-        server.batch_execute(&format!("DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)"))?;
+        // Fails if the database exists: never take over, or later drop, one this suite did
+        // not create.
         server.batch_execute(&format!("CREATE DATABASE {DATABASE}"))?;
         let mut config = server_config;
         config.dbname(DATABASE);
@@ -207,9 +210,10 @@ fn trade_fields(feed: &FeedId, id: FileVersionId, line: u32, start: i64) -> Trad
         distributed: None,
         sequence: None,
         price: if line.is_multiple_of(2) {
+            // Every other missing price states no reason: none is invented.
             TradePrice::Missing(MissingPrice {
-                reason: Some(MissingPriceReason::Pending),
-                notation: None,
+                reason: (!line.is_multiple_of(4)).then_some(MissingPriceReason::Pending),
+                notation: Some(Notation::Percentage),
                 unit: eur,
             })
         } else {
@@ -305,6 +309,7 @@ fn head(client: &mut Client) -> Result<i64> {
 #[test]
 fn batch_ledger() -> Result {
     let _serial = SERIAL.lock().unwrap();
+    an_existing_database_is_left_alone()?;
     let Some(scratch) = Scratch::create()? else {
         return Ok(());
     };
@@ -316,6 +321,104 @@ fn batch_ledger() -> Result {
     late_rows(&mut admin, &mut writer)?;
     concurrent_writers(&scratch, &mut admin)?;
     refusals(&mut admin, &mut writer)?;
+    parser_fixtures(&mut admin, &mut writer)?;
+    Ok(())
+}
+
+/// A database of the suite's name that the suite did not create is refused, not replaced.
+fn an_existing_database_is_left_alone() -> Result {
+    let Some(config) = common::config()? else {
+        return Ok(());
+    };
+    let mut server = config.connect(NoTls)?;
+    server.batch_execute(&format!("CREATE DATABASE {DATABASE}"))?;
+    let mut theirs = config.clone();
+    theirs.dbname(DATABASE);
+    theirs
+        .connect(NoTls)?
+        .batch_execute("CREATE TABLE kept (note text)")?;
+    let taken = Scratch::create();
+    assert!(taken.is_err(), "took over an existing database");
+    drop(taken);
+    let kept: bool = theirs
+        .connect(NoTls)?
+        .query_one("SELECT to_regclass('kept') IS NOT NULL", &[])?
+        .get(0);
+    assert!(kept, "an existing database lost its tables");
+    server.batch_execute(&format!("DROP DATABASE {DATABASE} WITH (FORCE)"))?;
+    Ok(())
+}
+
+/// Every DMD fixture of the parser commits as parsed, including a trade report with a blank
+/// price and no reason, and missing prices keep their unit and notation.
+fn parser_fixtures(admin: &mut Client, writer: &mut Client) -> Result {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../market-ingest/tests/fixtures/dmd");
+    let mut files = Vec::new();
+    for feed in fs::read_dir(&root)? {
+        for file in fs::read_dir(feed?.path())? {
+            let path = file?.path();
+            if path.extension().is_some_and(|ext| ext == "csv") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    assert!(files.len() >= 4, "{files:?}");
+    for path in files {
+        let feed_id = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let feed = dmd_feed(feed_id).unwrap().feed()?;
+        let bytes = fs::read(&path)?;
+        let key = key(feed_id, name);
+        let id = reserve(writer, &key)?;
+        let parsed = parse(&feed, id, &bytes)?;
+        // The parser numbers data lines from 1 after the header, as `lines()` indexes them.
+        let lines: Vec<&str> = std::str::from_utf8(&bytes)?.lines().collect();
+        let rows: Vec<Row<'_>> = parsed
+            .events
+            .iter()
+            .map(|event| Row {
+                event,
+                raw: lines[usize::try_from(event.line().get()).unwrap()],
+            })
+            .collect();
+        let rejections = parsed.rejection_counts();
+        let version = FileVersion {
+            id,
+            key,
+            received: ReceivedAt::new(UtcNanos::from_nanos(T0)),
+            available: AvailableAt::observed(UtcNanos::from_nanos(T0)),
+        };
+        let file = File {
+            version: &version,
+            header: &parsed.header,
+            content: Content::Parsed {
+                rows: &rows,
+                rejections: &rejections,
+            },
+        };
+        assert!(
+            matches!(
+                ledger::commit(writer, &file)?,
+                Commit::Applied { batch: Some(_), .. }
+            ),
+            "{name}"
+        );
+        let stored: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM ingestion.source_rows WHERE file_version_id = $1",
+                &[&id.get()],
+            )?
+            .get(0);
+        assert_eq!(stored, i64::try_from(rows.len())?, "{name}");
+    }
+    check(
+        admin,
+        "SELECT price IS NULL AND missing_price IS NULL AND price_unit = 'GBP'
+                AND raw_line LIKE '%;T-0005;%'
+           FROM market.trade_reports JOIN ingestion.file_versions USING (file_version_id)
+          WHERE feed_id = 'lse-post' AND transaction_id = 'T-0005'",
+    )?;
     Ok(())
 }
 
@@ -397,9 +500,10 @@ fn retry_after_failed_commit(admin: &mut Client, writer: &mut Client) -> Result 
         admin,
         &format!(
             "SELECT count(*) = 40 AND count(DISTINCT line) = 40 AND bool_and(file_version_id = {id})
-                AND count(price) = 20 AND bool_and(price IS NULL OR (price::text = '-0.5'
-                    AND price_unit = 'EUR' AND notation = 'PERC'))
-                AND count(*) FILTER (WHERE missing_price = 'PNDG' AND price_unit IS NULL) = 20
+                AND count(price) = 20 AND bool_and(price IS NULL OR price::text = '-0.5')
+                AND bool_and(price_unit = 'EUR' AND notation = 'PERC')
+                AND count(*) FILTER (WHERE price IS NULL AND missing_price = 'PNDG') = 10
+                AND count(*) FILTER (WHERE price IS NULL AND missing_price IS NULL) = 10
                 AND bool_and(notional::text = '12345678901234567890.12345678' AND quantity = 1000000
                     AND lifecycle = 'new' AND flags = '{{}}' AND execution_mic = 'XOFF')
                 AND bool_and(chunk_time = market.floor_micros(published_ns) AND executed_ns = published_ns - 10)
@@ -601,21 +705,6 @@ fn refusals(admin: &mut Client, writer: &mut Client) -> Result {
 
     // Rows that cannot be stored are refused before anything is written.
     let mut e = Fixture::reserved(writer, key("example-post", "e.csv"), Stream::Trades, 3, T0)?;
-    let mut fields = trade_fields(&e.version.key.feed, e.version.id, 2, T0);
-    fields.price = TradePrice::Missing(MissingPrice {
-        reason: None,
-        notation: None,
-        unit: PriceUnit::Currency(Currency::parse("EUR")?),
-    });
-    let valid = e.events.clone();
-    e.events[1] = Event::Trade(TradeEvent::new(fields).unwrap());
-    let refused = e.commit(writer);
-    assert!(
-        matches!(refused, Err(LedgerError::Row { line, problem: RowProblem::MissingPriceWithoutReason })
-            if line.get() == 2),
-        "{refused:?}"
-    );
-    e.events = valid;
     e.events.swap(0, 1);
     assert!(matches!(
         e.commit(writer),

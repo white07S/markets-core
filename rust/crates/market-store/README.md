@@ -102,9 +102,10 @@ any update that moves `ingested` back). A file refused as a whole is recorded
 with `Content::Refused { reason }`: its version and reason, without a batch.
 
 Rows are checked before anything is written. A row of another version or feed,
-lines out of order, a NUL character in a raw line, and a trade with neither a
-price nor a missing-price reason (schema v2 requires one) are refused with
-`LedgerError::Row`. Schema v2 keeps no unit or notation for a missing price.
+lines out of order, and a NUL character in a raw line are refused with
+`LedgerError::Row`. A trade report without a price keeps its unit, its notation
+and its reason; a blank price with no reason stays without one (migration 3
+replaces the v2 checks that required a reason and dropped the unit).
 
 ## Tests
 
