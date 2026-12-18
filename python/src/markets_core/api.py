@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from markets_core import db, queries
+from markets_core import db, logs, queries
 from markets_core.feeds import FLAGS, MICS, NOTES, Feed
 from markets_core.settings import Settings, load_or_exit
 
@@ -155,7 +155,9 @@ def main() -> None:
     import uvicorn
 
     settings = load_or_exit()
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
+    logs.setup(settings.secrets())
+    # log_config=None: uvicorn's loggers go through the redacting root handler, not their own.
+    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_config=None)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,6 @@ The site's data comes from `https://dmd.lseg.com/api/web`:
 
 import gzip
 import re
-import threading
-import time
 from dataclasses import dataclass
 
 import httpx
@@ -16,7 +14,6 @@ import httpx
 from markets_core.feeds import Feed
 
 API = "https://dmd.lseg.com/api/web"
-CATALOGUE_TTL = 60  # seconds; new files appear once a minute
 
 
 class DownloadError(Exception):
@@ -36,26 +33,24 @@ class FileRef:
         return self.name.endswith(".gz")
 
 
+Catalogue = dict[str, list[FileRef]]  # by market title
+
+
+def files(catalogue: Catalogue, feed: Feed) -> list[FileRef]:
+    """The feed's files in the catalogue, newest first."""
+    refs = catalogue.get(feed.title, [])
+    return sorted(refs, key=lambda r: (r.date, r.time or ""), reverse=True)
+
+
 class Client:
     def __init__(self, http: httpx.Client):
         self.http = http
-        self._catalogue: dict[str, list[FileRef]] = {}
-        self._fetched_at = 0.0
-        self._lock = threading.Lock()
 
-    def catalogue(self) -> dict[str, list[FileRef]]:
-        with self._lock:
-            if time.time() - self._fetched_at > CATALOGUE_TTL or not self._catalogue:
-                body = self.http.get(f"{API}/files").raise_for_status().json()
-                details = body["result"]["initialPayloadResponse"]["fileDetails"]
-                self._catalogue = {title: [_ref(f) for f in files] for title, files in details.items()}
-                self._fetched_at = time.time()
-            return self._catalogue
-
-    def files(self, feed: Feed) -> list[FileRef]:
-        """The feed's files in the catalogue, newest first."""
-        refs = self.catalogue().get(feed.title, [])
-        return sorted(refs, key=lambda r: (r.date, r.time or ""), reverse=True)
+    def catalogue(self) -> Catalogue:
+        """Every file the site lists now; asked afresh on each call (once per collector round)."""
+        body = self.http.get(f"{API}/files").raise_for_status().json()
+        details = body["result"]["initialPayloadResponse"]["fileDetails"]
+        return {title: [_ref(f) for f in refs] for title, refs in details.items()}
 
     def content(self, ref: FileRef) -> bytes:
         """The file's bytes exactly as published (an archive stays compressed). Raises

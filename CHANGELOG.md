@@ -10,14 +10,16 @@ no stable API: a minor version may change any public item, and the entry says ho
   compression and the daily share of logical row bytes used by `raw`. Use `--json` for scripts.
 
 - Configuration is one TOML file, `markets.toml` (or the path in `MARKETS_CONFIG`), validated
-  when a program starts: an unknown key, a wrong type, a value out of range or a missing required
-  option is refused with the key named. Options are grouped as `database`, `collector`,
-  `originals`, `retention`, `api` and `names`; secrets are given as the name of an environment
-  variable (`database.password_env`, `names.openfigi_key_env`), and a database URL holding a
-  password is refused. New options: `collector.round_seconds` and `collector.concurrency`.
-  `database.url` is required. The `MARKETS_*` variables of the prototype are no longer read; the
-  README's Configuration table lists every option, and `examples/minimal.toml` and
-  `examples/full.toml` are starting points.
+  when a program starts: an unknown key, a wrong type, a value out of range, an empty or blank
+  string or a missing required option is refused with the key named. Options are grouped as
+  `database`, `collector`, `originals`, `retention`, `api` and `names`; secrets are given as the
+  name of an environment variable (`database.password_env`, `names.openfigi_key_env`), and a
+  database URL holding a password or any other option libpq treats as secret is refused. Error
+  messages and logs never show a secret's value. `api.host` must be an IP address (default
+  `127.0.0.1`). New options: `collector.round_seconds` (the catalogue is now asked once per
+  round) and `collector.concurrency`. `database.url` is required. The `MARKETS_*` variables of
+  the prototype are no longer read; the README's Configuration table lists every option, and
+  `examples/minimal.toml` and `examples/full.toml` are starting points.
 
 - The working prototype: a Python package (`python/`, `markets_core`) with the collector
   (`markets-collect`) for the eight LSEG DMD feeds, the HTTP API that also serves the explorer

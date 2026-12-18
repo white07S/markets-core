@@ -13,8 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import psycopg
 
-from markets_core import db, dmd, names, originals
-from markets_core.dmd import Client, DownloadError, FileRef
+from markets_core import db, dmd, logs, names, originals
+from markets_core.dmd import Client, DownloadError, FileRef, files
 from markets_core.feeds import Feed
 from markets_core.ingest import store
 from markets_core.settings import Settings, load_or_exit
@@ -26,7 +26,10 @@ ROUND = 400  # files per round, so that a backfill shows up as it goes
 def missing(conn: psycopg.Connection, client: Client, feeds: tuple[Feed, ...]) -> list[tuple[Feed, FileRef]]:
     """The minute files in the catalogue not yet taken in, oldest first."""
     have = {(f, n) for f, n in conn.execute("SELECT feed, name FROM files WHERE day >= current_date - 3")}
-    todo = [(f, r) for f in feeds for r in client.files(f) if not r.archive and (f.id, r.name) not in have]
+    catalogue = client.catalogue()
+    todo = [
+        (f, r) for f in feeds for r in files(catalogue, f) if not r.archive and (f.id, r.name) not in have
+    ]
     return sorted(todo, key=lambda fr: (fr[1].date, fr[1].time or ""))
 
 
@@ -101,9 +104,9 @@ def names_loop(settings: Settings, stop: threading.Event) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = load_or_exit()
+    logs.setup(settings.secrets())
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     log.info("feeds: %s; originals in %s", ", ".join(f.id for f in settings.feeds), settings.originals_dir)
     stop = threading.Event()
     threads = [

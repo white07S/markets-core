@@ -8,16 +8,19 @@ Secrets are never written in the file: it names the environment variable that ho
 The README's Configuration table lists every option; a test checks it against the schema below.
 """
 
+import ipaddress
 import os
+import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
 import psycopg
+from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from markets_core import __version__
 from markets_core.feeds import BY_ID, FEEDS, Feed
@@ -26,44 +29,105 @@ ROOT = Path(__file__).resolve().parents[3]  # the repository, when run from a ch
 DEFAULT_USER_AGENT = f"markets-core/{__version__} (+https://github.com/white07S/markets-core)"
 DEFAULT_PATH = "markets.toml"
 
+
+def _line(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must not be empty")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError("must be one line, without control characters")
+    return value
+
+
+def _ip(value: str) -> str:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError("must be an IP address, such as 127.0.0.1, ::1 or 0.0.0.0") from None
+    return value
+
+
+# A value that must say something: not empty, not only spaces, one line.
+Line = Annotated[str, AfterValidator(_line)]
 # The name of an environment variable, never its value.
 EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+
+# The connection options libpq itself treats as secret: shown as "*" (passwords, client
+# secrets) or only for debugging ("D", such as SCRAM keys). None of them may be in the file.
+_SECRET_OPTIONS = {
+    o.keyword.decode() for o in pq.Conninfo.get_defaults() if o.dispchar and o.dispchar in (b"*", b"D")
+}
 
 
 class SettingsError(ValueError):
     pass
 
 
-# The file's schema. Strict: TOML has its own types, so "8000" is not a port and true is not 1.
+# The file's schema: type, bounds, default, meaning (`description`, Markdown, as the README shows
+# it) and an example for every option. Strict: TOML has its own types, so "8000" is not a port
+# and true is not 1.
 class _Section(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
 class Database(_Section):
-    url: str
-    password_env: EnvName | None = None
+    url: Line = Field(
+        description="PostgreSQL with TimescaleDB, as a libpq URL or `key=value` string, without "
+        "a password or any other secret",
+        examples=["postgresql://markets@db.example.com:5432/markets?sslmode=require"],
+    )
+    password_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds the database password; unset, libpq "
+        "looks in `PGPASSWORD` and `~/.pgpass`",
+        examples=["MARKETS_DATABASE_PASSWORD"],
+    )
 
     @field_validator("url")
     @classmethod
-    def _no_password(cls, url: str) -> str:
+    def _no_secret(cls, url: str) -> str:
         try:
             parts = conninfo_to_dict(url)
         except psycopg.ProgrammingError:  # its message quotes the string, which may hold a password
             raise ValueError("not a PostgreSQL connection string (a URL or key=value pairs)") from None
-        if "password" in parts:
-            raise ValueError("holds a password; name the variable that holds it in database.password_env")
+        secret = sorted(_SECRET_OPTIONS & parts.keys())
+        if secret:
+            raise ValueError(
+                f"holds {', '.join(secret)}, a secret; give the password through database.password_env"
+            )
         return url
 
 
 class Collector(_Section):
-    feeds: list[str] = Field(default_factory=lambda: [f.id for f in FEEDS], min_length=1)
-    round_seconds: int = Field(default=30, ge=1)
-    concurrency: int = Field(default=4, ge=1, le=16)
-    user_agent: str = Field(default=DEFAULT_USER_AGENT, min_length=1)
+    feeds: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description="the feeds to collect and show, from "
+        + ", ".join(f"`{f.id}`" for f in FEEDS)
+        + "; unset, all of them",
+        examples=[["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]],
+    )
+    round_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=3600,
+        description="seconds between two rounds; each round asks the feed's catalogue for new files",
+        examples=[60],
+    )
+    concurrency: int = Field(
+        default=4, ge=1, le=16, description="files downloaded at the same time", examples=[2]
+    )
+    user_agent: Line | None = Field(
+        default=None,
+        description="the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; "
+        "unset, `markets-core/<version> (+https://github.com/white07S/markets-core)`",
+        examples=["example-collector/1.0 (+https://example.com/contact)"],
+    )
 
     @field_validator("feeds")
     @classmethod
-    def _known_feeds(cls, ids: list[str]) -> list[str]:
+    def _known_feeds(cls, ids: list[str] | None) -> list[str] | None:
+        if ids is None:
+            return None
         unknown = [i for i in ids if i not in BY_ID]
         if unknown:
             raise ValueError(f"unknown feed {', '.join(unknown)}; known: {', '.join(BY_ID)}")
@@ -73,22 +137,53 @@ class Collector(_Section):
 
 
 class Originals(_Section):
-    dir: str = "originals"
+    dir: Line = Field(
+        default="originals",
+        description="where each file's original bytes are kept, as `<feed>/<date>/<name>`",
+        examples=["/srv/markets/originals"],
+    )
 
 
 class Retention(_Section):
-    days: int | None = Field(default=None, ge=1)
+    days: int | None = Field(
+        default=None,
+        ge=1,
+        le=36500,
+        description="drop rows and per-minute aggregates older than this many days, applied by "
+        "`markets-migrate`; unset, keep everything",
+        examples=[90],
+    )
 
 
 class Api(_Section):
-    host: str = "127.0.0.1"
-    port: int = Field(default=8000, ge=1, le=65535)
-    web_dir: str | None = None
-    theme_css: str | None = None
+    host: Annotated[str, AfterValidator(_ip)] = Field(
+        default="127.0.0.1",
+        description="the IP address the API listens on; `0.0.0.0` or `::` for every interface",
+        examples=["0.0.0.0"],
+    )
+    port: int = Field(
+        default=8000, ge=1, le=65535, description="the port the API listens on", examples=[8080]
+    )
+    web_dir: Line | None = Field(
+        default=None,
+        description="the built explorer (`npm run build` in `web/`); unset, `web/dist` in the checkout",
+        examples=["/srv/markets/web"],
+    )
+    theme_css: Line | None = Field(
+        default=None,
+        description="a CSS file served as `/theme.css` after the built-in theme, to restyle the "
+        "explorer without rebuilding",
+        examples=["theme.css"],
+    )
 
 
 class Names(_Section):
-    openfigi_key_env: EnvName | None = None
+    openfigi_key_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), "
+        "for larger and faster lookups; unset, no key",
+        examples=["OPENFIGI_API_KEY"],
+    )
 
 
 class ConfigFile(_Section):
@@ -116,6 +211,11 @@ class Settings:
     port: int
     web_dir: Path
     theme_css: Path | None
+
+    def secrets(self) -> Sequence[str]:
+        """The secret values held, for the logs to hide."""
+        password = conninfo_to_dict(self.database_url).get("password") or ""
+        return [s for s in (password, self.openfigi_key) if s]
 
 
 def load(path: Path | None = None, env: Mapping[str, str] | None = None) -> Settings:
@@ -151,17 +251,24 @@ def _describe(err) -> str:
 
 def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings:
     def secret(key: str, name: str | None) -> str:
+        # Never quote the name: a secret pasted in its place would be shown.
         if name is None:
             return ""
         value = env.get(name, "")
-        if not value:
-            raise SettingsError(f"{key}: the environment variable {name} is not set")
+        if not value.strip():
+            raise SettingsError(f"{key}: the environment variable it names is not set, or blank")
         return value
 
     def local(p: str) -> Path:
         return base / Path(p).expanduser()
 
     password = secret("database.password_env", config.database.password_env)
+    openfigi_key = secret("names.openfigi_key_env", config.names.openfigi_key_env)
+    if openfigi_key and not re.fullmatch(r"[\x21-\x7e]+", openfigi_key):
+        # Sent as an HTTP header: visible ASCII only, or every request fails, quoting it.
+        raise SettingsError(
+            "names.openfigi_key_env: the key it names holds a space or another character a header cannot"
+        )
     theme = local(config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
         raise SettingsError(f"api.theme_css: no file at {theme}")
@@ -170,11 +277,11 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         if password
         else config.database.url,
         originals_dir=local(config.originals.dir),
-        feeds=tuple(BY_ID[i] for i in config.collector.feeds),
+        feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
         concurrency=config.collector.concurrency,
-        user_agent=config.collector.user_agent,
-        openfigi_key=secret("names.openfigi_key_env", config.names.openfigi_key_env),
+        user_agent=config.collector.user_agent or DEFAULT_USER_AGENT,
+        openfigi_key=openfigi_key,
         retention_days=config.retention.days,
         host=config.api.host,
         port=config.api.port,

@@ -4,7 +4,7 @@ import traceback
 import httpx
 import pytest
 
-from markets_core.dmd import Client, DownloadError, FileRef, text
+from markets_core.dmd import Client, DownloadError, FileRef, files, text
 from markets_core.feeds import BY_ID
 
 CATALOGUE = {
@@ -38,15 +38,28 @@ def fake_site(request: httpx.Request) -> httpx.Response:
 
 
 def test_the_catalogue_lists_a_feeds_files_newest_first():
-    client = Client(httpx.Client(transport=httpx.MockTransport(fake_site)))
-    refs = client.files(BY_ID["lse-pre"])
+    catalogue = Client(httpx.Client(transport=httpx.MockTransport(fake_site))).catalogue()
+    refs = files(catalogue, BY_ID["lse-pre"])
     assert [r.name for r in refs] == [
         "XLON-pre-2026-01-05T10_01.csv",
         "XLON-pre-2026-01-05T10_00.csv",
         "XLON-pre-2026-01-04.csv.gz",
     ]
     assert (refs[0].time, refs[2].time, refs[2].archive) == ("10:01", None, True)
-    assert client.files(BY_ID["lse-post"]) == []
+    assert files(catalogue, BY_ID["lse-post"]) == []
+
+
+def test_the_catalogue_is_asked_again_on_every_round():
+    asked = []
+
+    def site(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return fake_site(request)
+
+    client = Client(httpx.Client(transport=httpx.MockTransport(site)))
+    client.catalogue()
+    client.catalogue()
+    assert asked == ["/api/web/files", "/api/web/files"]
 
 
 def test_a_file_is_fetched_through_its_signed_link_and_read_without_bom():

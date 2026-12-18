@@ -8,7 +8,7 @@ from markets_core.api import create_app
 from markets_core.feeds import BY_ID
 from markets_core.settings import ROOT, load
 
-BASE = load(ROOT / "examples" / "minimal.toml", {"MARKETS_DATABASE_PASSWORD": "example"})
+BASE = load(ROOT / "examples" / "minimal.toml", {})
 
 
 class FakePool:
