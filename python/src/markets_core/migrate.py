@@ -128,11 +128,12 @@ def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
         create, *policies = _statements(sql.replace("{aggregate}", stage))
         conn.execute(create)
         created = True
-        for policy in policies:
-            conn.execute(policy)
         conn.execute(Statement("CALL refresh_continuous_aggregate({}, NULL, NULL)").format(Literal(stage)))
 
         with conn.transaction():
+            # A scheduled refresh must not race the initial refresh or a failed build's cleanup.
+            for policy in policies:
+                conn.execute(policy)
             if exists:
                 # RESTRICT also protects dependencies added while we were building.
                 conn.execute(Statement("DROP MATERIALIZED VIEW {} RESTRICT").format(Identifier(name)))
