@@ -38,11 +38,31 @@ def test_lookup_names_known_isins_marks_unknown_ones_and_waits_out_a_limit(monke
     http = httpx.Client(transport=httpx.MockTransport(answer))
     rows = names.lookup(http, ["GB0000000001", "ZZ0000000002"], key="test-key")
     assert slept == [1]  # the reset OpenFIGI announced (0 s), plus one
-    assert rows[0][:5] == ("GB0000000001", "ok", "EXAMPLE PLC", "EXM", "LN")
-    assert rows[1][:2] == ("ZZ0000000002", "unknown")
+    assert rows["GB0000000001"] == {
+        "name": "EXAMPLE PLC",
+        "ticker": "EXM",
+        "exchCode": "LN",
+        "figi": "BBG000000001",
+    }
+    assert rows["ZZ0000000002"] == {"warning": "No identifier found."}
     assert len(calls) == 2 and calls[1].headers["X-OPENFIGI-APIKEY"] == "test-key"
 
 
 def test_a_key_allows_bigger_and_faster_batches():
     assert (names.batch_size(""), names.batch_size("k")) == (10, 100)
     assert names.pause("k") < names.pause("")
+
+
+def test_job_errors_and_missing_names_leave_only_the_affected_jobs_for_retry():
+    def answer(request):
+        return httpx.Response(
+            200,
+            json=[
+                {"error": "Job failed"},
+                {"data": [{"ticker": "EXM"}]},
+                {"data": [{"name": "EXAMPLE PLC"}]},
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(answer)) as http:
+        assert names.lookup(http, ["A", "B", "C"]) == {"C": {"name": "EXAMPLE PLC"}}
