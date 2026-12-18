@@ -53,6 +53,11 @@ describe("sameView", () => {
 });
 
 describe("the end-time input", () => {
+  it("has no inclusive minute at the start of the day and preserves the exclusive end", () => {
+    expect(lastMinuteOf("00:00")).toBe("");
+    expect(endAfter(lastMinuteOf("00:00"))).toBe("00:00");
+    expect(endAfter("00:00")).toBe("00:01");
+  });
   it("shows the end of the day as 23:59, a time the input can hold, and sends 24:00", () => {
     expect(lastMinuteOf("24:00")).toBe("23:59");
     expect(endAfter("23:59")).toBe("24:00");

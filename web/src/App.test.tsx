@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -35,15 +35,16 @@ const COVERAGE: Coverage = {
   gaps: [{ from: "10:12:00", to: "10:14:00" }],
 };
 
+const scope = { feed: "lse-post", day: DAY, start: "", end: "" };
+
 /** The explorer's text for one feed's day, with what the query cache holds set by `fill`. */
-function render(fill: (client: QueryClient) => void) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function render(fill: (client: QueryClient) => void, params = "", client = new QueryClient()) {
   client.setQueryData(["feeds"], FEEDS);
-  client.setQueryData(["summary", { feed: "lse-post", day: DAY, start: "", end: "" }], SUMMARY);
+  client.setQueryData(["summary", scope], SUMMARY);
   fill(client);
   return renderToString(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[`/?feed=lse-post&day=${DAY}`]}>
+      <MemoryRouter initialEntries={[`/?feed=lse-post&day=${DAY}${params}`]}>
         <App />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -89,4 +90,41 @@ describe("a day taken in after its coverage was read", () => {
     expect(shown).not.toContain("23 minutes missing");
     expect(shown).toContain("checking coverage");
   });
+});
+
+describe("paging", () => {
+  it.each([
+    ["rows", ["rows", scope, null, null, 200, 101], { total: 1, columns: ["old"], rows: [["old result"]] }],
+    ["instruments", ["instruments", scope, "", { sort: "notional", desc: true, page: 101 }], { total: 0, items: [] }],
+  ] as const)("shows a failed %s page even with cached data", (tab, queryKey, data) => {
+    const shown = render((c) => {
+      const query = c.getQueryCache().build(c, { queryKey });
+      query.setState({ data, dataUpdatedAt: 1, status: "error", error: new Error("422 offset too deep"), errorUpdateCount: 1 });
+    }, `&tab=${tab}&page=101`);
+    expect(shown).toContain(`Could not load ${tab}: 422 offset too deep`);
+    expect(shown).not.toContain("old result");
+  });
+
+  it("keeps the previous instruments while paging but drops them on a new search", () => {
+    // Use the hook's actual key and placeholder policy from the rendered app.
+    function options(params: string) {
+      const client = new QueryClient();
+      render(() => {}, params, client);
+      const [query] = client.getQueryCache().findAll({ queryKey: ["instruments"] });
+      return { ...query.options, queryKey: query.queryKey };
+    }
+    const client = new QueryClient();
+    const first = options("&q=old");
+    const page = { total: 1, items: [{ isin: "ZZ0000000001" }] };
+    client.setQueryData(first.queryKey, page);
+    const observer = new QueryObserver(client, first);
+    observer.setOptions(options("&q=old&page=1"));
+    expect(observer.getCurrentResult().data).toEqual(page);
+    observer.setOptions(options("&q=new"));
+    expect(observer.getCurrentResult().data).toBeUndefined();
+  });
+});
+
+it("marks an exclusive midnight URL as an empty window", () => {
+  expect(render(() => {}, "&to=00:00")).toContain("Empty window");
 });

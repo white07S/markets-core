@@ -10,9 +10,11 @@ import os
 import sys
 import threading
 from base64 import b64encode
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import psycopg
@@ -26,8 +28,7 @@ from markets_core import collect, dmd, ingest, migrate, names, queries, sizes, u
 from markets_core.feeds import BY_ID
 from markets_core.settings import ROOT, S3Settings, load
 
-URL = os.environ.get("MARKETS_TEST_DATABASE_URL", "")
-pytestmark = pytest.mark.skipif(not URL, reason="MARKETS_TEST_DATABASE_URL is not set")
+URL = os.environ.get("MARKETS_TEST_DATABASE_URL")
 
 PRE_FILE = "XLON-pre-2026-01-05T10_00.csv"
 POST_FILE = "XLON-post-2026-01-05T10_01.csv"
@@ -51,6 +52,10 @@ def empty(c: psycopg.Connection) -> None:
 @pytest.fixture
 def bare():
     """A connection to an emptied database: no schema at all."""
+    if URL is None:
+        pytest.skip("MARKETS_TEST_DATABASE_URL is not set")
+    if not URL:
+        pytest.fail("MARKETS_TEST_DATABASE_URL is empty")
     with connect() as c:
         empty(c)
         yield c
@@ -302,8 +307,7 @@ def test_a_file_that_fails_to_load_leaves_nothing_and_loads_on_retry(conn, store
     assert digest == hashlib.sha256(PRE.encode()).hexdigest()
 
 
-@pytest.mark.parametrize("other", [PRE, PRE.replace("100.00", "101.00")], ids=["same", "changed"])
-def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
+def claim_together(store, other, connect_db):
     """Neither worker can hang the run: the barrier and the joins time out, the threads are
     daemons, and a worker's exception or a worker still running fails the test."""
     pre = BY_ID["lse-pre"]
@@ -313,7 +317,7 @@ def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
 
     def load(text) -> None:
         try:
-            with connect() as c:
+            with connect_db() as c:
                 start.wait()
                 results.append(store(c, pre, PRE_FILE, text))
         except (psycopg.Error, threading.BrokenBarrierError) as e:
@@ -327,6 +331,20 @@ def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
         t.join(30)
     assert not any(t.is_alive() for t in threads), "a worker did not finish"
     assert errors == []
+    return results
+
+
+def test_a_failed_claim_worker_releases_its_peer_and_reports_the_error():
+    connect_db = Mock(side_effect=[RuntimeError("connection failed"), nullcontext()])
+    with pytest.RaisesGroup(
+        pytest.RaisesExc(RuntimeError, match="connection failed"), threading.BrokenBarrierError
+    ):
+        claim_together(None, PRE, connect_db)
+
+
+@pytest.mark.parametrize("other", [PRE, PRE.replace("100.00", "101.00")], ids=["same", "changed"])
+def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
+    results = claim_together(store, other, connect)
     assert sorted(r is None for r in results) == [False, True]
     assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
     assert count(conn, "SELECT count(*) AS n FROM files") == 1
@@ -380,6 +398,38 @@ def test_a_changed_definition_is_rebuilt_and_a_newer_schema_refused(conn, caplog
     conn.execute("UPDATE schema_version SET version = %s", [migrate.SCHEMA_VERSION + 1])
     with pytest.raises(migrate.SchemaTooNew):
         migrate.migrate(conn, None)
+
+
+def test_rebuild_refuses_and_names_dependent_views(conn):
+    before = oid(conn, "trades_1m")
+    conn.execute("CREATE VIEW daily_counts AS SELECT trades FROM trades_1m")
+    conn.execute("CREATE MATERIALIZED VIEW daily_prices AS SELECT high FROM trades_1m")
+    sql = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text()
+    with pytest.raises(RuntimeError, match="trades_1m") as failure:
+        migrate.apply_aggregate(conn, "trades_1m", sql.replace("AS high", "AS peak"))
+    assert "daily_counts" in str(failure.value) and "daily_prices" in str(failure.value)
+    assert oid(conn, "trades_1m") == before
+    conn.execute("SELECT * FROM daily_counts, daily_prices")
+    assert not migrate.apply_aggregate(conn, "trades_1m", sql)
+
+
+@pytest.mark.parametrize("failure", ["create", "policy", "record"])
+def test_failed_rebuild_keeps_the_original_and_its_hash(conn, failure):
+    before = oid(conn, "trades_1m")
+    sql = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text()
+    edited = sql.replace("AS high", "AS peak")
+    if failure == "create":
+        edited = edited.replace("max(price)", "max(missing_column)")
+    elif failure == "policy":
+        edited = edited.replace("add_continuous_aggregate_policy", "missing_policy")
+    else:
+        conn.execute("ALTER TABLE aggregate_definitions ADD CHECK (name <> 'trades_1m') NOT VALID")
+    with pytest.raises(RuntimeError, match="trades_1m"):
+        migrate.apply_aggregate(conn, "trades_1m", edited)
+    assert oid(conn, "trades_1m") == before
+    conn.execute("SELECT high FROM trades_1m")
+    assert not migrate.apply_aggregate(conn, "trades_1m", sql)
+    assert count(conn, "SELECT count(*) AS n FROM timescaledb_information.continuous_aggregates") == 2
 
 
 def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn, store):
