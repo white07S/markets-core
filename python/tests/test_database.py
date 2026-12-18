@@ -7,6 +7,7 @@ URL in CI cannot pass for a green run.
 import os
 import threading
 from datetime import date
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -29,18 +30,29 @@ def connect() -> psycopg.Connection:
     return psycopg.connect(URL, autocommit=True, row_factory=dict_row, connect_timeout=10)
 
 
+def empty(c: psycopg.Connection) -> None:
+    c.execute("SET client_min_messages = warning")
+    for name in ("quotes_1m", "trades_1m"):
+        c.execute(f"DROP MATERIALIZED VIEW IF EXISTS {name} CASCADE")
+    c.execute(
+        "DROP TABLE IF EXISTS files, quotes, trades, instruments, schema_version, aggregate_definitions CASCADE"
+    )
+
+
 @pytest.fixture
-def conn():
-    """A fresh schema for each test."""
+def bare():
+    """A connection to an emptied database: no schema at all."""
     with connect() as c:
-        c.execute("SET client_min_messages = warning")
-        for name in ("quotes_1m", "trades_1m"):
-            c.execute(f"DROP MATERIALIZED VIEW IF EXISTS {name} CASCADE")
-        c.execute("DROP TABLE IF EXISTS files, quotes, trades, instruments CASCADE")
-        schema = migrate.SCHEMA.read_text(encoding="utf-8")
-        migrate.apply_schema(c, schema)
-        migrate.apply_schema(c, schema)  # a second run changes nothing
+        empty(c)
         yield c
+
+
+@pytest.fixture
+def conn(bare):
+    """A database at the current schema."""
+    migrate.migrate(bare, None)
+    migrate.migrate(bare, None)  # a second run changes nothing
+    return bare
 
 
 def refresh(conn) -> None:
@@ -156,20 +168,96 @@ def test_a_file_that_fails_to_load_leaves_nothing_and_loads_on_retry(conn):
 
 
 def test_two_collectors_claiming_one_file_load_it_once(conn):
+    """Neither worker can hang the run: the barrier and the joins time out, the threads are
+    daemons, and a worker's exception or a worker still running fails the test."""
     pre = BY_ID["lse-pre"]
-    start = threading.Barrier(2)
+    start = threading.Barrier(2, timeout=20)
     results: list = []
+    errors: list[Exception] = []
 
     def load() -> None:
-        with connect() as c:
-            start.wait()
-            results.append(store(c, pre, PRE_FILE, PRE))
+        try:
+            with connect() as c:
+                start.wait()
+                results.append(store(c, pre, PRE_FILE, PRE))
+        except (psycopg.Error, threading.BrokenBarrierError) as e:
+            start.abort()  # release the other worker at once; anything else times the barrier out
+            errors.append(e)
 
-    threads = [threading.Thread(target=load) for _ in range(2)]
+    threads = [threading.Thread(target=load, daemon=True) for _ in range(2)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(30)
+    assert not any(t.is_alive() for t in threads), "a worker did not finish"
+    assert errors == []
     assert sorted(r is None for r in results) == [False, True]
     assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
     assert count(conn, "SELECT count(*) AS n FROM files") == 1
+
+
+def test_an_aggregate_from_an_earlier_schema_is_rebuilt_with_the_data_held(bare, caplog):
+    """A database made by the schema as first published: its aggregates lack priced_qty and the
+    priced order. Migrating rebuilds them, refreshes them over the rows already there, and
+    records the version; migrating again rebuilds nothing."""
+    migrate.apply_schema(bare, (Path(__file__).parent / "sql" / "schema_before_versions.sql").read_text())
+    columns = "published, ts, feed, isin, price, qty, notional, currency, venue, tid, flags, notation, file, line, raw"
+    for line, (at, price, qty) in enumerate(
+        [("10:01:10", 10, 100), ("10:01:20", 12, 50), ("10:01:30", None, 100)], 1
+    ):
+        bare.execute(
+            f"INSERT INTO trades ({columns}) VALUES (%s, %s, 'lse-post', 'ZZ0000000001', %s, %s, %s, 'GBP', 'XLON',"
+            " NULL, NULL, NULL, %s, %s, 'raw')",
+            [f"2026-01-05T{at}Z", f"2026-01-05T{at}Z", price, qty, price and price * qty, POST_FILE, line],
+        )
+    old = {n: oid(bare, n) for n in migrate.AGGREGATES}
+
+    with caplog.at_level("INFO", logger="markets_core.migrate"):
+        migrate.migrate(bare, None)
+    assert "rebuilding trades_1m: it predates recorded definitions" in caplog.text
+    assert all(oid(bare, n) != old[n] for n in migrate.AGGREGATES)
+    assert migrate.schema_version(bare) == migrate.SCHEMA_VERSION
+
+    item = queries.instruments(bare, BY_ID["lse-post"], *WHOLE, "", "", True, 10, 0)["items"][0]
+    assert item["vwap"] == pytest.approx(1600 / 150) and item["last_price"] == 12
+
+    built = {n: oid(bare, n) for n in migrate.AGGREGATES}
+    migrate.migrate(bare, None)
+    assert {n: oid(bare, n) for n in migrate.AGGREGATES} == built
+
+
+def test_a_changed_definition_is_rebuilt_and_a_newer_schema_refused(conn, caplog):
+    before = oid(conn, "trades_1m")
+    changed = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text() + "\n-- a comment changes nothing\n"
+    assert not migrate.apply_aggregate(conn, "trades_1m", changed)
+    edited = changed.replace("count(*)         AS trades", "count(*) AS trades, count(tid) AS with_tid")
+    with caplog.at_level("INFO", logger="markets_core.migrate"):
+        assert migrate.apply_aggregate(conn, "trades_1m", edited)
+    assert "rebuilding trades_1m: its definition changed" in caplog.text and oid(conn, "trades_1m") != before
+
+    conn.execute("UPDATE schema_version SET version = %s", [migrate.SCHEMA_VERSION + 1])
+    with pytest.raises(migrate.SchemaTooNew):
+        migrate.migrate(conn, None)
+
+
+def test_open_and_close_follow_priced_trades_across_venues(conn):
+    """Within one minute: venue A trades at 10, venue B at 12, then A reports a trade without a
+    price. The close is 12, the last priced trade, not A's 10 because A's last report is later."""
+    text = (
+        "tradingDateAndTime;instrumentIdentificationCode;mifidPrice;mifidQuantity;priceCurrency;"
+        "venueOfExecution;publicationDateAndTime\n"
+        "2026-01-05T10:01:10Z;ZZ0000000005;10;100;GBP;XLON;2026-01-05T10:01:10Z\n"
+        "2026-01-05T10:01:20Z;ZZ0000000005;12;100;GBP;XOFF;2026-01-05T10:01:20Z\n"
+        "2026-01-05T10:01:30Z;ZZ0000000005;;100;GBP;XLON;2026-01-05T10:01:30Z\n"
+    )
+    post = BY_ID["lse-post"]
+    store(conn, post, POST_FILE, text)
+    refresh(conn)
+    item = queries.instruments(conn, post, *WHOLE, "ZZ0000000005", "", True, 10, 0)["items"][0]
+    assert (item["first_price"], item["last_price"], item["change_pct"]) == (10, 12, pytest.approx(20))
+    bars = queries.candles(conn, post, "ZZ0000000005", "GBP", *WHOLE, "1m")
+    assert [(b["open"], b["close"]) for b in bars] == [(10, 12)]
+
+
+def oid(conn, name: str) -> int:
+    return conn.execute("SELECT %s::regclass::oid AS n", [name]).fetchone()["n"]

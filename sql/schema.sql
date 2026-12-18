@@ -73,48 +73,9 @@ ALTER TABLE trades SET (timescaledb.enable_columnstore, timescaledb.segmentby = 
 CALL add_columnstore_policy('quotes', after => INTERVAL '1 day', if_not_exists => true);
 CALL add_columnstore_policy('trades', after => INTERVAL '1 day', if_not_exists => true);
 
--- Per minute, per instrument. Every view of a day or a window reads these, not the rows.
--- first_at and last_at let minutes be rolled up into longer bars with the right open and close.
-CREATE MATERIALIZED VIEW IF NOT EXISTS quotes_1m WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT feed, isin, time_bucket(INTERVAL '1 minute', ts) AS bucket,
-       count(*)                     AS updates,
-       min(ts)                      AS first_at,
-       max(ts)                      AS last_at,
-       last(bid, ts)                AS bid,
-       last(bid_size, ts)           AS bid_size,
-       last(offer, ts)              AS offer,
-       last(offer_size, ts)         AS offer_size,
-       -- Prices of a minute come from rows that have one: a one-sided quote or an unpriced trade
-       -- never makes a minute's open or close missing.
-       first((bid + offer) / 2, ts) FILTER (WHERE bid IS NOT NULL AND offer IS NOT NULL) AS open,
-       max((bid + offer) / 2)       AS high,
-       min((bid + offer) / 2)       AS low,
-       last((bid + offer) / 2, ts) FILTER (WHERE bid IS NOT NULL AND offer IS NOT NULL) AS close
-FROM quotes
-GROUP BY feed, isin, bucket
-WITH NO DATA;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS trades_1m WITH (timescaledb.continuous, timescaledb.materialized_only = false) AS
-SELECT feed, isin, venue, currency, time_bucket(INTERVAL '1 minute', published) AS bucket,
-       count(*)                AS trades,
-       sum(qty)                AS qty,
-       sum(notional)           AS notional,
-       sum(price * qty)        AS price_qty,
-       sum(qty) FILTER (WHERE price IS NOT NULL) AS priced_qty,  -- VWAP's denominator
-       min(published)          AS first_at,
-       max(published)          AS last_at,
-       first(price, published) FILTER (WHERE price IS NOT NULL) AS open,
-       max(price)              AS high,
-       min(price)              AS low,
-       last(price, published) FILTER (WHERE price IS NOT NULL) AS close
-FROM trades
-GROUP BY feed, isin, venue, currency, bucket
-WITH NO DATA;
-
-SELECT add_continuous_aggregate_policy('quotes_1m', start_offset => INTERVAL '3 days', end_offset => INTERVAL '1 minute',
-                                       schedule_interval => INTERVAL '2 minutes', if_not_exists => true);
-SELECT add_continuous_aggregate_policy('trades_1m', start_offset => INTERVAL '3 days', end_offset => INTERVAL '1 minute',
-                                       schedule_interval => INTERVAL '2 minutes', if_not_exists => true);
+-- Per minute, per instrument: the continuous aggregates quotes_1m and trades_1m. Their
+-- definitions are in sql/aggregates/, one file each; markets-migrate creates them, and rebuilds one
+-- whose definition changed (see aggregate_definitions below).
 
 -- What an ISIN is, from OpenFIGI. status: ok, or unknown when OpenFIGI has no listing for it
 -- (derivatives with EZ… ISINs, for one); unknown ones are asked again after a week.
@@ -128,4 +89,19 @@ CREATE TABLE IF NOT EXISTS instruments (
     market_sector text,
     figi          text,
     resolved_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- The schema's version, one row: markets-migrate writes it and refuses to run against a newer one.
+CREATE TABLE IF NOT EXISTS schema_version (
+    only_row   boolean PRIMARY KEY DEFAULT true CHECK (only_row),
+    version    integer     NOT NULL,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- The definition each continuous aggregate was built from (SHA-256 of its file in sql/aggregates/,
+-- comments and spacing aside). A different definition makes markets-migrate rebuild it.
+CREATE TABLE IF NOT EXISTS aggregate_definitions (
+    name     text PRIMARY KEY,
+    sha256   text        NOT NULL,
+    built_at timestamptz NOT NULL DEFAULT now()
 );
