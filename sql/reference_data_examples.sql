@@ -9,12 +9,12 @@
 --   them, nor any LEI starting ZZZZ; that is not a reservation, only the state on that day.
 --   CIKs are 00999900nn, above the numbers EDGAR has allocated; EDGAR's submissions API has
 --   none of them. The range is not reserved either.
---   MICs ZXAA, ZXAB, ZXBA and ZXBB are not in the ISO 10383 list. XOFF is real: ISO 10383's
---   own code for off-exchange trades in listed instruments, copied from the published list.
+--   MICs ZXAA, ZXAB, ZXBA, ZXBB and ZXFA are not in the ISO 10383 list. XOFF is real: ISO
+--   10383's own code for off-exchange trades in listed instruments, copied from the published list.
 --   FIGIs start ZZG; OpenFIGI's mapping API knows neither.
---   Tickers (ZZAM, ZZAL, ZZCV, ZZCG, ZZCU) and trading-line ids were not checked against every
---   venue in the world and may exist somewhere; a ticker means something only under its
---   operating MIC, and these are scoped to the invented MICs above.
+--   Tickers (ZZAM, ZZAL, ZZCV, ZZCG, ZZCU, ZZBWA, ZZBWB, ZZNEE), the product code XLC and the
+--   trading-line ids were not checked against every venue in the world and may exist somewhere;
+--   they mean something only under their operating MIC, and these are the invented MICs above.
 --
 -- The story, in the order the database learned it:
 --   2023-01-09  venues, entities, instruments and listings loaded from their sources.
@@ -38,6 +38,8 @@
 --               contradiction; on 2025-07-03 a model proposes the USD line, but a model cannot
 --               settle a currency mismatch, so its decision is held too; on 2025-07-10 a rule
 --               (the venue's published reporting convention) links it to the GBX line.
+--   2025-09-01 on: the instrument families (equities, bonds, an ETF, options, futures); their
+--               own story is at the head of their section below.
 
 BEGIN;
 
@@ -405,6 +407,301 @@ INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, known,
     -- 505: open-ended while the line was believed open; bounded once its end was learned.
     (505, 202, 403,  '[2015-03-02,)',           '[2024-03-28 09:48Z, 2024-04-03 08:20Z)', 77),
     (505, 202, 403,  '[2015-03-02,2024-03-29)', '[2024-04-03 08:20Z,)', 78);
+
+-- =============================================================================================
+-- Instrument families: equities, bonds, an ETF share class, options and futures in the same
+-- model (docs/REFERENCE_DATA.md, section 11). The story, in the order the database learned it:
+--   2025-09-01  a derivatives exchange (ZXFA), its clearing house, and the issuers below.
+--               Brightwater Holdings N.V. has two share classes (A and B), both on venue A.
+--               Halden Energy Finance B.V. has two bond issues: 3.50% notes 2030, guaranteed by
+--               its parent Halden Energy ASA (a person reads the guarantee on 2025-09-02), listed
+--               on venue A; and floating rate perpetual notes, unlisted, with no guarantor.
+--               An ETF share class of a sub-fund of an umbrella fund, managed by a fund manager.
+--               The Example Large Cap 100 Index: an instrument of its own, never listed.
+--   2025-09-15  the exchange's records: a futures product on the index, its March and June 2026
+--               contracts, and two call options on Brightwater's class A shares that differ only
+--               by strike (40 and 45). Each option's underlying is resolved by its ISIN.
+--   2025-09-16  the numbering agency's records for the two options: each names the same
+--               instrument as one of the exchange's records (a resolution by terms), and adds
+--               its ISIN.
+--   2026-01-15  a feed row for the March contract; linked by the rule that links shares.
+--   2026-02-20  the exchange's notice: class A shares split 3 for 2 from 2026-03-02, so each
+--               option delivers 150 shares from then; strike and multiplier unchanged. The
+--               options' terms get a new dated period; the instruments keep their ids.
+-- =============================================================================================
+
+INSERT INTO ref.source (source, kind, name, url) VALUES
+    ('venue-f',             'venue', 'Example Derivatives Exchange reference data and notices', 'https://venue-f.example.com/reference'),
+    ('feed.venue-f-trades', 'feed',  'Post-trade feed of the derivatives exchange', NULL);
+
+INSERT INTO ref.source_record (source_record_id, source, record_key, retrieved_at, content) VALUES
+    (1101, 'iso10383', 'ZXFA', '2025-09-01 07:50Z', '{"mic":"ZXFA","operating_mic":"ZXFA","type":"OPRT","name":"EXAMPLE DERIVATIVES EXCHANGE","lei":"ZZZZ00XDRVX2V4X6Z842","category":"RMKT","country":"DE","status":"ACTIVE","created":"20040105"}'),
+
+    (1111, 'gleif', 'ZZZZ00BRTWTR6C2D8F76', '2025-09-01 06:00Z', '{"legal_name":"Brightwater Holdings N.V.","jurisdiction":"NL","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1112, 'gleif', 'ZZZZ00HALDNA3J5L7N10', '2025-09-01 06:00Z', '{"legal_name":"Halden Energy ASA","jurisdiction":"NO","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1113, 'gleif', 'ZZZZ00HALDNF9P2R4T66', '2025-09-01 06:00Z', '{"legal_name":"Halden Energy Finance B.V.","jurisdiction":"NL","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1114, 'gleif', 'ZZZZ00XDRVX2V4X6Z842', '2025-09-01 06:00Z', '{"legal_name":"Example Derivatives Exchange AG","jurisdiction":"DE","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1115, 'gleif', 'ZZZZ00XCLRG7B9D1F325', '2025-09-01 06:00Z', '{"legal_name":"Example Clearing AG","jurisdiction":"DE","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1116, 'gleif', 'ZZZZ00NRTHLU5H7K9M12', '2025-09-01 06:00Z', '{"legal_name":"Northline Index Funds ICAV","jurisdiction":"IE","category":"FUND","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1117, 'gleif', 'ZZZZ00NRTHLE1Q3S5U28', '2025-09-01 06:00Z', '{"legal_name":"Northline Europe Equity UCITS ETF","jurisdiction":"IE","category":"FUND","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1118, 'gleif', 'ZZZZ00NRTHLM8W2Y4A25', '2025-09-01 06:00Z', '{"legal_name":"Northline Asset Management Ltd","jurisdiction":"IE","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
+    (1119, 'gleif', 'RR:ZZZZ00NRTHLE1Q3S5U28>ZZZZ00NRTHLU5H7K9M12', '2025-09-01 06:00Z', '{"start":"ZZZZ00NRTHLE1Q3S5U28","end":"ZZZZ00NRTHLU5H7K9M12","type":"IS_SUBFUND_OF"}'),
+    (1120, 'gleif', 'RR:ZZZZ00NRTHLE1Q3S5U28>ZZZZ00NRTHLM8W2Y4A25', '2025-09-01 06:00Z', '{"start":"ZZZZ00NRTHLE1Q3S5U28","end":"ZZZZ00NRTHLM8W2Y4A25","type":"IS_FUND-MANAGED_BY"}'),
+
+    (1131, 'nna', 'QZ51203311A9', '2025-09-01 06:30Z', '{"isin":"QZ51203311A9","cfi":"ESVUFR","issuer_lei":"ZZZZ00BRTWTR6C2D8F76","description":"CL A ORD SHS"}'),
+    (1132, 'nna', 'QZ51203312B5', '2025-09-01 06:30Z', '{"isin":"QZ51203312B5","cfi":"ESRUFR","issuer_lei":"ZZZZ00BRTWTR6C2D8F76","description":"CL B ORD SHS (RESTRICTED VOTING)"}'),
+    (1133, 'nna', 'QZ73405503F0', '2025-09-01 06:30Z', '{"isin":"QZ73405503F0","issuer_lei":"ZZZZ00HALDNF9P2R4T66","description":"3.50% GTD NOTES 2030","currency":"EUR","denomination":"100000","coupon":"3.50","frequency":"annual","day_count":"ACT/ACT (ICMA)","issue_date":"2025-06-10","maturity":"2030-06-10"}'),
+    (1134, 'nna', 'QZ73405514P6', '2025-09-01 06:30Z', '{"isin":"QZ73405514P6","issuer_lei":"ZZZZ00HALDNF9P2R4T66","description":"FLTG RATE PERP NOTES","currency":"EUR","denomination":"1000","coupon":"3M EURIBOR + 2.75","frequency":"quarterly","day_count":"ACT/360","issue_date":"2025-06-10","maturity":null}'),
+    (1135, 'nna', 'QZ90155070E9', '2025-09-01 06:30Z', '{"isin":"QZ90155070E9","issuer_lei":"ZZZZ00NRTHLE1Q3S5U28","description":"UCITS ETF EUR ACC"}'),
+    (1136, 'nna', 'QZ11007000X2', '2025-09-01 06:30Z', '{"isin":"QZ11007000X2","description":"EXAMPLE LARGE CAP 100 INDEX","type":"index"}'),
+    (1137, 'issuer-docs', 'halden-energy-finance/guarantee-notes-2030.pdf', '2025-09-01 11:00Z', '{"guarantor":"Halden Energy ASA","guarantor_lei":"ZZZZ00HALDNA3J5L7N10","notes":"3.50% guaranteed notes 2030","isin":"QZ73405503F0","dated":"2025-06-10"}'),
+
+    (1151, 'venue-a', 'line:200511', '2025-09-01 07:00Z', '{"line":"200511","isin":"QZ51203311A9","mic":"ZXAB","currency":"EUR","ticker":"ZZBWA","admitted":"2019-04-01"}'),
+    (1152, 'venue-a', 'line:200512', '2025-09-01 07:00Z', '{"line":"200512","isin":"QZ51203312B5","mic":"ZXAB","currency":"EUR","ticker":"ZZBWB","admitted":"2019-04-01"}'),
+    (1153, 'venue-a', 'line:300731', '2025-09-01 07:00Z', '{"line":"300731","isin":"QZ73405503F0","mic":"ZXAB","currency":"EUR","notation":"PERC","admitted":"2025-06-12"}'),
+    (1154, 'venue-a', 'line:400155', '2025-09-01 07:00Z', '{"line":"400155","isin":"QZ90155070E9","mic":"ZXAB","currency":"EUR","ticker":"ZZNEE","admitted":"2021-03-15"}'),
+
+    (1161, 'venue-f', 'product:XLC', '2025-09-15 07:00Z', '{"product":"XLC","name":"Example Large Cap 100 Index Futures","underlying_isin":"QZ11007000X2","multiplier":"10","unit":"index point","currency":"EUR","settlement":"cash","clearing_lei":"ZZZZ00XCLRG7B9D1F325","months":"Mar Jun Sep Dec","last_trading_day":"third Friday of the contract month"}'),
+    (1163, 'venue-f', 'contract:XLC-202603', '2025-09-15 07:00Z', '{"product":"XLC","isin":"QZ61803003M0","cfi":"FFICSX","line":"F-XLC-202603","month":"2026-03","first_trading_day":"2025-06-20","last_trading_day":"2026-03-20","currency":"EUR"}'),
+    (1164, 'venue-f', 'contract:XLC-202606', '2025-09-15 07:00Z', '{"product":"XLC","isin":"QZ61803006M3","cfi":"FFICSX","line":"F-XLC-202606","month":"2026-06","first_trading_day":"2025-09-22","last_trading_day":"2026-06-19","currency":"EUR"}'),
+    (1165, 'venue-f', 'series:BWA-202606-C40', '2025-09-15 07:00Z', '{"product":"BWA","underlying_isin":"QZ51203311A9","type":"call","style":"european","strike":"40.00","currency":"EUR","expiry":"2026-06-19","contract_size":"100","settlement":"physical","line":"O-BWA-202606-C40","first_trading_day":"2025-09-15","clearing_lei":"ZZZZ00XCLRG7B9D1F325"}'),
+    (1166, 'venue-f', 'series:BWA-202606-C45', '2025-09-15 07:00Z', '{"product":"BWA","underlying_isin":"QZ51203311A9","type":"call","style":"european","strike":"45.00","currency":"EUR","expiry":"2026-06-19","contract_size":"100","settlement":"physical","line":"O-BWA-202606-C45","first_trading_day":"2025-09-15","clearing_lei":"ZZZZ00XCLRG7B9D1F325"}'),
+    (1169, 'nna', 'QZ61802204O1', '2025-09-16 06:30Z', '{"isin":"QZ61802204O1","cfi":"OCESPS","description":"BWA CALL EUR 40 2026-06-19","underlying_isin":"QZ51203311A9","strike":"40","expiry":"2026-06-19","mic":"ZXFA"}'),
+    (1170, 'nna', 'QZ61802205O8', '2025-09-16 06:30Z', '{"isin":"QZ61802205O8","cfi":"OCESPS","description":"BWA CALL EUR 45 2026-06-19","underlying_isin":"QZ51203311A9","strike":"45","expiry":"2026-06-19","mic":"ZXFA"}'),
+    (1171, 'venue-f', 'notice:2026-02-20/BWA-adjustment', '2026-02-20 07:00Z', '{"text":"Brightwater Holdings N.V. class A shares split 3 for 2, effective 2026-03-02. Options on BWA: the deliverable per contract becomes 150 shares; strike prices and the contract multiplier are unchanged.","effective":"2026-03-02","lines":["O-BWA-202606-C40","O-BWA-202606-C45"]}'),
+
+    (1181, 'feed.venue-f-trades', '2026-01-15/0931.csv#3', '2026-01-15 09:47Z', '{"isin":"QZ61803003M0","mic":"ZXFA","currency":"EUR","notation":"MONE","price":"5123.5"}');
+
+INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, decided_by,
+                            outcome, reason, supersedes, decided_at) VALUES
+    (101, 'venue', '{"mic":"ZXFA"}', 'rule', 'iso10383-load', '1', NULL, 'linked', NULL, NULL, '2025-09-01 08:00Z'),
+    (111, 'entity', '{"lei":"ZZZZ00BRTWTR6C2D8F76"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (112, 'entity', '{"lei":"ZZZZ00HALDNA3J5L7N10"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (113, 'entity', '{"lei":"ZZZZ00HALDNF9P2R4T66"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (114, 'entity', '{"lei":"ZZZZ00XDRVX2V4X6Z842"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (115, 'entity', '{"lei":"ZZZZ00XCLRG7B9D1F325"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (116, 'entity', '{"lei":"ZZZZ00NRTHLU5H7K9M12"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (117, 'entity', '{"lei":"ZZZZ00NRTHLE1Q3S5U28"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (118, 'entity', '{"lei":"ZZZZ00NRTHLM8W2Y4A25"}', 'rule', 'gleif-level1-load', '1', NULL, 'linked', 'no entity held this LEI: new entity', NULL, '2025-09-01 07:55Z'),
+    (119, 'relationship', '{"lei":"ZZZZ00NRTHLE1Q3S5U28","related_lei":"ZZZZ00NRTHLU5H7K9M12","type":"IS_SUBFUND_OF"}', 'rule', 'gleif-level2-load', '1', NULL, 'linked', 'both LEIs held by entities', NULL, '2025-09-01 07:57Z'),
+    (120, 'relationship', '{"lei":"ZZZZ00NRTHLE1Q3S5U28","related_lei":"ZZZZ00NRTHLM8W2Y4A25","type":"IS_FUND-MANAGED_BY"}', 'rule', 'gleif-level2-load', '1', NULL, 'linked', 'both LEIs held by entities', NULL, '2025-09-01 07:57Z'),
+
+    -- Share classes, bond issues, the ETF share class and the index: one instrument per ISIN.
+    (131, 'instrument', '{"isin":"QZ51203311A9"}', 'rule', 'nna-isin-load', '1', NULL, 'linked', 'no instrument held this ISIN: new instrument; issuer by LEI', NULL, '2025-09-01 08:10Z'),
+    (132, 'instrument', '{"isin":"QZ51203312B5"}', 'rule', 'nna-isin-load', '1', NULL, 'linked', 'no instrument held this ISIN: new instrument; issuer by LEI', NULL, '2025-09-01 08:10Z'),
+    (133, 'instrument', '{"isin":"QZ73405503F0"}', 'rule', 'nna-isin-load', '1', NULL, 'linked', 'no instrument held this ISIN: new instrument; issuer by LEI; debt terms from the record', NULL, '2025-09-01 08:10Z'),
+    (134, 'instrument', '{"isin":"QZ73405514P6"}', 'rule', 'nna-isin-load', '1', NULL, 'linked', 'no instrument held this ISIN: new instrument; issuer by LEI; debt terms from the record', NULL, '2025-09-01 08:10Z'),
+    (135, 'instrument', '{"isin":"QZ90155070E9"}', 'rule', 'nna-isin-load', '1', NULL, 'linked', 'no instrument held this ISIN: new instrument; issuer (the sub-fund) by LEI', NULL, '2025-09-01 08:10Z'),
+    (136, 'instrument', '{"isin":"QZ11007000X2"}', 'rule', 'nna-isin-load', '1', NULL, 'linked', 'no instrument held this ISIN: new instrument of class index', NULL, '2025-09-01 08:10Z'),
+    -- The guarantor, from the guarantee itself: a decision of its own, with its own evidence.
+    (137, 'party', '{"isin":"QZ73405503F0","role":"guarantor","lei":"ZZZZ00HALDNA3J5L7N10"}', 'manual', NULL, NULL, 'analyst@example.org', 'linked', 'the guarantee of 2025-06-10 names Halden Energy ASA as guarantor of these notes', NULL, '2025-09-02 10:00Z'),
+
+    (151, 'listing', '{"venue_line":"200511","mic":"ZXAB"}', 'rule', 'venue-line-load', '1', NULL, 'linked', 'ISIN held by instrument 211; no listing held this line: new listing', NULL, '2025-09-01 08:20Z'),
+    (152, 'listing', '{"venue_line":"200512","mic":"ZXAB"}', 'rule', 'venue-line-load', '1', NULL, 'linked', 'ISIN held by instrument 212; no listing held this line: new listing', NULL, '2025-09-01 08:20Z'),
+    (153, 'listing', '{"venue_line":"300731","mic":"ZXAB"}', 'rule', 'venue-line-load', '1', NULL, 'linked', 'ISIN held by instrument 213; no listing held this line: new listing', NULL, '2025-09-01 08:20Z'),
+    (154, 'listing', '{"venue_line":"400155","mic":"ZXAB"}', 'rule', 'venue-line-load', '1', NULL, 'linked', 'ISIN held by instrument 215; no listing held this line: new listing', NULL, '2025-09-01 08:20Z'),
+
+    -- The exchange's records: the product, its contracts, the option series, and their underlyings.
+    (161, 'instrument', '{"venue_product":"XLC","mic":"ZXFA"}', 'rule', 'venue-product-load', '1', NULL, 'linked', 'no instrument held product XLC on ZXFA: new futures product; exchange by MIC record, clearing house by LEI', NULL, '2025-09-15 08:00Z'),
+    (162, 'underlying', '{"instrument_id":219,"underlying_isin":"QZ11007000X2"}', 'rule', 'underlying-by-isin', '1', NULL, 'linked', 'the product names its underlying by ISIN; instrument 218 holds it', NULL, '2025-09-15 08:05Z'),
+    (163, 'instrument', '{"isin":"QZ61803003M0","venue_product":"XLC","mic":"ZXFA"}', 'rule', 'venue-contract-load', '1', NULL, 'linked', 'no instrument held this ISIN: new contract of product XLC (instrument 219), with its line', NULL, '2025-09-15 08:10Z'),
+    (164, 'instrument', '{"isin":"QZ61803006M3","venue_product":"XLC","mic":"ZXFA"}', 'rule', 'venue-contract-load', '1', NULL, 'linked', 'no instrument held this ISIN: new contract of product XLC (instrument 219), with its line', NULL, '2025-09-15 08:10Z'),
+    (165, 'instrument', '{"venue_line":"O-BWA-202606-C40","mic":"ZXFA"}', 'rule', 'venue-series-load', '1', NULL, 'linked', 'no option series on ZXFA had these terms: new series, with its line', NULL, '2025-09-15 08:15Z'),
+    (166, 'instrument', '{"venue_line":"O-BWA-202606-C45","mic":"ZXFA"}', 'rule', 'venue-series-load', '1', NULL, 'linked', 'no option series on ZXFA had these terms: new series, with its line', NULL, '2025-09-15 08:15Z'),
+    (167, 'underlying', '{"instrument_id":216,"underlying_isin":"QZ51203311A9"}', 'rule', 'underlying-by-isin', '1', NULL, 'linked', 'the series names its underlying by ISIN; instrument 211 (class A) holds it', NULL, '2025-09-15 08:20Z'),
+    (168, 'underlying', '{"instrument_id":217,"underlying_isin":"QZ51203311A9"}', 'rule', 'underlying-by-isin', '1', NULL, 'linked', 'the series names its underlying by ISIN; instrument 211 (class A) holds it', NULL, '2025-09-15 08:20Z'),
+    -- Two source records, one instrument: the agency's ISIN record and the exchange's series record.
+    (169, 'same_instrument', '{"isin":"QZ61802204O1","candidates":[216,217]}', 'rule', 'same-instrument-by-terms', '1', NULL, 'linked', 'same market, underlying, type, style, strike, currency and expiry as series 216: the ISIN is 216''s', NULL, '2025-09-16 07:00Z'),
+    (170, 'same_instrument', '{"isin":"QZ61802205O8","candidates":[216,217]}', 'rule', 'same-instrument-by-terms', '1', NULL, 'linked', 'same market, underlying, type, style, strike, currency and expiry as series 217: the ISIN is 217''s', NULL, '2025-09-16 07:00Z'),
+    -- The split: a new dated period of terms for each option, from the exchange's notice.
+    (171, 'instrument', '{"venue_line":"O-BWA-202606-C40","mic":"ZXFA","adjustment":"2026-03-02"}', 'rule', 'venue-adjustment-notice', '1', NULL, 'linked', '3-for-2 split of the underlying: 150 shares per contract from 2026-03-02', 165, '2026-02-20 08:00Z'),
+    (172, 'instrument', '{"venue_line":"O-BWA-202606-C45","mic":"ZXFA","adjustment":"2026-03-02"}', 'rule', 'venue-adjustment-notice', '1', NULL, 'linked', '3-for-2 split of the underlying: 150 shares per contract from 2026-03-02', 166, '2026-02-20 08:00Z'),
+
+    (181, 'series', '{"feed":"venue-f-trades","isin":"QZ61803003M0","mic":"ZXFA","currency":"EUR","notation":"MONE"}', 'rule', 'series-by-isin-mic-currency', '1', NULL, 'linked', 'exactly one listing of the ISIN''s instrument on ZXFA in EUR', NULL, '2026-01-15 09:48Z');
+
+INSERT INTO ref.resolution_evidence (resolution_id, source_record_id, role) VALUES
+    (101, 1101, 'input'), (101, 1114, 'support'),
+    (111, 1111, 'input'), (112, 1112, 'input'), (113, 1113, 'input'), (114, 1114, 'input'),
+    (115, 1115, 'input'), (116, 1116, 'input'), (117, 1117, 'input'), (118, 1118, 'input'),
+    (119, 1119, 'input'), (120, 1120, 'input'),
+    (131, 1131, 'input'), (131, 1111, 'support'), (132, 1132, 'input'), (132, 1111, 'support'),
+    (133, 1133, 'input'), (133, 1113, 'support'), (134, 1134, 'input'), (134, 1113, 'support'),
+    (135, 1135, 'input'), (135, 1117, 'support'), (136, 1136, 'input'),
+    (137, 1137, 'input'), (137, 1112, 'support'), (137, 1133, 'support'),
+    (151, 1151, 'input'), (152, 1152, 'input'), (153, 1153, 'input'), (154, 1154, 'input'),
+    (161, 1161, 'input'), (161, 1101, 'support'), (161, 1115, 'support'),
+    (162, 1161, 'input'), (162, 1136, 'support'),
+    (163, 1163, 'input'), (163, 1161, 'support'), (164, 1164, 'input'), (164, 1161, 'support'),
+    (165, 1165, 'input'), (165, 1115, 'support'), (166, 1166, 'input'), (166, 1115, 'support'),
+    (167, 1165, 'input'), (167, 1131, 'support'), (168, 1166, 'input'), (168, 1131, 'support'),
+    (169, 1169, 'input'), (169, 1165, 'support'), (169, 1166, 'support'),
+    (170, 1170, 'input'), (170, 1165, 'support'), (170, 1166, 'support'),
+    (171, 1171, 'input'), (172, 1171, 'input'),
+    (181, 1181, 'input'), (181, 1163, 'support');
+
+-- What the derived decisions rely on: an underlying on the ISIN's holder; a contract on its
+-- product; a same-instrument decision on the series it matched; the series link on the contract.
+INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES
+    (162, 136), (162, 161), (163, 161), (164, 161),
+    (167, 131), (167, 165), (168, 131), (168, 166),
+    (169, 165), (169, 166), (169, 167), (170, 165), (170, 166), (170, 168),
+    (181, 163);
+
+INSERT INTO ref.resolution_alternative (resolution_id, ordinal, candidate_kind, candidate_id, score, rejected_because) VALUES
+    (167, 1, 'instrument', 212, NULL, 'class B shares: ISIN QZ51203312B5, not the QZ51203311A9 the series names'),
+    (168, 1, 'instrument', 212, NULL, 'class B shares: ISIN QZ51203312B5, not the QZ51203311A9 the series names'),
+    (169, 1, 'instrument', 217, NULL, 'strike 45, the record says 40'),
+    (170, 1, 'instrument', 216, NULL, 'strike 40, the record says 45');
+
+INSERT INTO ref.legal_entity (entity_id, created_at) VALUES
+    (121, '2025-09-01 07:55Z'), (122, '2025-09-01 07:55Z'), (123, '2025-09-01 07:55Z'), (124, '2025-09-01 07:55Z'),
+    (125, '2025-09-01 07:55Z'), (126, '2025-09-01 07:55Z'), (127, '2025-09-01 07:55Z'), (128, '2025-09-01 07:55Z');
+
+INSERT INTO ref.entity_detail (entity_id, legal_name, jurisdiction, entity_status, known, resolution_id) VALUES
+    (121, 'Brightwater Holdings N.V.',          'NL', 'active', '[2025-09-01 07:55Z,)', 111),
+    (122, 'Halden Energy ASA',                  'NO', 'active', '[2025-09-01 07:55Z,)', 112),
+    (123, 'Halden Energy Finance B.V.',         'NL', 'active', '[2025-09-01 07:55Z,)', 113),
+    (124, 'Example Derivatives Exchange AG',    'DE', 'active', '[2025-09-01 07:55Z,)', 114),
+    (125, 'Example Clearing AG',                'DE', 'active', '[2025-09-01 07:55Z,)', 115),
+    (126, 'Northline Index Funds ICAV',         'IE', 'active', '[2025-09-01 07:55Z,)', 116),
+    (127, 'Northline Europe Equity UCITS ETF',  'IE', 'active', '[2025-09-01 07:55Z,)', 117),
+    (128, 'Northline Asset Management Ltd',     'IE', 'active', '[2025-09-01 07:55Z,)', 118);
+
+INSERT INTO ref.entity_relationship (entity_id, kind, related_entity_id, known, resolution_id) VALUES
+    (127, 'subfund_of',      126, '[2025-09-01 07:57Z,)', 119),
+    (127, 'fund_managed_by', 128, '[2025-09-01 07:57Z,)', 120);
+
+INSERT INTO ref.venue (venue_id, mic, mic_type) VALUES (311, 'ZXFA', 'OPRT');
+INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, country, market_category,
+                              operator_entity_id, valid, known, resolution_id) VALUES
+    (311, 'OPRT', NULL, 'Example Derivatives Exchange', 'DE', 'RMKT', 124, '[2004-01-05,)', '[2025-09-01 08:00Z,)', 101);
+
+INSERT INTO ref.instrument (instrument_id, class, created_at) VALUES
+    (211, 'share_class', '2025-09-01 08:10Z'), (212, 'share_class', '2025-09-01 08:10Z'),
+    (213, 'debt',        '2025-09-01 08:10Z'), (214, 'debt',        '2025-09-01 08:10Z'),
+    (215, 'fund_unit',   '2025-09-01 08:10Z'), (218, 'index',       '2025-09-01 08:10Z'),
+    (219, 'futures_product',  '2025-09-15 08:00Z'),
+    (220, 'futures_contract', '2025-09-15 08:10Z'), (221, 'futures_contract', '2025-09-15 08:10Z'),
+    (216, 'option_series',    '2025-09-15 08:15Z'), (217, 'option_series',    '2025-09-15 08:15Z');
+
+INSERT INTO ref.instrument_detail (instrument_id, name, valid, known, resolution_id) VALUES
+    (211, 'Brightwater Holdings N.V. class A ordinary shares', '(,)', '[2025-09-01 08:10Z,)', 131),
+    (212, 'Brightwater Holdings N.V. class B ordinary shares', '(,)', '[2025-09-01 08:10Z,)', 132),
+    (213, 'Halden Energy Finance 3.50% guaranteed notes 2030', '[2025-06-10,2030-06-10)', '[2025-09-01 08:10Z,)', 133),
+    (214, 'Halden Energy Finance floating rate perpetual notes', '[2025-06-10,)', '[2025-09-01 08:10Z,)', 134),
+    (215, 'Northline Europe Equity UCITS ETF EUR (Acc)', '(,)', '[2025-09-01 08:10Z,)', 135),
+    (218, 'Example Large Cap 100 Index', '(,)', '[2025-09-01 08:10Z,)', 136),
+    (219, 'Example Large Cap 100 Index futures', '(,)', '[2025-09-15 08:00Z,)', 161),
+    (220, 'Example Large Cap 100 Index futures March 2026', '[2025-06-20,2026-03-21)', '[2025-09-15 08:10Z,)', 163),
+    (221, 'Example Large Cap 100 Index futures June 2026',  '[2025-09-22,2026-06-20)', '[2025-09-15 08:10Z,)', 164),
+    (216, 'BWA call 40 EUR June 2026', '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 165),
+    (217, 'BWA call 45 EUR June 2026', '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 166);
+
+-- Issuers, the guarantor, and the derivatives' contract roles. The options have no issuer row:
+-- the issuer of their underlying (121) stays on the underlying.
+INSERT INTO ref.instrument_party (instrument_id, role, entity_id, valid, known, resolution_id) VALUES
+    (211, 'issuer',         121, '(,)',           '[2025-09-01 08:10Z,)', 131),
+    (212, 'issuer',         121, '(,)',           '[2025-09-01 08:10Z,)', 132),
+    (213, 'issuer',         123, '[2025-06-10,)', '[2025-09-01 08:10Z,)', 133),
+    (213, 'guarantor',      122, '[2025-06-10,)', '[2025-09-02 10:00Z,)', 137),
+    (214, 'issuer',         123, '[2025-06-10,)', '[2025-09-01 08:10Z,)', 134),
+    (215, 'issuer',         127, '(,)',           '[2025-09-01 08:10Z,)', 135),
+    (219, 'exchange',       124, '(,)',           '[2025-09-15 08:00Z,)', 161),
+    (219, 'clearing_house', 125, '(,)',           '[2025-09-15 08:00Z,)', 161),
+    (216, 'exchange',       124, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 165),
+    (216, 'clearing_house', 125, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 165),
+    (217, 'exchange',       124, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 166),
+    (217, 'clearing_house', 125, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 166);
+
+INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, valid, known, resolution_id) VALUES
+    (219, 'has_underlying', 218, '(,)',                     '[2025-09-15 08:05Z,)', 162),
+    (220, 'contract_of',    219, '[2025-06-20,2026-03-21)', '[2025-09-15 08:10Z,)', 163),
+    (221, 'contract_of',    219, '[2025-09-22,2026-06-20)', '[2025-09-15 08:10Z,)', 164),
+    (216, 'has_underlying', 211, '[2025-09-15,2026-06-20)', '[2025-09-15 08:20Z,)', 167),
+    (217, 'has_underlying', 211, '[2025-09-15,2026-06-20)', '[2025-09-15 08:20Z,)', 168);
+
+INSERT INTO ref.debt_terms (instrument_id, currency, denomination, coupon_type, coupon_rate, coupon_reference,
+                            coupon_spread, coupon_frequency, day_count, maturity, valid, known, resolution_id) VALUES
+    (213, 'EUR', 100000, 'fixed',    3.50, NULL,              NULL, 1, 'ACT/ACT (ICMA)', '2030-06-10', '[2025-06-10,2030-06-10)', '[2025-09-01 08:10Z,)', 133),
+    (214, 'EUR', 1000,   'floating', NULL, '3-month EURIBOR', 2.75, 4, 'ACT/360',        NULL,         '[2025-06-10,)',           '[2025-09-01 08:10Z,)', 134);
+
+INSERT INTO ref.futures_product_terms (instrument_id, multiplier, unit, price_currency, settlement, known, resolution_id) VALUES
+    (219, 10, 'index_point', 'EUR', 'cash', '[2025-09-15 08:00Z,)', 161);
+
+INSERT INTO ref.futures_contract_terms (instrument_id, contract_month, expiry, valid, known, resolution_id) VALUES
+    (220, '2026-03-01', '2026-03-20', '[2025-06-20,2026-03-21)', '[2025-09-15 08:10Z,)', 163),
+    (221, '2026-06-01', '2026-06-19', '[2025-09-22,2026-06-20)', '[2025-09-15 08:10Z,)', 164);
+
+INSERT INTO ref.option_terms (instrument_id, put_call, exercise_style, strike, strike_currency, expiry, multiplier,
+                              deliverable_units, settlement, valid, known, resolution_id) VALUES
+    -- As loaded: 100 shares per contract for the series' whole life; closed by the notice.
+    (216, 'call', 'european', 40, 'EUR', '2026-06-19', 100, 100, 'physical', '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,2026-02-20 08:00Z)', 165),
+    (217, 'call', 'european', 45, 'EUR', '2026-06-19', 100, 100, 'physical', '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,2026-02-20 08:00Z)', 166),
+    -- From the notice: two periods each, the adjusted deliverable from the split's effective date.
+    (216, 'call', 'european', 40, 'EUR', '2026-06-19', 100, 100, 'physical', '[2025-09-15,2026-03-02)', '[2026-02-20 08:00Z,)', 171),
+    (216, 'call', 'european', 40, 'EUR', '2026-06-19', 100, 150, 'physical', '[2026-03-02,2026-06-20)', '[2026-02-20 08:00Z,)', 171),
+    (217, 'call', 'european', 45, 'EUR', '2026-06-19', 100, 100, 'physical', '[2025-09-15,2026-03-02)', '[2026-02-20 08:00Z,)', 172),
+    (217, 'call', 'european', 45, 'EUR', '2026-06-19', 100, 150, 'physical', '[2026-03-02,2026-06-20)', '[2026-02-20 08:00Z,)', 172);
+
+INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, created_at, resolution_id) VALUES
+    (411, 211, 302, 'EUR', '2025-09-01 08:20Z', 151),
+    (412, 212, 302, 'EUR', '2025-09-01 08:20Z', 152),
+    (413, 213, 302, 'EUR', '2025-09-01 08:20Z', 153),
+    (414, 215, 302, 'EUR', '2025-09-01 08:20Z', 154),
+    -- Listed options and futures: ISINs per market, so one instrument and one line per market.
+    (415, 216, 311, 'EUR', '2025-09-15 08:15Z', 165),
+    (416, 217, 311, 'EUR', '2025-09-15 08:15Z', 166),
+    (417, 220, 311, 'EUR', '2025-09-15 08:10Z', 163),
+    (418, 221, 311, 'EUR', '2025-09-15 08:10Z', 164);
+    -- The perpetual notes (214), the index (218) and the futures product (219) have no listing.
+
+INSERT INTO ref.listing_period (listing_id, valid, end_reason, known, resolution_id) VALUES
+    (411, '[2019-04-01,)', NULL, '[2025-09-01 08:20Z,)', 151),
+    (412, '[2019-04-01,)', NULL, '[2025-09-01 08:20Z,)', 152),
+    (413, '[2025-06-12,)', NULL, '[2025-09-01 08:20Z,)', 153),
+    (414, '[2021-03-15,)', NULL, '[2025-09-01 08:20Z,)', 154),
+    -- A derivative's line ends at its expiry, known from the start.
+    (415, '[2025-09-15,2026-06-20)', 'matured', '[2025-09-15 08:15Z,)', 165),
+    (416, '[2025-09-15,2026-06-20)', 'matured', '[2025-09-15 08:15Z,)', 166),
+    (417, '[2025-06-20,2026-03-21)', 'matured', '[2025-09-15 08:10Z,)', 163),
+    (418, '[2025-09-22,2026-06-20)', 'matured', '[2025-09-15 08:10Z,)', 164);
+
+INSERT INTO ref.identifier (scheme, scope, value, entity_id, instrument_id, listing_id, valid, known, resolution_id) VALUES
+    ('lei', '', 'ZZZZ00BRTWTR6C2D8F76', 121, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 111),
+    ('lei', '', 'ZZZZ00HALDNA3J5L7N10', 122, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 112),
+    ('lei', '', 'ZZZZ00HALDNF9P2R4T66', 123, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 113),
+    ('lei', '', 'ZZZZ00XDRVX2V4X6Z842', 124, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 114),
+    ('lei', '', 'ZZZZ00XCLRG7B9D1F325', 125, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 115),
+    ('lei', '', 'ZZZZ00NRTHLU5H7K9M12', 126, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 116),
+    ('lei', '', 'ZZZZ00NRTHLE1Q3S5U28', 127, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 117),
+    ('lei', '', 'ZZZZ00NRTHLM8W2Y4A25', 128, NULL, NULL, '(,)', '[2025-09-01 07:55Z,)', 118),
+    ('isin', '', 'QZ51203311A9', NULL, 211, NULL, '(,)', '[2025-09-01 08:10Z,)', 131),
+    ('isin', '', 'QZ51203312B5', NULL, 212, NULL, '(,)', '[2025-09-01 08:10Z,)', 132),
+    ('isin', '', 'QZ73405503F0', NULL, 213, NULL, '(,)', '[2025-09-01 08:10Z,)', 133),
+    ('isin', '', 'QZ73405514P6', NULL, 214, NULL, '(,)', '[2025-09-01 08:10Z,)', 134),
+    ('isin', '', 'QZ90155070E9', NULL, 215, NULL, '(,)', '[2025-09-01 08:10Z,)', 135),
+    ('isin', '', 'QZ11007000X2', NULL, 218, NULL, '(,)', '[2025-09-01 08:10Z,)', 136),
+    ('isin', '', 'QZ61803003M0', NULL, 220, NULL, '(,)', '[2025-09-15 08:10Z,)', 163),
+    ('isin', '', 'QZ61803006M3', NULL, 221, NULL, '(,)', '[2025-09-15 08:10Z,)', 164),
+    ('isin', '', 'QZ61802204O1', NULL, 216, NULL, '(,)', '[2025-09-16 07:00Z,)', 169),
+    ('isin', '', 'QZ61802205O8', NULL, 217, NULL, '(,)', '[2025-09-16 07:00Z,)', 170),
+    ('venue_product', 'ZXFA', 'XLC', NULL, 219, NULL, '(,)', '[2025-09-15 08:00Z,)', 161),
+    ('venue_line', 'ZXAA', '200511', NULL, NULL, 411, '[2019-04-01,)', '[2025-09-01 08:20Z,)', 151),
+    ('venue_line', 'ZXAA', '200512', NULL, NULL, 412, '[2019-04-01,)', '[2025-09-01 08:20Z,)', 152),
+    ('venue_line', 'ZXAA', '300731', NULL, NULL, 413, '[2025-06-12,)', '[2025-09-01 08:20Z,)', 153),
+    ('venue_line', 'ZXAA', '400155', NULL, NULL, 414, '[2021-03-15,)', '[2025-09-01 08:20Z,)', 154),
+    ('venue_line', 'ZXFA', 'O-BWA-202606-C40', NULL, NULL, 415, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 165),
+    ('venue_line', 'ZXFA', 'O-BWA-202606-C45', NULL, NULL, 416, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 166),
+    ('venue_line', 'ZXFA', 'F-XLC-202603', NULL, NULL, 417, '[2025-06-20,2026-03-21)', '[2025-09-15 08:10Z,)', 163),
+    ('venue_line', 'ZXFA', 'F-XLC-202606', NULL, NULL, 418, '[2025-09-22,2026-06-20)', '[2025-09-15 08:10Z,)', 164),
+    ('ticker', 'ZXAA', 'ZZBWA', NULL, NULL, 411, '[2019-04-01,)', '[2025-09-01 08:20Z,)', 151),
+    ('ticker', 'ZXAA', 'ZZBWB', NULL, NULL, 412, '[2019-04-01,)', '[2025-09-01 08:20Z,)', 152),
+    ('ticker', 'ZXAA', 'ZZNEE', NULL, NULL, 414, '[2021-03-15,)', '[2025-09-01 08:20Z,)', 154);
+
+INSERT INTO ref.series (series_id, feed, isin, mic, currency, notation, first_seen_at) VALUES
+    (511, 'venue-f-trades', 'QZ61803003M0', 'ZXFA', 'EUR', 'MONE', '2026-01-15 09:47Z');
+INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, known, resolution_id) VALUES
+    (511, 220, 417, '[2025-06-20,2026-03-21)', '[2026-01-15 09:48Z,)', 181);
 
 DO $$
 BEGIN

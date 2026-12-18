@@ -92,8 +92,9 @@ jobs:
         run: npx vite build
 
   # The reference-data schema (sql/reference_data.sql) on PostgreSQL 17: applied next to the
-  # main schema, applied twice (it must be re-runnable), then the worked rows and the as-of tests
-  # (sql/tests/reference_data_test.sql), which fail on any broken assertion.
+  # main schema, applied twice (it must be re-runnable), then the worked rows, the warrant
+  # extension and the as-of tests (sql/tests/reference_data_test.sql), which fail on any broken
+  # assertion.
   sql:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -126,6 +127,8 @@ jobs:
           psql -X -q -v ON_ERROR_STOP=1 -f sql/reference_data.sql
       - name: The worked rows
         run: psql -X -q -v ON_ERROR_STOP=1 -f sql/reference_data_examples.sql
+      - name: The warrant extension
+        run: psql -X -q -v ON_ERROR_STOP=1 -f sql/reference_data_warrant.sql
       - name: The as-of tests
         run: psql -X -q -v ON_ERROR_STOP=1 -f sql/tests/reference_data_test.sql
 

@@ -2,14 +2,16 @@
 
 This is the design of the reference data in markets-core. It answers: **which legal entity issued
 this instrument, and where did this trading line trade on a given date?** The answer has to work
-for a bond that is listed nowhere, for a ticker that changed hands, and for every past date as
-the database understood it then.
+for a bond that is listed nowhere, for a ticker that changed hands, for an option whose contract
+was adjusted, and for every past date as the database understood it then. Equities, bonds, funds,
+options and futures share one model ([section 11](#11-instrument-families)).
 
 It replaces the short sketch in [DESIGN.md, section 3](DESIGN.md#3-identity-clocks-and-numbers).
 The tables are in [`sql/reference_data.sql`](../sql/reference_data.sql) (PostgreSQL 17 or later,
 schema `ref`). The worked rows are in
-[`sql/reference_data_examples.sql`](../sql/reference_data_examples.sql). The as-of queries are
-tests in [`sql/tests/reference_data_test.sql`](../sql/tests/reference_data_test.sql).
+[`sql/reference_data_examples.sql`](../sql/reference_data_examples.sql), and the worked extension
+(adding warrants) in [`sql/reference_data_warrant.sql`](../sql/reference_data_warrant.sql). The
+as-of queries are tests in [`sql/tests/reference_data_test.sql`](../sql/tests/reference_data_test.sql).
 
 ## Contents
 
@@ -23,7 +25,7 @@ tests in [`sql/tests/reference_data_test.sql`](../sql/tests/reference_data_test.
 8. [From a feed row to a listing and a series](#8-from-a-feed-row-to-a-listing-and-a-series)
 9. [What the prototype's naming becomes](#9-what-the-prototypes-naming-becomes)
 10. [Worked examples](#10-worked-examples)
-11. [Room for other instrument families](#11-room-for-other-instrument-families)
+11. [Instrument families](#11-instrument-families)
 12. [Open questions](#12-open-questions)
 13. [Sources](#13-sources)
 
@@ -55,8 +57,8 @@ tests in [`sql/tests/reference_data_test.sql`](../sql/tests/reference_data_test.
 ## 2. Entity–relationship diagram
 
 The core model. Every table whose name ends in `_detail`, `_party`, `_period`, `_link`,
-`_relationship` or `_succession`, plus `identifier` and `listing`, holds dated facts. Each of
-their rows cites one resolution (second diagram).
+`_relationship`, `_succession` or `_terms`, plus `identifier` and `listing`, holds dated facts.
+Each of their rows cites one resolution (second diagram).
 
 ```mermaid
 erDiagram
@@ -69,6 +71,9 @@ erDiagram
     INSTRUMENT_CLASS ||--o{ NOTATION_CLASS : "fits price notations"
     INSTRUMENT ||--o{ INSTRUMENT_DETAIL : "name, life (dated)"
     INSTRUMENT ||--o{ INSTRUMENT_SUCCESSION : "predecessor or successor"
+    INSTRUMENT ||--o{ INSTRUMENT_RELATIONSHIP : "has underlying, contract of (dated)"
+    INSTRUMENT ||--o{ TERMS : "debt, option, futures product or contract terms (dated)"
+    INSTRUMENT_CLASS ||--o{ TERMS_CLASS : "which terms apply"
     INSTRUMENT ||--o{ LISTING : "zero or more"
     VENUE ||--o{ LISTING : "trades on"
     LISTING ||--o{ LISTING_PERIOD : "admitted (dated)"
@@ -169,27 +174,92 @@ many.
 
 ### Instruments
 
-**`instrument_class`**: an open list: `share_class`, `debt`, `fund_unit`, `other`. A new family
-is a new row.
+**`instrument_class`**: an open list: `share_class`, `debt`, `fund_unit`, `option_series`,
+`futures_product`, `futures_contract`, `index`, `other`. A new family is a new row
+([section 11](#11-instrument-families)).
 
 **`instrument`**: the anchor of one economically distinct instrument: one share class, one bond
-issue or tranche. Key `instrument_id`. `class` is fixed for life.
+issue or tranche, one ETF share class, one option series or futures contract on one market. It
+is also the anchor of what such instruments point to and is not traded itself: a futures product,
+an index. Key `instrument_id`. `class` is fixed for life.
 
 **`instrument_detail`**: name over time. One at a time per `instrument_id`. `valid` is the
-instrument's life: issue to maturity, redemption or cancellation.
+instrument's life: issue to maturity, redemption or cancellation; a derivative's first trading
+day to its expiry.
 
-**`party_role`**: an open list of roles an entity holds towards an instrument. Today `issuer`.
+**`party_role`**: an open list of roles an entity holds towards an instrument: `issuer`,
+`guarantor`, `exchange` (lists a derivative and sets its terms) and `clearing_house` (its central
+counterparty).
 
-**`instrument_party`**: issuance as a dated role. Several `issuer` rows at the same time are
-co-issuers. One at a time per `(instrument_id, role, entity_id)`. Cardinality: an instrument has
-zero or more parties, so an issuer can be unknown; an entity is a party to zero or more
-instruments.
+**`instrument_party`**: issuance, guarantees and contract roles as dated roles. Several `issuer`
+rows at the same time are co-issuers. One at a time per `(instrument_id, role, entity_id)`.
+Cardinality: an instrument has zero or more parties, so an issuer can be unknown; an entity is a
+party to zero or more instruments.
 
 **`instrument_succession`**: the instrument that replaced another, on `effective_on`. Kinds
 follow ANNA's corporate-action vocabulary: `merger_by_amalgamation`, `reverse_split`,
 `conversion`, `exchange`, `change_of_domicile`, plus `duplicate` (two records turned out to be
 one instrument; the predecessor is the duplicate) and `other`. Both instruments keep their ids.
 One at a time per `(predecessor_id, successor_id)`.
+
+**`instrument_relationship`**: one instrument's dated relation to another, read as *instrument
+`kind` related*. Kinds: `has_underlying` (an option on a share class, a futures product on an
+index, a warrant on a share) and `contract_of` (a dated futures contract of its product). One of
+each kind at a time per instrument, never to itself. Which instrument a source's underlying names
+is a decision of its own, `subject_kind = 'underlying'`.
+
+### Terms
+
+Type-specific terms sit on the instrument or contract that owns them, in one table per kind of
+terms. Each is a dated fact like the others, one period at a time per instrument, so an adjusted
+option contract or an amended coupon is a new period on the same instrument.
+
+**`terms_class`**: which terms table applies to which class: `debt_terms` to `debt`,
+`option_terms` to `option_series`, `futures_product_terms` to `futures_product`,
+`futures_contract_terms` to `futures_contract`. A family that shares another's terms (a warrant
+has an option's) is a row here. Terms on an instrument of another class are refused at commit
+(RD010).
+
+**`debt_terms`**: a bond issue or tranche.
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| `currency` | text | no | the currency of the denomination and the payments |
+| `denomination` | numeric | no | the smallest amount that can be held |
+| `coupon_type` | text | no | `fixed`, `floating` or `zero` |
+| `coupon_rate` | numeric | fixed: no; otherwise null | percent a year |
+| `coupon_reference`, `coupon_spread` | text, numeric | floating: no; otherwise null | the reference rate as the terms name it, and the spread over it in percent a year |
+| `coupon_frequency` | smallint | zero: null; otherwise no | payments a year: 1, 2, 4 or 12 |
+| `day_count` | text | yes | as the terms name it: `ACT/ACT (ICMA)`, `30/360`, `ACT/360` |
+| `maturity` | date | yes | null for a perpetual |
+
+A guarantor is not a term: it is an `instrument_party` row with role `guarantor`, decided from
+the guarantee itself, so its evidence is its own.
+
+**`option_terms`**: a listed option series, or a warrant.
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| `put_call` | text | no | `put` or `call` |
+| `exercise_style` | text | no | `american`, `european` or `bermudan` |
+| `strike`, `strike_currency` | numeric, text | no | the strike per unit of the underlying |
+| `expiry` | date | no | the expiration date |
+| `multiplier` | numeric | no | exercising one contract pays `strike × multiplier` |
+| `deliverable_units` | numeric | no | units of the underlying delivered per contract (100 for a standard equity option; 150 after a 3-for-2 split) |
+| `deliverable_cash` | numeric | yes | cash an adjustment added to the deliverable, per contract, in `strike_currency` |
+| `settlement` | text | no | `physical` (the deliverable changes hands) or `cash` (its value is paid) |
+
+The underlying is an `instrument_relationship`, not a column, so that it is resolved and dated
+like every other link.
+
+**`futures_product_terms`**: what every contract of a futures product shares: `multiplier` (what
+one `unit` of price is worth, in `price_currency`), `unit` (`index_point`, `barrel`,
+`troy_ounce`, …) and `settlement` (`physical` or `cash`). The product's underlying and its
+`exchange` and `clearing_house` roles sit on the product.
+
+**`futures_contract_terms`**: one dated contract: `contract_month` (the first of the delivery
+month) and `expiry` (the last trading day). Its product is an `instrument_relationship`
+(`contract_of`).
 
 ### Venues
 
@@ -224,7 +294,8 @@ possible too ([open question](#12-open-questions)). `venue_id` may be a segment 
 MIC, whichever the venue lists the line on.
 
 **`listing_period`**: when the line was admitted to trading, and why it ended (`delisted`,
-`moved`, `merged`, `matured`, `other`; only when `valid` has an end). One at a time per
+`moved`, `merged`, `matured` (a bond's maturity, a derivative's expiry), `other`; only when
+`valid` has an end). One at a time per
 `listing_id`. A gap between two periods is a suspension or a relisting of the same line. A
 listing with no period known at a time did not exist, as far as the database knew then.
 
@@ -236,8 +307,8 @@ listing with no period known at a time did not exist, as far as the database kne
 
 | Column | Type | Null | Meaning |
 |---|---|---|---|
-| `scheme` | text | no | `lei`, `cik`, `isin`, `ticker`, `venue_line`, or `<provider>.<type>` |
-| `scope` | text | no | where the value is unique: `''` for global schemes; the operating MIC for a ticker; the MIC that assigned a trading-line id; a vendor's own scope if it has one |
+| `scheme` | text | no | `lei`, `cik`, `isin`, `ticker`, `venue_line`, `venue_product`, or `<provider>.<type>` |
+| `scope` | text | no | where the value is unique: `''` for global schemes; the operating MIC for a ticker; the MIC that assigned a trading-line id or a product code; a vendor's own scope if it has one |
 | `value` | text | no | exactly as allocated |
 | `entity_id`, `instrument_id`, `listing_id` | bigint | exactly one is set | the holder |
 | `object_kind` | text | generated | the holder's level; must match the scheme's |
@@ -290,7 +361,8 @@ series' key, as known when the link is decided, over its whole `valid` range:
   what makes a link derived from a model's decision visible as one.
 
 **`notation_class`**: which price notations fit which instrument class: `MONE` for share
-classes, fund units and debt; `PERC`, `YIEL` and `BAPO` for debt.
+classes, fund units, debt, option series and futures contracts; `PERC`, `YIEL` and `BAPO` for
+debt. A futures product and an index trade nowhere and have none.
 
 **`feed_convention`**: what a feed's field means where it differs from the reference data, as
 a dated fact with its own decision and evidence (a venue's notice, a feed's specification).
@@ -320,6 +392,7 @@ feed's own rows, or a guess from its prices, do not establish what its fields me
 | MIC | venue | ISO 10383 registration authority | the venue's own key (`venue.mic`), not an `identifier` row |
 | `ticker` | listing | the venue | scope: the operating MIC, enforced; one per listing at a time; reusable after the line ends |
 | `venue_line` | listing | the venue | the venue's id for the trading line; scope: the operating MIC, enforced; one per listing at a time |
+| `venue_product` | instrument | the venue | the venue's code for a derivatives product (a futures product); scope: a MIC |
 | `<provider>.<type>` | the level the provider means | a vendor | e.g. `openfigi.figi` (listing), `openfigi.share_class_figi` (instrument) |
 
 Rules:
@@ -413,14 +486,14 @@ re-decided by decision 78 when decision 54 ended its line).
 ## 7. The resolution record
 
 Linking two records is a decision. That covers an identifier to an entity, a listing to an
-instrument, a feed row to a listing, two source records to the same instrument, and a fund to
-its manager. Every decision is one row in `resolution`, and every fact row cites the decision
+instrument, a feed row to a listing, two source records to the same instrument, the instrument
+an underlying names, and a fund to its manager. Every decision is one row in `resolution`, and every fact row cites the decision
 that justifies it. Several rows can cite one decision: a GLEIF record yields a detail row and an
 LEI row.
 
 | Column | Null | Meaning |
 |---|---|---|
-| `subject_kind` | no | what was decided: `identifier`, `entity`, `instrument`, `party`, `venue`, `listing`, `series`, `same_entity`, `same_instrument`, `relationship`, `succession` |
+| `subject_kind` | no | what was decided: `identifier`, `entity`, `instrument`, `party`, `venue`, `listing`, `series`, `same_entity`, `same_instrument`, `relationship`, `succession`, `underlying` |
 | `subject` | no | the question, as keys (JSON): `{"feed": …, "isin": …, "mic": …, "currency": …, "notation": …}` |
 | `method` | no | `rule`, `model` or `manual` |
 | `rule_name`, `rule_version` | rule: required; otherwise null | the deterministic rule |
@@ -501,7 +574,8 @@ role that owns nothing in `ref`; the owner or a superuser can still bypass them.
 
 **Concurrent writers.** The checks over one listing's links and periods, and over one ISIN's
 assignments and links, take a transaction-scoped advisory lock on that listing or ISIN before
-they read. A second writer's check waits until the first transaction ends, then reads what it
+they read. The terms check (RD010) reads only an instrument's class, which never changes, so it
+needs no lock. A second writer's check waits until the first transaction ends, then reads what it
 committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a new
 link to it cannot both pass against each other's old state. Under SERIALIZABLE, PostgreSQL's
 own conflict detection applies as well. REPEATABLE READ is refused, because after the wait it
@@ -587,12 +661,13 @@ venue except `XOFF`, which is real. What was checked, on 2026-12-18:
   of them, nor any LEI starting with `ZZZZ`. That is the state on that day, not a reservation.
 - CIKs are `00999900nn`, above the numbers EDGAR has allocated. EDGAR's submissions API has none
   of them. The range is not reserved either.
-- MICs `ZXAA`, `ZXAB`, `ZXBA` and `ZXBB` are not in the ISO 10383 list. `XOFF` is real: ISO
+- MICs `ZXAA`, `ZXAB`, `ZXBA`, `ZXBB` and `ZXFA` are not in the ISO 10383 list. `XOFF` is real: ISO
   10383's own code, copied from the published list.
 - FIGIs start with `ZZG`; OpenFIGI knows neither.
-- Tickers (`ZZAM`, `ZZAL`, `ZZCV`, `ZZCG`, `ZZCU`) and trading-line ids were not checked against
-  every venue in the world and may exist somewhere. A ticker means something only under its
-  operating MIC, and these are scoped to the invented MICs above.
+- Tickers (`ZZAM`, `ZZAL`, `ZZCV`, `ZZCG`, `ZZCU`, `ZZBWA`, `ZZBWB`, `ZZNEE`, `ZZBWW`), the product
+  code `XLC` and the trading-line ids were not checked against every venue in the world and may
+  exist somewhere. They mean something only under their operating MIC, and these are scoped to
+  the invented MICs above.
 
 | Case | Rows | What the tests show |
 |---|---|---|
@@ -605,6 +680,20 @@ venue except `XOFF`, which is real. What was checked, on 2026-12-18:
 | A European entity with a CIK | 101 holds an LEI and CIK `0099990001` | |
 | Missing identifiers | 109 and 110, both "Harbour Lane Trading Ltd", no LEI, different CIKs; instruments 206 and 207 with the same name and no ISIN, each with its own issuer | they stay apart; any attempt to join them through an identifier is refused (test 8) |
 | Off-venue trades | series 503 (`XOFF`) | an instrument, no listing (test 7) |
+
+The instrument families ([section 11](#11-instrument-families)), in the same file:
+
+| Case | Rows | What the tests show |
+|---|---|---|
+| One listing query for every family | `ref.listings_as_of` on 2026-01-15 over instruments 211–231 | one line each for the share classes, the listed bond, the ETF, the options and the futures contracts; none for the perpetual notes, the index, the futures product, or the warrant before its first day (test 13) |
+| An ETF share class | 215 (`QZ90155070E9`, `fund_unit`), issued by sub-fund 127, which is `subfund_of` umbrella 126 and `fund_managed_by` 128; listed on `ZXAB` | (test 13) |
+| Two equity classes of one issuer | 211 (class A, `QZ51203311A9`) and 212 (class B, `QZ51203312B5`), both issued by Brightwater (121), each with its own line on `ZXAB` | two instruments, two ISINs, two tickers (test 14) |
+| Two bond issues of one issuer | 213 (3.50% fixed, annual, ACT/ACT, EUR 100,000, maturing 2030-06-10, listed) and 214 (3-month EURIBOR + 2.75%, quarterly, EUR 1,000, perpetual, unlisted), both issued by Halden Energy Finance (123); 213 guaranteed by Halden Energy ASA (122) | terms on each issue; the guarantor from its own decision (137, manual) citing the guarantee (test 14) |
+| Two options differing only by strike | 216 and 217: calls on 211, European, EUR, expiring 2026-06-19, multiplier 100, physical, strikes 40 and 45; each its own ISIN and line on `ZXFA`; exchange 124, clearing house 125 | every term equal but the strike; the underlying's issuer (121) is no party of the options (test 15) |
+| An adjusted contract | a 3-for-2 split of 211 from 2026-03-02, learned 2026-02-20: 216 and 217 deliver 150 shares from that day | dated terms on the same instrument, and the belief before the notice (test 15) |
+| Two records, one instrument | the agency's ISIN record for 216 (decision 169) and the exchange's series record | a `same_instrument` decision by terms, 217 rejected for its strike (test 15) |
+| Two delivery months on one index | product 219 (`XLC` on `ZXFA`: EUR 10 per index point, cash) on index 218 (never listed); contracts 220 (March 2026, expiring 2026-03-20) and 221 (June 2026, 2026-06-19), each `contract_of` 219 | the product owns multiplier, unit, settlement, underlying and roles; each contract its month and expiry; series 511 on the March line (test 16) |
+| Adding a family | [`sql/reference_data_warrant.sql`](../sql/reference_data_warrant.sql): warrant 231 of Example Bank (129) on 211, listed as 421 | no existing id or answer changes (`test_adding_a_family_keeps_every_existing_id_and_answer`); its underlying chosen by a model and published as one (test 17) |
 
 The decisions in the examples:
 
@@ -620,6 +709,13 @@ The decisions in the examples:
 | 75: series 504 to the USD line 406, from price levels | model, 0.62 | held (contradiction): a model cannot settle a currency mismatch |
 | 79: venue B's notice: its GBX lines are reported as GBP (a `feed_convention`) | rule `venue-notice-load` | linked |
 | 76: series 504 to the GBX line 405, under that convention | rule `feed-currency-convention` | linked, supersedes 75 |
+| 101–136, 151–154, 161–166, 181: the families' venue, entities, instruments, terms, lines and series | rule | linked |
+| 137: Halden Energy ASA guarantees the 2030 notes, from the guarantee | manual | linked |
+| 162, 167, 168: underlyings by ISIN (167 and 168 reject class B) | rule `underlying-by-isin` | linked |
+| 169, 170: the agency's ISIN record names option series 216 (or 217) | rule `same-instrument-by-terms` | linked |
+| 171, 172: the split adjusts 216 and 217 from 2026-03-02 | rule `venue-adjustment-notice` | linked, supersedes 165 and 166 |
+| 194: the warrant's underlying, named only as "Brightwater Holdings N.V. ordinary shares" | rule | held (ambiguous): two share classes |
+| 195: class A, from the strike and the share prices | model, 0.86 | linked, supersedes 194 |
 
 The as-of query for series 504 and the CIK override:
 
@@ -635,21 +731,161 @@ SELECT * FROM ref.identifier_holder('cik', '0099990004', '2024-01-12', '2024-01-
 SELECT * FROM ref.identifier_holder('cik', '0099990004', '2024-01-12', now());         -- 112 (manual)
 ```
 
-## 11. Room for other instrument families
+## 11. Instrument families
 
-The next step, equities, bonds, options and futures in one model, extends this one. It needs no
-change to existing rows:
+Every family uses the same anchors: an instrument with a class, its details and parties,
+identifiers at their own level, zero or more listings on venues, the series feeds deliver, and
+the resolution record. A family differs in three places only: its class, the table its terms sit
+in, and which roles and instrument relationships it uses. The same listing query
+(`ref.listings_as_of`) answers for all of them, and gives nothing for an instrument that has no
+line, without a special case ([test 13](../sql/tests/reference_data_test.sql)).
 
-- a new family is a row in `instrument_class` (an option series, a futures contract, a
-  warrant);
-- a new role is a row in `party_role` (guarantor, clearing house);
-- type-specific terms (coupon, maturity, strike, expiry, multiplier) go in tables keyed by
-  `instrument_id`, dated and citing a resolution like every other fact, on the instrument or
-  contract that owns them;
-- an underlying is a link from one instrument to another. ANNA allocates ISINs to referential
-  instruments such as indices, so an index can be an instrument of its own class;
-- listings, identifiers, series and the resolution record stay as they are. Listed options and
-  futures, whose ISINs are per market, are one instrument per market with their listings.
+| Family | Class | One instrument is | Terms | Parties | Relationships | Listings |
+|---|---|---|---|---|---|---|
+| Equity | `share_class` | one share class | none | `issuer` | | zero or more, one ISIN for all of them |
+| ETF and other funds | `fund_unit` | one share or unit class of a fund or sub-fund | none | `issuer`: the fund or sub-fund | entities: `subfund_of`, `fund_managed_by` | zero or more |
+| Bond | `debt` | one issue or tranche | `debt_terms` | `issuer` (co-issuers), `guarantor` | | zero or more |
+| Listed option | `option_series` | one series on one market | `option_terms` | `exchange`, `clearing_house` | `has_underlying` | its market's line |
+| Futures product | `futures_product` | one product of one exchange | `futures_product_terms` | `exchange`, `clearing_house` | `has_underlying` | none |
+| Futures contract | `futures_contract` | one delivery month on one market | `futures_contract_terms` | its product's | `contract_of` | its market's line |
+| Index | `index` | one index, a referential instrument | none | | | none |
+| Warrant (the worked extension) | `warrant` | one warrant | `option_terms` | `issuer` | `has_underlying` | zero or more |
+
+### Equities and funds
+
+An equity is modelled at share-class level. Two classes of one issuer, say voting class A and
+restricted-voting class B, are two instruments with two ISINs and the same `issuer`; they never
+share a line. An ETF share class is a `fund_unit` issued by its sub-fund, which is a legal entity
+of its own (sub-funds can hold LEIs of their own). The umbrella and the manager are relations
+between entities (`subfund_of`, `fund_managed_by`), not parties to the share class. Each share
+class of a fund (another currency, distributing or accumulating) is an instrument of its own.
+
+### Bonds
+
+A bond is modelled at issue or tranche level: what one ISIN names. A tap that is fungible with
+the issue shares its ISIN and is the same instrument. A tranche with an ISIN of its own is an
+instrument of its own; when it later becomes fungible with the issue, the tranche is succeeded by
+the issue (`instrument_succession`, kind `exchange`). The terms are on the issue
+(`debt_terms`): currency, denomination, coupon type with its rate or reference and spread,
+frequency, day count, and the maturity, which a perpetual does not have. Terms that change (a
+step-up, an amendment) are a new dated period.
+
+A guarantor is a party with the role `guarantor`, decided from the guarantee itself. Its decision
+is not the issue's: it cites the guarantee as evidence, so "who guarantees this, and how do we
+know" has its own answer ([test 14](../sql/tests/reference_data_test.sql)).
+
+### Listed options
+
+ANNA allocates the ISINs of listed derivatives per market, so an option series is one instrument
+per market, with that market's line. Its terms (`option_terms`) are the put or call, the exercise
+style, the strike and its currency, the expiry, the multiplier, the deliverable and the
+settlement. The underlying is an `instrument_relationship` (`has_underlying`), decided like
+every other link.
+
+The derivative's roles are its own: the `exchange` that lists it and sets its terms, and the
+`clearing_house`. The issuer of the underlying share class stays on the share class; it is never
+copied to the option. Where a source names the clearing house as the option's issuer, as the
+clearing house of US listed options does, that clearing house also holds `issuer` on the option.
+
+**Adjusted contracts.** A corporate action of the underlying (a split, a special dividend, a
+merger) adjusts the contract, not its identity. The exchange's notice is evidence for a decision
+that supersedes the one that wrote the terms; it closes the old period in `known` and writes the
+terms before and after the effective date. A 3-for-2 split, for example, makes one contract
+deliver 150 shares instead of 100, with strike and multiplier unchanged; a cash distribution
+adds `deliverable_cash`; a merger moves `has_underlying` to the successor from the effective
+date. The instrument and its ISIN stay. If the numbering agency allocates a new ISIN for the
+adjusted contract, the adjusted contract is a new instrument, succeeded from the old one
+(`instrument_succession`).
+
+### Futures
+
+A futures product and each of its dated contracts are separate instruments. The product
+(`futures_product`, found by the exchange's product code, `venue_product`) owns what every
+contract shares: the multiplier and unit (EUR 10 per index point), the price currency, the
+settlement method, the underlying, and the `exchange` and `clearing_house` roles. It is not
+traded and has no line. Each contract (`futures_contract`) owns its delivery month and its expiry,
+has its own ISIN and its line on its market, and is `contract_of` its product. The terms of one
+contract, as of a date:
+
+```sql
+SELECT t.instrument_id, t.contract_month, t.expiry, p.multiplier, p.unit, p.price_currency,
+       p.settlement, u.related_id AS underlying_id
+FROM ref.futures_contract_terms t
+JOIN ref.instrument_relationship k ON k.instrument_id = t.instrument_id AND k.kind = 'contract_of'
+JOIN ref.futures_product_terms p  ON p.instrument_id = k.related_id
+JOIN ref.instrument_relationship u ON u.instrument_id = k.related_id AND u.kind = 'has_underlying'
+WHERE t.instrument_id = 220
+  AND date '2026-01-15' <@ t.valid AND date '2026-01-15' <@ k.valid
+  AND date '2026-01-15' <@ p.valid AND date '2026-01-15' <@ u.valid
+  AND now() <@ t.known AND now() <@ k.known AND now() <@ p.known AND now() <@ u.known;
+```
+
+An underlying is always an instrument id. It can be a traded instrument (a share class, a bond
+for a bond future, another futures contract for an option on futures), or a reference that is not
+traded, such as an index: ANNA allocates ISINs to indices, and an index is an instrument of class
+`index` with no line. A commodity grade or an interest rate becomes a referential instrument of a
+class added for it.
+
+### When two source records are the same instrument
+
+That question is a decision (`subject_kind = 'same_instrument'`), recorded as every other one:
+method, evidence (both records), confidence, and the candidates rejected. What decides it:
+
+1. **An identifier at the instrument's level.** Two records that give the same ISIN at the same
+   time name the same instrument; a rule links them. Two different ISINs name two instruments;
+   the database refuses one instrument holding both at once, whatever the method.
+2. **Without a shared identifier, the family's identity terms, all of them, against exactly one
+   candidate.**
+   - Listed option: the market, the underlying (resolved), put or call, exercise style, strike
+     and strike currency, expiry and settlement, as of the same date.
+   - Futures product: the exchange's operating MIC and its product code.
+   - Futures contract: its product and its delivery month.
+   - Warrant: the issuer, the underlying, put or call, strike, expiry and ratio.
+   - Share class, fund unit, bond: no set of terms is enough. A record without an ISIN is a new
+     instrument; two such instruments are joined only by a person or a rule with stronger
+     evidence, as a `duplicate` succession. Names never join records.
+
+   A rule links when every term agrees with exactly one candidate, and lists the others as
+   alternatives with the term that differs. One term that differs means another instrument. A
+   term the record lacks, or several candidates, is `held` as ambiguous. A model may choose only
+   where nothing contradicts any candidate, and is published as a model's.
+3. **What the decision writes.** The second record's identifiers, and any terms not yet known,
+   on the existing instrument. Terms that disagree cannot be written: an instrument has one
+   period of terms at a time.
+
+### Which instrument an underlying names
+
+Also a decision (`subject_kind = 'underlying'`), and the source decides how it is made. A source
+that names the underlying by an identifier is resolved by a rule (`underlying-by-isin`), with the
+decision that assigned the identifier as its basis. A source that names it only by text is held
+as ambiguous or as having no candidate; a model may then choose among candidates nothing speaks
+against, and its link is published as a model's (the warrant's underlying in the worked
+extension). An identifier that the source gives and no instrument holds is held, never resolved
+by a name.
+
+### Adding a family
+
+The procedure, worked in [`sql/reference_data_warrant.sql`](../sql/reference_data_warrant.sql):
+
+1. **A class:** a row in `instrument_class`.
+2. **Its price notations,** if it trades: rows in `notation_class`.
+3. **Its terms.** If another family's terms describe it, a row in `terms_class` and no new
+   table. Otherwise a new `<family>_terms` table keyed by `instrument_id`, ending with the five
+   columns every fact table has (`valid`, `known`, `resolution_id`, `outcome` and the foreign key
+   to the decision) and the "one at a time" constraint, listed in the guard wiring of
+   `sql/reference_data.sql` (the fact triggers and `check_terms_class`) and in `terms_class`.
+4. **Its roles:** rows in `party_role` for roles not there yet.
+5. **Its identity rule:** which identifiers and which terms decide that two records are the
+   same instrument, as above.
+
+Nothing else changes: no existing row, column or id, and every query gives the same answers for
+the instruments that were there before. For warrants: a class `warrant`; `MONE`; the option's
+terms (call or put, strike, expiry, exercise style, settlement; the ratio is the multiplier and
+the deliverable), so one `terms_class` row; no new role, since the issuing bank is the `issuer`;
+the underlying as `has_underlying`; one ISIN per warrant whatever market lists it, so its lines
+are listings like a share's. `test_adding_a_family_keeps_every_existing_id_and_answer` loads the
+examples, records what every as-of read answers, loads the warrant, and checks that every earlier
+answer is still given and that only the warrant's rows were added.
 
 ## 12. Open questions
 
@@ -693,6 +929,18 @@ change to existing rows:
   vendor's terms may forbid storing its records. Keep only a digest for those?
 - **Open:** dates or timestamps for `valid`. A day is enough for listings and names; is it for
   intraday events?
+- **Open:** fungible multi-listed options. US equity options trade on several exchanges and clear
+  as one contract. This design follows ANNA's per-market allocation (one instrument per market);
+  a feed keyed by the clearing house's symbol would need its series linked across markets.
+- **Open:** baskets and composite deliverables. An instrument has one underlying at a time, and an
+  option one deliverable (units of the underlying plus cash). An option adjusted into shares of
+  two companies, or an option on a basket, needs a table of components.
+- **Open:** option products. Futures have a product that owns the shared terms and roles; option
+  series carry their exchange and clearing house each. Is an option class (all series on one
+  underlying on one exchange) worth its own instrument?
+- **Open:** the identity rule for derivatives (section 11) is applied by the resolver. The
+  database does not refuse two instruments with identical terms, nor check the class of the
+  instrument at the other end of `contract_of` or `has_underlying`. Should it?
 
 ## 13. Sources
 
@@ -720,3 +968,15 @@ change to existing rows:
   LEI, and the market category. The list is published monthly. `XOFF` and `XXXX` are in the list
   itself.
 - [OpenFIGI API](https://www.openfigi.com/api): what the prototype uses to name ISINs.
+- OCC, [equity options product specifications](https://www.theocc.com/clearance-and-settlement/clearing/equity-options-product-specifications):
+  a standard equity option covers 100 shares of its underlying; a corporate action can adjust the
+  deliverable, the strike or the multiplier of the existing contracts, as `option_terms` periods
+  record.
+- CME Group, [E-mini S&P 500 product overview](https://www.cmegroup.com/education/lessons/product-e-mini-s-and-p):
+  a contract unit of USD 50 times the index, quarterly contract months (March, June, September,
+  December), cash settlement. The model of a product and its dated contracts follows it.
+- ESMA, [FIRDS](https://registers.esma.europa.eu/publication/searchRegister?core=esma_registers_firds):
+  instrument reference data per instrument and trading venue: ISIN, CFI, name, issuer LEI, MIC,
+  and for derivatives the expiry, price multiplier, underlying (ISIN or index), option type,
+  strike and its currency, exercise style and delivery type. The terms tables carry the same
+  fields.

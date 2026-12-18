@@ -1,5 +1,5 @@
--- As-of queries over the worked rows, and the guards, as tests. Run after sql/reference_data.sql
--- and sql/reference_data_examples.sql:
+-- As-of queries over the worked rows, and the guards, as tests. Run after sql/reference_data.sql,
+-- sql/reference_data_examples.sql and sql/reference_data_warrant.sql:
 --
 --   psql -v ON_ERROR_STOP=1 -f sql/tests/reference_data_test.sql
 --
@@ -320,6 +320,11 @@ BEGIN
         SELECT resolution_id, known FROM ref.instrument_detail   UNION ALL
         SELECT resolution_id, known FROM ref.instrument_party    UNION ALL
         SELECT resolution_id, known FROM ref.instrument_succession UNION ALL
+        SELECT resolution_id, known FROM ref.instrument_relationship UNION ALL
+        SELECT resolution_id, known FROM ref.debt_terms          UNION ALL
+        SELECT resolution_id, known FROM ref.option_terms        UNION ALL
+        SELECT resolution_id, known FROM ref.futures_product_terms UNION ALL
+        SELECT resolution_id, known FROM ref.futures_contract_terms UNION ALL
         SELECT resolution_id, known FROM ref.venue_detail        UNION ALL
         SELECT resolution_id, known FROM ref.listing_period      UNION ALL
         SELECT resolution_id, known FROM ref.identifier          UNION ALL
@@ -362,6 +367,199 @@ BEGIN
                                 VALUES (301, 'OPRT', 303, 'x', '[2000-01-01,2000-01-02)', 1)$q$, '23514');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id)
                                 VALUES (302, 'SGMT', 304, 'x', '[2000-01-01,2000-01-02)', 2)$q$, '23503');
+END $$;
+
+-- 13. Every family in the same identity, venue and listing model -------------------------------
+
+DO $$
+DECLARE counts jsonb; l record;
+BEGIN
+    -- One listing query for every family: the share classes, the bond and the ETF on venue A;
+    -- each option and futures contract on the derivatives exchange; and no line at all for the
+    -- perpetual notes, the index, the futures product, nor the warrant before it was admitted.
+    SELECT jsonb_object_agg(i.instrument_id, (SELECT count(*) FROM ref.listings_as_of('2026-01-15', now()) x
+                                               WHERE x.instrument_id = i.instrument_id))
+      INTO counts FROM ref.instrument i WHERE i.instrument_id BETWEEN 211 AND 231;
+    ASSERT counts = '{"211":1,"212":1,"213":1,"214":0,"215":1,"216":1,"217":1,"218":0,"219":0,"220":1,"221":1,"231":0}'::jsonb,
+        counts::text;
+    -- The same columns mean the same thing for each: the option's line has its own ISIN and MIC.
+    SELECT * INTO l FROM ref.listings_as_of('2026-01-15', now()) WHERE listing_id = 415;
+    ASSERT (l.instrument_id, l.isin, l.mic, l.operating_mic, l.quote_currency) = (216::bigint, 'QZ61802204O1'::text, 'ZXFA'::text, 'ZXFA'::text, 'EUR'::text),
+        to_jsonb(l)::text;
+    SELECT * INTO l FROM ref.listings_as_of('2026-01-15', now()) WHERE listing_id = 414;
+    ASSERT (l.instrument_id, l.isin, l.operating_mic, l.ticker) = (215::bigint, 'QZ90155070E9'::text, 'ZXAA'::text, 'ZZNEE'::text), to_jsonb(l)::text;
+    -- Each economically distinct issue or contract is its own instrument with its own ISIN.
+    ASSERT (SELECT count(DISTINCT instrument_id) = 10 AND count(DISTINCT value) = 10 FROM ref.identifier
+             WHERE scheme = 'isin' AND instrument_id IN (211, 212, 213, 214, 215, 216, 217, 218, 220, 221) AND known @> now());
+    -- The classes, as fixed when each instrument was created.
+    ASSERT (SELECT jsonb_object_agg(instrument_id, class) FROM ref.instrument WHERE instrument_id BETWEEN 211 AND 221)
+           = '{"211":"share_class","212":"share_class","213":"debt","214":"debt","215":"fund_unit","216":"option_series",
+               "217":"option_series","218":"index","219":"futures_product","220":"futures_contract","221":"futures_contract"}'::jsonb;
+    -- The ETF share class: issued by its sub-fund, which belongs to an umbrella and has a manager.
+    ASSERT (SELECT array_agg(entity_id) FROM ref.instrument_party WHERE instrument_id = 215 AND role = 'issuer' AND known @> now()) = ARRAY[127]::bigint[];
+    ASSERT (SELECT array_agg((kind, related_entity_id)::text ORDER BY kind) FROM ref.entity_relationship WHERE entity_id = 127 AND known @> now())
+           = ARRAY['(fund_managed_by,128)', '(subfund_of,126)'];
+END $$;
+
+-- 14. Two equity classes and two bond issues of one issuer each ----------------------------------
+
+DO $$
+DECLARE g jsonb;
+BEGIN
+    -- Two share classes of Brightwater: two instruments, two ISINs, two lines, one issuer.
+    ASSERT (SELECT array_agg(instrument_id ORDER BY instrument_id) FROM ref.instrument_party
+             WHERE entity_id = 121 AND role = 'issuer' AND known @> now()) = ARRAY[211, 212]::bigint[];
+    ASSERT (SELECT object_id FROM ref.identifier_holder('isin', 'QZ51203312B5', '2026-01-15', now())) = 212;
+    ASSERT (SELECT ticker FROM ref.listings_as_of('2026-01-15', now()) WHERE instrument_id = 212) = 'ZZBWB';
+
+    -- Two bond issues of Halden Energy Finance: a fixed-rate note with a maturity, and a
+    -- floating-rate perpetual with none. Terms sit on the issue.
+    ASSERT (SELECT array_agg(instrument_id ORDER BY instrument_id) FROM ref.instrument_party
+             WHERE entity_id = 123 AND role = 'issuer' AND known @> now()) = ARRAY[213, 214]::bigint[];
+    ASSERT (SELECT (currency, denomination, coupon_type, coupon_rate, coupon_frequency, day_count, maturity)
+              FROM ref.debt_terms WHERE instrument_id = 213 AND valid @> date '2026-01-15' AND known @> now())
+           = ('EUR'::text, 100000::numeric, 'fixed'::text, 3.50::numeric, 1::smallint, 'ACT/ACT (ICMA)'::text, date '2030-06-10');
+    ASSERT (SELECT (coupon_type, coupon_reference, coupon_spread, coupon_frequency, maturity IS NULL)
+              FROM ref.debt_terms WHERE instrument_id = 214 AND valid @> date '2026-01-15' AND known @> now())
+           = ('floating'::text, '3-month EURIBOR'::text, 2.75::numeric, 4::smallint, true);
+    -- After its maturity the fixed-rate note has no terms and no life.
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.debt_terms WHERE instrument_id = 213 AND valid @> date '2030-06-10' AND known @> now());
+
+    -- The guarantor: only on the 2030 notes, from a decision of its own with the guarantee as
+    -- evidence; the issue's own decision does not cite the guarantee.
+    ASSERT (SELECT array_agg((instrument_id, entity_id)::text) FROM ref.instrument_party WHERE role = 'guarantor' AND known @> now())
+           = ARRAY['(213,122)'];
+    g := ref.why((SELECT resolution_id FROM ref.instrument_party WHERE role = 'guarantor' AND instrument_id = 213));
+    ASSERT g->>'method' = 'manual' AND g->>'subject_kind' = 'party'
+       AND jsonb_path_exists(g, '$.evidence[*] ? (@.record == "halden-energy-finance/guarantee-notes-2030.pdf" && @.role == "input")'), g::text;
+    ASSERT NOT jsonb_path_exists(ref.why(133), '$.evidence[*] ? (@.source == "issuer-docs")');
+
+    -- Coupon terms must be complete for their type; debt terms go only on debt.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.debt_terms (instrument_id, currency, denomination, coupon_type, coupon_frequency, valid, resolution_id)
+                                VALUES (213, 'EUR', 1000, 'fixed', 1, '[2000-01-01,2000-01-02)', 133)$q$, '23514');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.debt_terms (instrument_id, currency, denomination, coupon_type, coupon_rate, coupon_frequency, resolution_id)
+                                VALUES (211, 'EUR', 1, 'fixed', 1, 1, 131)$q$, 'RD010');
+END $$;
+
+-- 15. Two option series that differ only by strike; an adjusted contract; the underlying -------
+
+DO $$
+DECLARE a jsonb; b jsonb; w jsonb;
+BEGIN
+    SELECT to_jsonb(t) - 'instrument_id' - 'strike' - 'known' - 'resolution_id' INTO a
+      FROM ref.option_terms t WHERE instrument_id = 216 AND valid @> date '2026-01-15' AND known @> now();
+    SELECT to_jsonb(t) - 'instrument_id' - 'strike' - 'known' - 'resolution_id' INTO b
+      FROM ref.option_terms t WHERE instrument_id = 217 AND valid @> date '2026-01-15' AND known @> now();
+    ASSERT a = b, format('%s <> %s', a, b);
+    ASSERT (SELECT array_agg(strike ORDER BY instrument_id) FROM ref.option_terms
+             WHERE instrument_id IN (216, 217) AND valid @> date '2026-01-15' AND known @> now()) = ARRAY[40, 45]::numeric[];
+    ASSERT a->>'put_call' = 'call' AND a->>'exercise_style' = 'european' AND a->>'strike_currency' = 'EUR'
+       AND a->>'expiry' = '2026-06-19' AND (a->>'multiplier')::numeric = 100 AND (a->>'deliverable_units')::numeric = 100
+       AND a->>'settlement' = 'physical', a::text;
+    -- Same underlying, different ISINs and lines: two instruments.
+    ASSERT (SELECT array_agg(DISTINCT related_id) FROM ref.instrument_relationship
+             WHERE instrument_id IN (216, 217) AND kind = 'has_underlying' AND valid @> date '2026-01-15' AND known @> now()) = ARRAY[211]::bigint[];
+    ASSERT (SELECT count(DISTINCT listing_id) FROM ref.listings_as_of('2026-01-15', now()) WHERE instrument_id IN (216, 217)) = 2;
+
+    -- The underlying's issuer stays on the underlying; the option has an exchange and a clearing house.
+    ASSERT (SELECT array_agg((role, entity_id)::text ORDER BY role) FROM ref.instrument_party
+             WHERE instrument_id = 216 AND valid @> date '2026-01-15' AND known @> now())
+           = ARRAY['(clearing_house,125)', '(exchange,124)'];
+    ASSERT (SELECT array_agg(p.entity_id) FROM ref.instrument_relationship r
+              JOIN ref.instrument_party p ON p.instrument_id = r.related_id AND p.role = 'issuer' AND p.known @> now()
+             WHERE r.instrument_id = 216 AND r.kind = 'has_underlying' AND r.known @> now()) = ARRAY[121]::bigint[];
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.instrument_party WHERE instrument_id IN (216, 217) AND entity_id = 121);
+
+    -- The adjusted contract: a dated specification. 100 shares before the split, 150 from it;
+    -- before the notice was known, 150 was not.
+    ASSERT (SELECT deliverable_units FROM ref.option_terms WHERE instrument_id = 216 AND valid @> date '2026-03-01' AND known @> now()) = 100;
+    ASSERT (SELECT (deliverable_units, strike, multiplier) FROM ref.option_terms WHERE instrument_id = 216 AND valid @> date '2026-03-02' AND known @> now())
+           = (150::numeric, 40::numeric, 100::numeric);
+    ASSERT (SELECT deliverable_units FROM ref.option_terms WHERE instrument_id = 216 AND valid @> date '2026-03-02'
+             AND known @> timestamptz '2026-02-19') = 100;
+    ASSERT (SELECT object_id FROM ref.identifier_holder('isin', 'QZ61802204O1', '2026-03-02', now())) = 216, 'same instrument after the adjustment';
+
+    -- Two source records, one instrument: recorded as a resolution, with the series it was not.
+    w := ref.why(169);
+    ASSERT w->>'subject_kind' = 'same_instrument' AND w->>'method' = 'rule'
+       AND jsonb_path_exists(w, '$.evidence[*] ? (@.record == "QZ61802204O1" && @.role == "input")')
+       AND jsonb_path_exists(w, '$.evidence[*] ? (@.record == "series:BWA-202606-C40")')
+       AND jsonb_path_exists(w, '$.alternatives[*] ? (@.id == 217 && @.rejected_because like_regex "strike")'), w::text;
+    -- Which instrument the underlying names: a resolution too, by the ISIN, class B rejected.
+    w := ref.why(167);
+    ASSERT w->>'subject_kind' = 'underlying' AND w->>'method' = 'rule' AND w->'basis' = '[131, 165]'::jsonb
+       AND jsonb_path_exists(w, '$.alternatives[*] ? (@.id == 212)'), w::text;
+
+    -- One underlying at a time; never itself.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, valid, resolution_id)
+                                VALUES (216, 'has_underlying', 212, '[2026-01-01,2026-02-01)', 167)$q$, '23P01');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, resolution_id)
+                                VALUES (216, 'has_underlying', 216, 167)$q$, '23514');
+END $$;
+
+-- 16. A futures product and two delivery months on the same index -------------------------------
+
+DO $$
+DECLARE c record;
+BEGIN
+    -- The product owns the shared terms, the underlying and the contract roles.
+    ASSERT (SELECT (multiplier, unit, price_currency, settlement) FROM ref.futures_product_terms WHERE instrument_id = 219 AND known @> now())
+           = (10::numeric, 'index_point'::text, 'EUR'::text, 'cash'::text);
+    ASSERT (SELECT (r.related_id, i.class) FROM ref.instrument_relationship r JOIN ref.instrument i ON i.instrument_id = r.related_id
+             WHERE r.instrument_id = 219 AND r.kind = 'has_underlying' AND r.known @> now()) = (218::bigint, 'index'::text);
+    ASSERT (SELECT array_agg((role, entity_id)::text ORDER BY role) FROM ref.instrument_party WHERE instrument_id = 219 AND known @> now())
+           = ARRAY['(clearing_house,125)', '(exchange,124)'];
+    ASSERT (SELECT object_id FROM ref.identifier_holder('venue_product', 'XLC', '2026-01-15', now(), 'ZXFA')) = 219;
+    -- Each contract owns its month and expiry, and belongs to the product.
+    FOR c IN SELECT t.instrument_id, t.contract_month, t.expiry, p.multiplier, p.settlement, u.related_id AS underlying
+               FROM ref.futures_contract_terms t
+               JOIN ref.instrument_relationship k ON k.instrument_id = t.instrument_id AND k.kind = 'contract_of'
+                                                 AND k.valid @> date '2026-01-15' AND k.known @> now()
+               JOIN ref.futures_product_terms p ON p.instrument_id = k.related_id AND p.valid @> date '2026-01-15' AND p.known @> now()
+               JOIN ref.instrument_relationship u ON u.instrument_id = k.related_id AND u.kind = 'has_underlying'
+                                                 AND u.valid @> date '2026-01-15' AND u.known @> now()
+              WHERE t.valid @> date '2026-01-15' AND t.known @> now() LOOP
+        ASSERT c.multiplier = 10 AND c.settlement = 'cash' AND c.underlying = 218, to_jsonb(c)::text;
+        ASSERT (c.instrument_id, c.contract_month, c.expiry) IN ((220::bigint, date '2026-03-01', date '2026-03-20'),
+                                                                 (221::bigint, date '2026-06-01', date '2026-06-19')), to_jsonb(c)::text;
+    END LOOP;
+    -- After March's expiry only June trades.
+    ASSERT (SELECT array_agg(instrument_id) FROM ref.listings_as_of('2026-03-23', now()) WHERE mic = 'ZXFA' AND instrument_id IN (220, 221))
+           = ARRAY[221]::bigint[];
+    -- A feed row for the March contract resolves like a share's.
+    ASSERT (SELECT (instrument_id, listing_id, method) FROM ref.series_as_of('2026-01-15', now()) WHERE series_id = 511)
+           = (220::bigint, 417::bigint, 'rule'::text);
+    -- A contract month is the first of its month.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.futures_contract_terms (instrument_id, contract_month, expiry, valid, resolution_id)
+                                VALUES (220, '2026-03-20', '2026-03-20', '[2000-01-01,2000-01-02)', 163)$q$, '23514');
+    -- A product code is scoped by a MIC.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, value, instrument_id, resolution_id)
+                                VALUES ('venue_product', 'XLD', 219, 161)$q$, '23514');
+END $$;
+
+-- 17. The extension: a warrant, added without changing what was there -----------------------------
+
+DO $$
+DECLARE w jsonb;
+BEGIN
+    -- Reused: option terms, the issuer role, the listing, the ticker, the underlying relationship.
+    ASSERT (SELECT (class) FROM ref.instrument WHERE instrument_id = 231) = 'warrant';
+    ASSERT (SELECT (put_call, exercise_style, strike, multiplier, settlement) FROM ref.option_terms WHERE instrument_id = 231 AND known @> now())
+           = ('call'::text, 'american'::text, 50::numeric, 0.1::numeric, 'cash'::text);
+    ASSERT (SELECT (listing_id, isin, ticker) FROM ref.listings_as_of('2026-06-01', now()) WHERE instrument_id = 231)
+           = (421::bigint, 'QZ61804001W2'::text, 'ZZBWW'::text);
+    -- Its underlying was named only by text, so a rule held it as ambiguous and a model chose:
+    -- the link is published as a model's, with the class it rejected.
+    ASSERT (SELECT related_id FROM ref.instrument_relationship WHERE instrument_id = 231 AND known @> now()) = 211;
+    ASSERT (SELECT (outcome, held_because) FROM ref.resolution WHERE resolution_id = 194) = ('held'::text, 'ambiguous'::text);
+    w := ref.why(195);
+    ASSERT w->>'method' = 'model' AND (w->>'supersedes')::bigint = 194 AND jsonb_path_exists(w, '$.alternatives[*] ? (@.id == 212)'), w::text;
+    -- Terms apply only to the classes terms_class names.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.option_terms (instrument_id, put_call, exercise_style, strike, strike_currency, expiry,
+                                                               multiplier, deliverable_units, settlement, resolution_id)
+                                VALUES (220, 'call', 'european', 1, 'EUR', '2026-03-20', 1, 1, 'cash', 163)$q$, 'RD010');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.futures_contract_terms (instrument_id, contract_month, expiry, resolution_id)
+                                VALUES (231, '2027-12-01', '2027-12-17', 193)$q$, 'RD010');
 END $$;
 
 -- Final review: what derives from a model is published as a model's ------------------------------
