@@ -34,6 +34,7 @@ def test_the_minimal_example_loads_with_the_defaults():
     s = load(EXAMPLES / "minimal.toml", SECRETS)
     assert s.database_url == "postgresql://markets@127.0.0.1:5432/markets"
     assert s.feeds == FEEDS and s.retention_days is None and s.openfigi_key == ""
+    assert (s.recheck_days, s.rechecks_per_round) == (2, 8)
     assert (s.round_seconds, s.concurrency) == (30, 4)
     assert (s.host, s.port, s.originals_dir) == ("127.0.0.1", 8000, EXAMPLES / "originals")
     assert s.web_dir == ROOT / "web" / "dist" and s.theme_css is None
@@ -50,6 +51,8 @@ def test_the_full_example_sets_every_option():
         originals_dir=Path("/srv/markets/originals"),
         feeds=tuple(BY_ID[i] for i in ("lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post")),
         round_seconds=60,
+        recheck_days=1,
+        rechecks_per_round=4,
         concurrency=2,
         user_agent="example-collector/1.0 (+https://example.com/contact)",
         openfigi_key="example-key",
@@ -256,6 +259,10 @@ def test_an_openfigi_key_that_cannot_be_sent_as_a_header_is_refused_without_echo
         (DB + '[api]\nhost = " "\n', "api.host"),
         (DB + '[api]\nhost = "not an address"\n', "api.host"),
         (DB + '[api]\nhost = "127.0.0.1 "\n', "api.host"),
+        (DB + "[collector]\nrecheck_days = 0\n", "collector.recheck_days"),
+        (DB + "[collector]\nrecheck_days = 8\n", "collector.recheck_days"),
+        (DB + "[collector]\nrechecks_per_round = 0\n", "collector.rechecks_per_round"),
+        (DB + "[collector]\nrechecks_per_round = 101\n", "collector.rechecks_per_round"),
         (DB + "[collector]\nround_seconds = 10000000000\n", "collector.round_seconds"),
         (DB + "[retention]\ndays = 2147483648\n", "retention.days"),
     ],

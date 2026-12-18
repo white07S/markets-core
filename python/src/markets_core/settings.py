@@ -125,6 +125,20 @@ class Collector(_Section):
         description="seconds between two rounds; each round asks the feed's catalogue for new files",
         examples=[60],
     )
+    recheck_days: int = Field(
+        default=2,
+        ge=1,
+        le=7,
+        description="UTC days including today in which to recheck claimed files for corrections",
+        examples=[1],
+    )
+    rechecks_per_round: int = Field(
+        default=8,
+        ge=1,
+        le=100,
+        description="maximum number of claimed files to download again per catalogue round across all feeds",
+        examples=[4],
+    )
     concurrency: int = Field(
         default=4, ge=1, le=16, description="files downloaded at the same time", examples=[2]
     )
@@ -215,6 +229,8 @@ class Settings:
     originals_dir: Path
     feeds: tuple[Feed, ...]
     round_seconds: int
+    recheck_days: int
+    rechecks_per_round: int
     concurrency: int
     user_agent: str
     openfigi_key: str = field(repr=False)
@@ -294,6 +310,8 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         originals_dir=local("originals.dir", config.originals.dir),
         feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
+        recheck_days=config.collector.recheck_days,
+        rechecks_per_round=config.collector.rechecks_per_round,
         concurrency=config.collector.concurrency,
         user_agent=config.collector.user_agent or DEFAULT_USER_AGENT,
         openfigi_key=openfigi_key,
