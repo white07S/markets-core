@@ -277,18 +277,21 @@ def day(conn: psycopg.Connection, feed: Feed, day: date, limit: int) -> dict:
     """A whole UTC day as the explorer first shows it: the summary, the coverage, and the first
     `limit` instruments in the default order (`instruments.sort`, descending). The statements are
     those of `summary`, `coverage` and `instruments`, sent together in one pipeline, so they cost
-    one round trip to the database. Each still reads its own snapshot, as the separate calls do."""
+    one round trip to the database. Each still reads its own snapshot, as the separate calls do.
+
+    Results are read only after the pipeline closes: closing it sends the one Sync and receives
+    every result, whereas a read inside it makes psycopg flush and wait first, a second trip."""
     start, end = window(day, None, None)
     sort = _sort(feed, "")
     with conn.pipeline():
         summary_of = _summary(conn, feed, start, end)
         coverage_of_day = _coverage(conn, feed, day)
         ranking = _instruments(conn, feed, start, end, "", sort, True, limit, 0)
-        return {
-            "summary": summary_of(),
-            "coverage": coverage_of_day(),
-            "instruments": {"sort": sort, "desc": True} | ranking(),
-        }
+    return {
+        "summary": summary_of(),
+        "coverage": coverage_of_day(),
+        "instruments": {"sort": sort, "desc": True} | ranking(),
+    }
 
 
 def candles(

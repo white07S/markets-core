@@ -1,4 +1,5 @@
 import { queryOptions, useQuery, useQueryClient, type QueryClient, type QueryClientConfig } from "@tanstack/react-query";
+import { useEffect } from "react";
 
 import { sameView } from "./view";
 
@@ -209,8 +210,19 @@ export const wholeDayQuery = (client: QueryClient, feed: string, day: Day) =>
     },
     staleTime: Infinity,
   });
-export const useWholeDay = (feed: string, day: Day, enabled: boolean) =>
-  useQuery({ ...wholeDayQuery(useQueryClient(), feed, day), enabled });
+/**
+ * Asks for the whole day while `wanted`, and says whether its views should wait for the answer.
+ * Once it is no longer wanted (a narrower window was chosen meanwhile), a request still running is
+ * cancelled and nothing waits for it: those views ask their own endpoints.
+ */
+export function useWholeDay(feed: string, day: Day, wanted: boolean): boolean {
+  const client = useQueryClient();
+  const whole = useQuery({ ...wholeDayQuery(client, feed, day), enabled: wanted });
+  useEffect(() => {
+    if (!wanted) void client.cancelQueries({ queryKey: ["day", feed, day.day] });
+  }, [client, wanted, feed, day.day]);
+  return wanted && whole.isLoading;
+}
 
 /** Rows as published: the whole feed's, or one instrument's (in one currency, for trades). */
 export const useRows = (s: Scope, isin: string | null, currency: string | null, page: number, size = 200) =>

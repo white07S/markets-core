@@ -156,7 +156,7 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const group = market(feed);
   // A whole day opens from one request, whose answer the views below find in the cache. Should it
   // fail, they ask their own endpoints.
-  const whole = useWholeDay(feed.id, day, !view.start && !view.end);
+  const waiting = useWholeDay(feed.id, day, !view.start && !view.end);
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-(--block-gap)">
@@ -178,7 +178,7 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
           onChange={(d) => view.set({ day: d, page: null, isin: null, ccy: null })}
         />
       </div>
-      {whole.isLoading ? (
+      {waiting ? (
         <Card>
           <Empty>Loading {day.day}…</Empty>
         </Card>
