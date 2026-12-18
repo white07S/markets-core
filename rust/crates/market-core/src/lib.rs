@@ -29,7 +29,7 @@ pub use ids::{
 };
 pub use price::{MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, Quantity, TradePrice};
 pub use series::{KeyFields, KeyPart, SeriesKey, SeriesKeyError, SeriesKeyRule};
-pub use source::{FileVersion, LineNumber, Sha256, SourceError, SourceRow, SourceSequence};
+pub use source::{FileVersion, FileVersionKey, LineNumber, Sha256, SourceError, SourceRow, SourceSequence};
 pub use time::{
     Availability, AvailableAt, DistributedAt, DmdMinute, EstimateRule, EventTime, ListingTiming, PublishedAt,
     ReceivedAt, TimeError, UtcNanos,

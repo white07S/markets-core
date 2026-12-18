@@ -18,7 +18,8 @@ no stable API: a minor version may change any public item, and the entry says ho
   rounds; prices with notation and unit, quantities and notionals as reported; series keys
   declared per feed (venue book, or identifier, MIC and currency), never built from a blank
   field; and `QuoteEvent` and `TradeEvent` with their source row, lifecycle (new, cancel, amend,
-  supplement) and deterministic ordering key. The series key no longer includes the price
+  supplement) and deterministic ordering key, refused when they contradict their series key or,
+  for trades, their `CANC` and `AMND` flags. The series key no longer includes the price
   notation; `docs/DESIGN.md` section 3 describes the change.
 
 ## [0.1.0] - 2026-12-18

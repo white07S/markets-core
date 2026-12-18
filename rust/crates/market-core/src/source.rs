@@ -127,22 +127,40 @@ impl fmt::Display for Sha256 {
     }
 }
 
-/// One version of a file a feed published: its logical name and the SHA-256 of its bytes, with
-/// the times that belong to the file rather than to any one row.
-///
-/// A resent identical file is the same version; a changed file is a new version.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FileVersion {
-    /// The id the ledger assigned to this version.
-    pub id: FileVersionId,
+/// What identifies a file version: the feed, the file's logical name and the SHA-256 of its
+/// bytes. A resent identical file has the same key; a changed file has a new one. Deduplicate
+/// versions by this key, never by the whole [`FileVersion`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileVersionKey {
     /// The feed that published it.
     pub feed: FeedId,
     /// Its logical name in the feed.
     pub name: FileName,
     /// The SHA-256 of its bytes.
     pub sha256: Sha256,
+}
+
+/// One version of a file a feed published: its identity, the id the ledger gave it, and the
+/// times that belong to the file rather than to any one row.
+///
+/// It is deliberately not `Hash`: the times are what this system recorded, not identity, so sets
+/// and maps of versions are keyed by [`FileVersionKey`] (or by the id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileVersion {
+    /// The id the ledger assigned to this version.
+    pub id: FileVersionId,
+    /// What identifies it.
+    pub key: FileVersionKey,
     /// When this system first held its bytes.
     pub received: ReceivedAt,
     /// When its rows became usable, observed or estimated.
     pub available: AvailableAt,
+}
+
+impl FileVersion {
+    /// What identifies the version.
+    #[must_use]
+    pub const fn key(&self) -> &FileVersionKey {
+        &self.key
+    }
 }

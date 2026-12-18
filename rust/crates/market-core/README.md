@@ -32,7 +32,8 @@ client, no runtime and reads no clock; time is always an argument. Its only depe
 
 | Type | What it is |
 |---|---|
-| `FileVersion` | One version of a published file: id, feed, logical name, SHA-256 of the bytes, received time and available time. A changed file is a new version. |
+| `FileVersionKey` | What identifies a file version: feed, logical name and SHA-256 of the bytes. A resent identical file has the same key; a changed file a new one. Deduplicate by this key. |
+| `FileVersion` | One version of a published file: ledger id, `FileVersionKey`, received time and available time. Not `Hash`: the times are records, not identity. |
 | `Sha256` | A digest; read from and printed as 64 lower-case hexadecimal digits. |
 | `LineNumber` | A line of a file, from 1. |
 | `SourceRow` | (file version, line): where an event came from. |

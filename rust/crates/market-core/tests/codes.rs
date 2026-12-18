@@ -130,3 +130,25 @@ proptest! {
         prop_assert!(Currency::parse(&text).is_err());
     }
 }
+
+/// Review finding: a file version's identity is its feed, name and digest, not the times this
+/// system recorded for it.
+#[test]
+fn file_version_identity_ignores_receipt_and_availability() {
+    use market_core::{AvailableAt, FileName, FileVersion, FileVersionKey, ReceivedAt, UtcNanos};
+    use std::collections::HashSet;
+    let key = FileVersionKey {
+        feed: FeedId::parse("example-post").unwrap(),
+        name: FileName::parse("EXAM-post-2026-01-02T10_00.csv").unwrap(),
+        sha256: Sha256::from_bytes([7; 32]),
+    };
+    let seen = |at: i64| FileVersion {
+        id: FileVersionId::new(1).unwrap(),
+        key: key.clone(),
+        received: ReceivedAt::new(UtcNanos::from_nanos(at)),
+        available: AvailableAt::observed(UtcNanos::from_nanos(at)),
+    };
+    let (first, second) = (seen(1_000), seen(2_000));
+    let keys: HashSet<&FileVersionKey> = [first.key(), second.key()].into_iter().collect();
+    assert_eq!(keys.len(), 1);
+}
