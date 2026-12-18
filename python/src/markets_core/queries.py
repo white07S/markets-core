@@ -1,6 +1,8 @@
 """What the explorer asks of the database. A view is one feed, one UTC day and a window in it,
-[start, end). Totals and per-instrument figures come from the per-minute aggregates
-(quotes_1m, trades_1m); rows as published come from the hypertables.
+[start, end). Totals and per-instrument figures of a whole day come from the serving summaries
+(markets_core.serving), of a shorter window from the per-minute aggregates (quotes_1m, trades_1m);
+the activity per minute and the coverage from serving.feed_minute; rows as published from the
+hypertables.
 
 Trade figures are per instrument and currency: an ISIN traded in two currencies is two rows, and
 amounts in different currencies are never added together. A currency argument of "" means trades
@@ -9,6 +11,7 @@ that state none.
 
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
+from typing import NamedTuple
 
 import psycopg
 
@@ -50,14 +53,13 @@ def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
 
 def coverage(conn: psycopg.Connection, feed: Feed, day: date) -> dict:
     """How complete one feed's day is, from the minute files taken in (see `coverage_of`)."""
-    # A file published lines if any were taken in or any were rejected: a rejected line is
-    # counted in `problems` (a file with rows kept may also have problems; it has lines anyway).
+    start, end = window(day, None, None)
     minutes = conn.execute(
-        "SELECT minute, bool_or(rows > 0 OR problems IS NOT NULL) AS published FROM files"
-        " WHERE feed = %s AND day = %s AND minute IS NOT NULL GROUP BY minute",
-        [feed.id, day],
+        "SELECT minute, file_lines FROM serving.feed_minute"
+        " WHERE feed = %s AND minute >= %s AND minute < %s AND file_lines IS NOT NULL",
+        [feed.id, start, end],
     ).fetchall()
-    return coverage_of({r["minute"]: r["published"] for r in minutes})
+    return coverage_of({r["minute"].astimezone(UTC).time(): r["file_lines"] for r in minutes})
 
 
 def coverage_of(minutes: dict[time, bool]) -> dict:
@@ -97,36 +99,65 @@ def _time_at(minute_of_day: int) -> time:
     return time(minute_of_day // 60, minute_of_day % 60)
 
 
+class Source(NamedTuple):
+    """Where a window's per-instrument figures are read: `FROM ... WHERE ...` and its parameters,
+    and the order of the points that open and close it, earliest first."""
+
+    sql: str
+    params: dict
+    opens: str
+    closes: str
+
+
+def _source(feed: Feed, start: datetime, end: datetime) -> Source:
+    """A whole UTC day from the serving summaries, anything shorter from the per-minute
+    aggregates. Both have the columns the queries below use. The summaries also keep each open's
+    and close's file and line, so a tie in time across venues goes to the earlier or later line;
+    the per-minute aggregates do not, and such a tie stays undecided there."""
+    p = {"feed": feed.id, "start": start, "end": end}
+    if start == datetime.combine(start.date(), time(0), UTC) and end == start + timedelta(days=1):
+        table = "serving.quotes_day" if feed.kind == "pre" else "serving.trades_day"
+        return Source(
+            f"{table} WHERE feed = %(feed)s AND day = %(day)s",
+            p | {"day": start.date()},
+            "priced_first_at, open_file, open_line",
+            "priced_last_at, close_file, close_line",
+        )
+    view = "quotes_1m" if feed.kind == "pre" else "trades_1m"
+    return Source(
+        f"{view} WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s",
+        p,
+        "priced_first_at",
+        "priced_last_at",
+    )
+
+
 def summary(conn: psycopg.Connection, feed: Feed, start: datetime, end: datetime) -> dict:
-    p = [feed.id, start, end]
+    source, p, _, _ = _source(feed, start, end)
     if feed.kind == "pre":
         base = conn.execute(
             "SELECT coalesce(sum(updates), 0)::bigint AS rows, count(DISTINCT isin) AS instruments,"
-            " min(first_at) AS first, max(last_at) AS last"
-            " FROM quotes_1m WHERE feed = %s AND bucket >= %s AND bucket < %s",
+            f" min(first_at) AS first, max(last_at) AS last FROM {source}",
             p,
         ).fetchone()
-        activity = "SELECT bucket AS t, sum(updates)::bigint AS n FROM quotes_1m"
     else:
         base = conn.execute(
             "SELECT coalesce(sum(trades), 0)::bigint AS rows, count(DISTINCT isin) AS instruments,"
-            " min(first_at) AS first, max(last_at) AS last, sum(qty) AS quantity"
-            " FROM trades_1m WHERE feed = %s AND bucket >= %s AND bucket < %s",
+            f" min(first_at) AS first, max(last_at) AS last, sum(qty) AS quantity FROM {source}",
             p,
         ).fetchone()
         base["by_currency"] = conn.execute(
-            "SELECT currency, sum(trades)::bigint AS trades, sum(notional) AS notional FROM trades_1m"
-            " WHERE feed = %s AND bucket >= %s AND bucket < %s GROUP BY 1 ORDER BY 3 DESC NULLS LAST",
+            "SELECT currency, sum(trades)::bigint AS trades, sum(notional) AS notional"
+            f" FROM {source} GROUP BY 1 ORDER BY 3 DESC NULLS LAST",
             p,
         ).fetchall()
         base["by_venue"] = conn.execute(
-            "SELECT venue, sum(trades)::bigint AS trades FROM trades_1m"
-            " WHERE feed = %s AND bucket >= %s AND bucket < %s GROUP BY 1 ORDER BY 2 DESC",
-            p,
+            f"SELECT venue, sum(trades)::bigint AS trades FROM {source} GROUP BY 1 ORDER BY 2 DESC", p
         ).fetchall()
-        activity = "SELECT bucket AS t, sum(trades)::bigint AS n FROM trades_1m"
     counts = conn.execute(
-        f"{activity} WHERE feed = %s AND bucket >= %s AND bucket < %s GROUP BY 1 ORDER BY 1", p
+        "SELECT minute AS t, events AS n FROM serving.feed_minute"
+        " WHERE feed = %(feed)s AND minute >= %(start)s AND minute < %(end)s AND events > 0 ORDER BY 1",
+        p,
     ).fetchall()
     base["activity"] = _every_minute(counts)
     header = conn.execute(
@@ -155,30 +186,30 @@ def instruments(
 ) -> dict:
     if sort not in SORTS[feed.kind]:
         sort = "updates" if feed.kind == "pre" else "notional"
+    source, p, opens, closes = _source(feed, start, end)
+    descending = ", ".join(f"{c} DESC" for c in closes.split(", "))
     if feed.kind == "pre":
-        agg = """SELECT isin, sum(updates)::bigint AS updates,
+        agg = f"""SELECT isin, sum(updates)::bigint AS updates,
                    last(bid, last_at) AS bid, last(bid_size, last_at) AS bid_size,
                    last(offer, last_at) AS offer, last(offer_size, last_at) AS offer_size,
                    max(last_at) AS last
-                 FROM quotes_1m WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s
-                 GROUP BY isin"""
+                 FROM {source} GROUP BY isin"""
         extra = """, CASE WHEN a.bid > 0 AND a.offer > 0
                      THEN (a.offer - a.bid) / ((a.offer + a.bid) / 2) * 10000 END AS spread_bps"""
     else:
-        agg = """SELECT isin, currency, sum(trades)::bigint AS trades, sum(qty) AS volume,
+        agg = f"""SELECT isin, currency, sum(trades)::bigint AS trades, sum(qty) AS volume,
                    sum(notional) AS notional, sum(price_qty) / nullif(sum(priced_qty), 0) AS vwap,
-                   first(open, priced_first_at) FILTER (WHERE open IS NOT NULL) AS first_price,
-                   last(close, priced_last_at) FILTER (WHERE close IS NOT NULL) AS last_price,
+                   (array_agg(open ORDER BY {opens}) FILTER (WHERE open IS NOT NULL))[1] AS first_price,
+                   (array_agg(close ORDER BY {descending}) FILTER (WHERE close IS NOT NULL))[1] AS last_price,
                    min(low) AS low, max(high) AS high,
                    string_agg(DISTINCT venue, ' ') AS venues, max(last_at) AS last
-                 FROM trades_1m WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s
-                 GROUP BY isin, currency"""
+                 FROM {source} GROUP BY isin, currency"""
         extra = ", (a.last_price - a.first_price) / nullif(a.first_price, 0) * 100 AS change_pct"
     match = "WHERE %(q)s = '' OR a.isin ILIKE %(like)s OR i.name ILIKE %(like)s OR i.ticker ILIKE %(q)s"
     body = f"""WITH a AS ({agg})
                SELECT a.*{extra}, i.name, i.ticker, i.exch_code, i.security_type
                FROM a LEFT JOIN instruments i USING (isin) {match}"""
-    p = {"feed": feed.id, "start": start, "end": end, "q": q, "like": f"%{q}%"}
+    p |= {"q": q, "like": f"%{q}%"}
     total = conn.execute(f"SELECT count(*) AS n FROM ({body}) x", p).fetchone()["n"]
     items = conn.execute(
         f"SELECT * FROM ({body}) x ORDER BY {sort} {'DESC' if desc else 'ASC'} NULLS LAST, isin"

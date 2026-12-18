@@ -113,3 +113,7 @@ def test_coverage_is_served_per_feed_and_day(monkeypatch):
     assert c.get("/api/feeds/lse-post/coverage").status_code == 422
     assert c.get("/api/feeds/lse-post/coverage?day=2026-13-01").status_code == 422
     assert c.get("/api/feeds/no-such/coverage?day=2026-01-05").status_code == 404
+
+
+def test_coverage_of_the_last_day_of_the_calendar_is_refused():
+    assert client().get("/api/feeds/lse-post/coverage?day=9999-12-31").status_code == 422

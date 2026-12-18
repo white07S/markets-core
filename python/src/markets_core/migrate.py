@@ -11,8 +11,11 @@ start; `markets-migrate` runs it.
    That can take a while on a large database, and is logged as it happens. The old aggregate's
    TimescaleDB jobs are paused just before it is dropped (a refresh still running would fail the
    drop), and scheduled again if the rebuild fails.
-4. **Retention:** with retention.days set, rows and per-minute aggregates older than that
-   many days are dropped by TimescaleDB's retention jobs; unset, any such job is removed.
+4. **Serving summaries** (markets_core.serving): a database from before version 4 has rows but no
+   summaries of them; every day held is rebuilt from its rows, one transaction per day, logged.
+5. **Retention:** with retention.days set, rows (with their serving summaries) and per-minute
+   aggregates older than that many days are dropped by TimescaleDB jobs; unset, any such job is
+   removed.
 """
 
 import hashlib
@@ -27,7 +30,7 @@ from psycopg.rows import tuple_row
 from psycopg.sql import SQL as Statement
 from psycopg.sql import Identifier, Literal
 
-from markets_core import db, logs
+from markets_core import db, logs, serving
 from markets_core.settings import ROOT, load_or_exit
 
 SQL = ROOT / "sql"
@@ -37,7 +40,9 @@ AGGREGATES = ("quotes_1m", "trades_1m")
 # The hypertables and continuous aggregates a retention setting applies to.
 RETAINED = ("quotes", "trades", "quotes_1m", "trades_1m")
 # Raise it when a change to the schema needs this code (or newer) to read it.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+# The first version with serving summaries written as files are taken in.
+SERVING_SINCE = 4
 
 log = logging.getLogger("markets_core.migrate")
 
@@ -60,6 +65,8 @@ def migrate(conn: psycopg.Connection, retention_days: int | None, sql: Path = SQ
     apply_schema(conn, (sql / "schema.sql").read_text(encoding="utf-8"))
     for name in AGGREGATES:
         apply_aggregate(conn, name, (sql / "aggregates" / f"{name}.sql").read_text(encoding="utf-8"))
+    if found is None or found < SERVING_SINCE:
+        serving.rebuild_all(conn)
     apply_retention(conn, retention_days)
     conn.execute(
         "INSERT INTO schema_version (version) VALUES (%s)"
@@ -220,12 +227,15 @@ def _jobs_on(conn: psycopg.Connection, name: str) -> list[int]:
 
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
     """Replaces every retention job of RETAINED with one for `days`, or with none, in one
-    transaction: a failure part way leaves the policies as they were."""
+    transaction: a failure part way leaves the jobs as they were. The aggregates have TimescaleDB's
+    retention policies; the rows are dropped with their summaries by serving's own job."""
     with conn.transaction():
         for name in RETAINED:
             conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])
-            if days is not None:
+            # The rows go with their serving summaries, in one job of their own (serving).
+            if days is not None and name in AGGREGATES:
                 conn.execute("SELECT add_retention_policy(%s, make_interval(days => %s))", [name, days])
+        serving.apply_retention(conn, days)
 
 
 def _one(conn: psycopg.Connection, sql: str, *params):

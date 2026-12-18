@@ -87,7 +87,10 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
         """One UTC day of the feed: the minutes expected (its first to its last file), seen,
         confirmed empty and missing, and the runs of missing minutes."""
         with pool.connection() as conn:
-            return queries.coverage(conn, f, day)
+            try:
+                return queries.coverage(conn, f, day)
+            except ValueError as e:
+                raise HTTPException(422, str(e)) from None
 
     @app.get("/api/feeds/{feed_id}/instruments")
     def instruments(

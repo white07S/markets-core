@@ -21,6 +21,7 @@ markets-collect = "markets_core.collect:main"
 markets-api = "markets_core.api:main"
 markets-sizes = "markets_core.sizes:main"
 originals-check = "markets_core.uploads:main"
+markets-rebuild = "markets_core.serving:main"
 
 [dependency-groups]
 dev = [

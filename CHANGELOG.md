@@ -41,6 +41,12 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 - The activity chart labels each minute of a short window once.
 
+- Serving summaries: each file adds its rows to `serving.feed_minute`, `serving.quotes_day` and
+  `serving.trades_day` in the transaction that takes it in. A whole day's summary, instrument
+  ranking and coverage read them instead of the per-minute aggregates. `markets-rebuild DAY...`
+  recomputes days from the rows. Schema version 4: run `markets-migrate`, which builds the
+  summaries of every day held, before restarting the collector and the API.
+
 ## [0.1.0] - 2026-12-18
 
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,

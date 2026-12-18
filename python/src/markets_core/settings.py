@@ -238,8 +238,8 @@ class Retention(_Section):
         default=None,
         ge=1,
         le=36500,
-        description="drop rows and per-minute aggregates older than this many days, applied by "
-        "`markets-migrate`; unset, keep everything",
+        description="drop rows, their day summaries and per-minute aggregates older than this many "
+        "whole UTC days, applied by `markets-migrate`; unset, keep everything",
         examples=[90],
     )
 

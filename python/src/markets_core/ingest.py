@@ -18,7 +18,7 @@ import psycopg
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
-from markets_core import dmd, names, originals
+from markets_core import dmd, names, originals, serving
 from markets_core.feeds import Feed, Kind
 
 log = logging.getLogger("markets_core.ingest")
@@ -209,8 +209,8 @@ def _record_resend(cur: psycopg.Cursor, original: Original) -> bool:
 
 
 def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
-    """Publish the first version and its rows atomically. A resend leaves published rows
-    alone and returns None, even when its bytes have changed."""
+    """Publish the first version, its rows and their serving summaries atomically. A resend
+    leaves published rows alone and returns None, even when its bytes have changed."""
     feed, ref = original.feed, original.ref
     m = NAME.fullmatch(ref.name)
     if not m or m[2] != ref.date:
@@ -239,9 +239,13 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
             ],
         )  # fmt: skip
         table, columns = ("quotes", QUOTE_COLUMNS) if feed.kind == "pre" else ("trades", TRADE_COLUMNS)
-        with cur.copy(f"COPY {table} ({', '.join(columns)}) FROM STDIN") as copy:
+        # Through a batch table, so the serving summaries read this file's rows and not the table's.
+        cur.execute(f"CREATE TEMPORARY TABLE batch (LIKE {table}) ON COMMIT DROP")
+        with cur.copy(f"COPY batch ({', '.join(columns)}) FROM STDIN") as copy:
             for row in parsed.rows:
                 copy.write_row(row)
+        cur.execute(f"INSERT INTO {table} SELECT * FROM batch")
+        serving.add(cur, table, "batch", feed.id, ref.name)
         isin = columns.index("isin")
         names.enqueue(conn, {row[isin] for row in parsed.rows})
     return parsed

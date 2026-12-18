@@ -110,7 +110,8 @@ definition (`sql/aggregates/`) changed, including those made by an earlier unver
 A rebuild stops and names dependent objects so you can review them before retrying. It builds
 and refreshes the replacement over all retained rows under a temporary name, then swaps it in
 and records its hash in one transaction. A failure leaves the old aggregate available. Allow
-time and disk space for both copies during the rebuild. Each rebuild is logged.
+time and disk space for both copies during the rebuild. Each rebuild is logged. Upgrading from schema version 3 or
+earlier also builds the serving summaries of every day held, one day at a time.
 
 The Rust workspace builds and tests on its own:
 
@@ -152,6 +153,13 @@ use.
   download is refused and fetched again on the next round.
 - **Aggregates** per minute and instrument in continuous aggregates (`quotes_1m`, `trades_1m`),
   refreshed for the minutes just loaded, so every view reads minutes, not rows.
+- **Summarises each day** as files arrive: in the same transaction as a file's rows, it adds them
+  to the serving tables (`serving.feed_minute`, `serving.quotes_day`, `serving.trades_day`; a day
+  is the UTC day of the rows' times). A whole day's totals, instrument ranking, activity and
+  coverage read these, not the rows or the per-minute aggregates; a shorter window reads the
+  per-minute aggregates. `markets-rebuild 2026-01-05 [...]` recomputes days from the rows held
+  and the files of the day being rebuilt wait while it runs. Retention drops a day's rows and its
+  summaries together; its coverage stays, as its files do.
 - **Names instruments** from [OpenFIGI](https://www.openfigi.com/api), preferring the home market's
   listing, within OpenFIGI's rate limits; unknown ISINs are asked again after a week.
 - **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/coverage`, `…/instruments`, `…/candles`,
@@ -254,7 +262,7 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `s3.region` | string | required | region for signing requests | `"us-east-1"` |
 | `s3.access_key_id_env` | string | required | the environment variable holding the access key ID | `"S3_ACCESS_KEY_ID"` |
 | `s3.secret_access_key_env` | string | required | the environment variable holding the secret access key | `"S3_SECRET_ACCESS_KEY"` |
-| `retention.days` | integer, 1 to 36500 | unset | drop rows and per-minute aggregates older than this many days, applied by `markets-migrate`; unset, keep everything | `90` |
+| `retention.days` | integer, 1 to 36500 | unset | drop rows, their day summaries and per-minute aggregates older than this many whole UTC days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |
 | `api.web_dir` | string | unset | the built explorer (`npm run build` in `web/`); unset, `web/dist` in the checkout | `"/srv/markets/web"` |
@@ -331,7 +339,7 @@ configuration when it starts.
 
 The image runs as an unprivileged user (uid 10001) and holds the programs, the schema
 (`sql/`) and the built explorer; its command is `markets-api`, `markets-collect`,
-`markets-migrate` or `markets-sizes`. Without Docker, the same programs run under systemd
+`markets-migrate`, `markets-rebuild` or `markets-sizes`. Without Docker, the same programs run under systemd
 against an existing PostgreSQL ([Without Docker](#without-docker)).
 
 ## Extending

@@ -11,9 +11,10 @@ import sys
 import threading
 import time
 from base64 import b64encode
+from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -26,7 +27,7 @@ from fixtures import POST_UK, PRE
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
-from markets_core import collect, dmd, ingest, migrate, names, queries, sizes, uploads
+from markets_core import collect, dmd, ingest, migrate, names, queries, serving, sizes, uploads
 from markets_core.feeds import BY_ID
 from markets_core.settings import ROOT, S3Settings, load
 
@@ -49,6 +50,13 @@ SLOW_JOB = (
 )
 
 
+def quiet(c: psycopg.Connection) -> None:
+    """Stops TimescaleDB running this database's jobs on their own schedule, ending any run in
+    progress, so no job changes the tables under a test; a test runs a job with run_job."""
+    jobs = c.execute("SELECT job_id FROM timescaledb_information.jobs WHERE job_id >= 1000")
+    migrate.pause_jobs(c, [r["job_id"] for r in jobs])
+
+
 def empty(c: psycopg.Connection) -> None:
     c.execute("SET client_min_messages = warning")
     # Jobs registered by the previous test's schema may still be running; a drop under one fails.
@@ -60,6 +68,7 @@ def empty(c: psycopg.Connection) -> None:
         if c.execute("SELECT to_regclass(%s) IS NOT NULL AS present", [name]).fetchone()["present"]:
             c.execute("SELECT remove_continuous_aggregate_policy(%s, if_exists => true)", [name])
             c.execute(f"DROP MATERIALIZED VIEW {name} CASCADE")
+    c.execute("DROP SCHEMA IF EXISTS serving CASCADE")
     c.execute(
         "DROP TABLE IF EXISTS unloaded_originals, file_versions, files, quotes, trades, instruments, name_queue, name_lookups,"
         " schema_version, aggregate_definitions CASCADE"
@@ -83,6 +92,7 @@ def conn(bare):
     """A database at the current schema."""
     migrate.migrate(bare, None)
     migrate.migrate(bare, None)  # a second run changes nothing
+    quiet(bare)
     return bare
 
 
@@ -108,13 +118,19 @@ def count(conn, sql: str, *params) -> int:
 
 
 def _retention(conn) -> dict[str, str]:
-    return {
-        r["hypertable_name"]: r["config"]["drop_after"]
-        for r in conn.execute(
-            "SELECT hypertable_name, config FROM timescaledb_information.jobs"
-            " WHERE proc_name = 'policy_retention'"
-        )
-    }
+    """What each retention job drops after: the aggregates' policies, and serving's job for the
+    rows of quotes and trades with their summaries."""
+    kept = {}
+    for r in conn.execute(
+        "SELECT proc_name, hypertable_name, config FROM timescaledb_information.jobs"
+        " WHERE proc_name IN ('policy_retention', 'drop_old_days')"
+    ):
+        if r["proc_name"] == "policy_retention":
+            kept[r["hypertable_name"]] = r["config"]["drop_after"]
+        else:
+            assert "quotes" not in kept, "two jobs drop the rows"
+            kept |= dict.fromkeys(("quotes", "trades"), f"{r['config']['days']} days")
+    return kept
 
 
 def test_emptying_stops_a_running_job_before_dropping(conn):
@@ -827,6 +843,9 @@ def test_discovery_keeps_corrections_for_review_without_publishing_twice(conn, t
         assert (tmp_path / feed.id / ref.date / filename).read_bytes() == content
     assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
     assert conn.execute("SELECT bid FROM quotes WHERE line = 1").fetchone()["bid"] == 100
+    # Corrections awaiting review change no summary either.
+    assert summaries(conn) == recomputed(conn)
+    assert conn.execute("SELECT sum(updates) AS n FROM serving.quotes_day").fetchone()["n"] == 3
     assert collect.discover(conn, client, settings, date(2026, 1, 7), after)[0] == []
 
 
@@ -927,3 +946,304 @@ def test_uploads_and_audits_every_kept_version_even_after_a_failed_load(
     with pytest.raises(SystemExit) as error:
         uploads.main()
     assert error.value.code == 1
+
+
+SERVING = {
+    "feed_minute": "feed, minute",
+    "quotes_day": "feed, day, isin",
+    "trades_day": "feed, day, isin, venue, currency",
+}
+
+
+def rounded(value):
+    """Floats rounded, in any nesting: sums taken in another order may differ in the last bits."""
+    if isinstance(value, dict):
+        return {k: rounded(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rounded(v) for v in value]
+    return round(value, 6) if isinstance(value, float) else value
+
+
+def summaries(conn) -> dict[str, list[dict]]:
+    """Every serving row."""
+    return {
+        table: rounded(conn.execute(f"SELECT * FROM serving.{table} ORDER BY {key}").fetchall())
+        for table, key in SERVING.items()
+    }
+
+
+TRADES_HEADER = (
+    "tradingDateAndTime;instrumentIdentificationCode;mifidPrice;mifidQuantity;priceCurrency;"
+    "venueOfExecution;publicationDateAndTime\n"
+)
+
+
+def trades_file(*lines: str) -> str:
+    return TRADES_HEADER + "".join(f"2026-01-05T10:00:00Z;{line}\n" for line in lines)
+
+
+def test_summaries_equal_a_recomputation_after_inserts_a_retry_and_a_rebuild(conn, store):
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    header_only = PRE.splitlines()[0] + "\n"
+    store(conn, pre, "XLON-pre-2026-01-05T10_00.csv", PRE)
+    store(conn, pre, "XLON-pre-2026-01-05T10_01.csv", header_only)
+    store(conn, pre, "XLON-pre-2026-01-05T10_02.csv", PRE.replace("T10:00:", "T10:02:"))
+    # Files arrive out of order. 10_03 and 10_04 both publish a trade at 10:03:30: the close is
+    # the one from the later file, whichever arrived first. 10_04 also adds another venue and a
+    # trade with neither price nor currency.
+    store(
+        conn,
+        post,
+        "XLON-post-2026-01-05T10_04.csv",
+        trades_file(
+            "ZZ0000000001;13;10;GBP;XLON;2026-01-05T10:03:30Z",
+            "ZZ0000000001;9;5;GBP;XOFF;2026-01-05T10:04:10Z",
+            "ZZ0000000001;;5;;XLON;2026-01-05T10:04:20Z",
+        ),
+    )
+    store(conn, post, POST_FILE, POST_UK)
+    # A file that fails to load adds nothing; its retry adds it once.
+    broken = trades_file("ZZ0000000001;14;10;GBP;XLON;not a time")
+    with pytest.raises(psycopg.Error):
+        store(conn, post, "XLON-post-2026-01-05T10_03.csv", broken)
+    fixed = trades_file("ZZ0000000001;14;10;GBP;XLON;2026-01-05T10:03:30Z")
+    store(conn, post, "XLON-post-2026-01-05T10_03.csv", fixed)
+    assert store(conn, post, "XLON-post-2026-01-05T10_03.csv", fixed) is None  # a resend adds nothing
+
+    built = summaries(conn)
+    gbp = next(
+        r
+        for r in built["trades_day"]
+        if (r["isin"], r["venue"], r["currency"]) == ("ZZ0000000001", "XLON", "GBP")
+    )
+    assert (gbp["trades"], gbp["open"], gbp["close"]) == (5, 10, 13)
+    assert (gbp["close_file"], gbp["close_line"]) == ("XLON-post-2026-01-05T10_04.csv", 1)
+    assert gbp["priced_qty"] == 100 + 50 + 10 + 10 and gbp["qty"] == 100 + 50 + 100 + 10 + 10
+    minutes = {r["minute"].astimezone(UTC): r for r in built["feed_minute"] if r["feed"] == pre.id}
+    assert {m.strftime("%H:%M"): (r["events"], r["file_lines"]) for m, r in minutes.items()} == {
+        "10:00": (3, True),
+        "10:01": (0, False),
+        "10:02": (3, True),
+    }
+
+    assert built == recomputed(conn)
+    serving.rebuild(conn, date(2026, 1, 5))
+    assert summaries(conn) == built
+    for table in SERVING:
+        conn.execute(f"DELETE FROM serving.{table}")
+    serving.rebuild_all(conn)
+    assert summaries(conn) == built
+
+    # The whole day read from the summaries equals the same day read from the per-minute aggregates.
+    refresh(conn)
+    almost = queries.window(date(2026, 1, 5), "00:00", "23:59")
+    for feed in (pre, post):
+        day, minutes = queries.summary(conn, feed, *WHOLE), queries.summary(conn, feed, *almost)
+        assert rounded(day) == rounded(minutes)
+        ranked = [queries.instruments(conn, feed, *w, "", "", True, 100, 0) for w in (WHOLE, almost)]
+        assert rounded(ranked[0]) == rounded(ranked[1]) and ranked[0]["total"] > 0
+
+
+class Recorder:
+    """A connection that keeps every statement it runs."""
+
+    def __init__(self, conn):
+        self.conn, self.statements = conn, []
+
+    def execute(self, sql, params=None):
+        self.statements.append((sql, params))
+        return self.conn.execute(sql, params)
+
+
+def relations(plan) -> set[str]:
+    if isinstance(plan, list):
+        return set().union(*(relations(p) for p in plan))
+    if isinstance(plan, dict):
+        found = {plan["Relation Name"]} if "Relation Name" in plan else set()
+        return found.union(*(relations(v) for v in plan.values()))
+    return set()
+
+
+def test_whole_day_reads_never_scan_the_rows_or_the_minute_aggregates(conn, store):
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    store(conn, pre, PRE_FILE, PRE)
+    store(conn, post, POST_FILE, POST_UK)
+    refresh(conn)
+    recorder = Recorder(conn)
+    for feed in (pre, post):
+        queries.summary(recorder, feed, *WHOLE)
+        queries.instruments(recorder, feed, *WHOLE, "ZZ", "", True, 10, 0)
+        queries.coverage(recorder, feed, date(2026, 1, 5))
+    read = set()
+    for sql, params in recorder.statements:
+        plan = conn.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchone()["QUERY PLAN"]
+        read |= relations(plan)
+    assert read <= {"feed_minute", "quotes_day", "trades_day", "files", "instruments"}, read
+
+
+def _key(value) -> tuple:
+    return (value is None, value if value is not None else "")
+
+
+def _sum(values):
+    present = [v for v in values if v is not None]
+    return sum(present) if present else None
+
+
+def recomputed(conn) -> dict[str, list[dict]]:
+    """The serving rows as they should be, worked out here in Python from the rows and files held,
+    without the module's SQL."""
+
+    def utc(t: datetime) -> datetime:
+        return t.astimezone(UTC)
+
+    minutes: dict[tuple, dict] = {}
+
+    def minute(feed, at):
+        k = (feed, utc(at).replace(second=0, microsecond=0))
+        return minutes.setdefault(k, {"feed": k[0], "minute": k[1], "events": 0, "file_lines": None})
+
+    for f in conn.execute("SELECT * FROM files WHERE minute IS NOT NULL"):
+        at = minute(f["feed"], datetime.combine(f["day"], f["minute"], UTC))
+        at["file_lines"] = bool(at["file_lines"]) or f["rows"] > 0 or f["problems"] is not None
+
+    quotes = defaultdict(list)
+    for q in conn.execute("SELECT * FROM quotes"):
+        minute(q["feed"], q["ts"])["events"] += 1
+        quotes[(q["feed"], utc(q["ts"]).date(), q["isin"])].append(q)
+    quotes_day = []
+    for (feed, day, isin), rows in quotes.items():
+        last = max(rows, key=lambda r: (r["ts"], r["file"], r["line"]))
+        quotes_day.append(
+            {"feed": feed, "day": day, "isin": isin, "updates": len(rows),
+             "first_at": min(r["ts"] for r in rows), "last_at": last["ts"],
+             "last_file": last["file"], "last_line": last["line"],
+             **{k: last[k] for k in ("bid", "bid_size", "offer", "offer_size")}}
+        )  # fmt: skip
+
+    trades = defaultdict(list)
+    for t in conn.execute("SELECT * FROM trades"):
+        minute(t["feed"], t["published"])["events"] += 1
+        trades[(t["feed"], utc(t["published"]).date(), t["isin"], t["venue"], t["currency"])].append(t)
+    trades_day = []
+    for (feed, day, isin, venue, currency), rows in trades.items():
+        priced = sorted(
+            (r for r in rows if r["price"] is not None), key=lambda r: (r["published"], r["file"], r["line"])
+        )
+        first, last = (priced[0], priced[-1]) if priced else ({}, {})
+        trades_day.append(
+            {"feed": feed, "day": day, "isin": isin, "venue": venue, "currency": currency,
+             "trades": len(rows), "qty": _sum(r["qty"] for r in rows),
+             "notional": _sum(r["notional"] for r in rows),
+             "price_qty": _sum(r["price"] * r["qty"] for r in priced if r["qty"] is not None),
+             "priced_qty": _sum(r["qty"] for r in priced),
+             "first_at": min(r["published"] for r in rows), "last_at": max(r["published"] for r in rows),
+             "high": max((r["price"] for r in priced), default=None),
+             "low": min((r["price"] for r in priced), default=None),
+             "priced_first_at": first.get("published"), "open_file": first.get("file"),
+             "open_line": first.get("line"), "open": first.get("price"),
+             "priced_last_at": last.get("published"), "close_file": last.get("file"),
+             "close_line": last.get("line"), "close": last.get("price")}
+        )  # fmt: skip
+    order = {table: [c.strip() for c in key.split(",")] for table, key in SERVING.items()}
+    out = {"feed_minute": list(minutes.values()), "quotes_day": quotes_day, "trades_day": trades_day}
+    return {
+        table: rounded(sorted(rows, key=lambda r, t=table: [_key(r[c]) for c in order[t]]))
+        for table, rows in out.items()
+    }
+
+
+def test_a_tie_across_venues_opens_and_closes_in_file_and_line_order(conn, store):
+    """Two venues publish at the same moment: the open is the earlier line, the close the later,
+    whichever venue sorts first."""
+    post = BY_ID["lse-post"]
+    text = trades_file(
+        "ZZ0000000006;10;100;GBP;XOFF;2026-01-05T10:01:10Z",
+        "ZZ0000000006;12;100;GBP;XLON;2026-01-05T10:01:10Z",
+        "ZZ0000000007;10;100;GBP;XLON;2026-01-05T10:01:10Z",
+        "ZZ0000000007;12;100;GBP;XOFF;2026-01-05T10:01:10Z",
+    )
+    store(conn, post, POST_FILE, text)
+    for isin in ("ZZ0000000006", "ZZ0000000007"):
+        item = queries.instruments(conn, post, *WHOLE, isin, "", True, 10, 0)["items"][0]
+        assert (item["first_price"], item["last_price"]) == (10, 12), isin
+
+
+def retention_jobs(conn) -> None:
+    """Runs every retention job now, as TimescaleDB would on its schedule."""
+    quiet(conn)
+    for job in conn.execute(
+        "SELECT job_id FROM timescaledb_information.jobs"
+        " WHERE proc_name = 'policy_retention' OR proc_schema = 'serving'"
+    ).fetchall():
+        conn.execute("CALL run_job(%s)", [job["job_id"]])
+
+
+def test_retention_drops_rows_and_their_summaries_together(conn, store):
+    """A day past retention loses its rows and their summaries; a file of that day arriving later
+    is summarised on its own. Its coverage stays, as the files table does."""
+    post = BY_ID["lse-post"]
+    store(conn, post, POST_FILE, POST_UK)  # 2026-01-05, long past 30 days
+    migrate.apply_retention(conn, 30)
+    retention_jobs(conn)
+    assert count(conn, "SELECT count(*) AS n FROM trades") == 0
+    assert summaries(conn) == recomputed(conn)
+    assert queries.coverage(conn, post, date(2026, 1, 5))["seen"] == 1
+
+    late = trades_file("ZZ0000000001;10;5;GBP;XLON;2026-01-05T10:05:00Z")
+    store(conn, post, "XLON-post-2026-01-05T10_05.csv", late)
+    assert summaries(conn) == recomputed(conn)
+    assert queries.summary(conn, post, *WHOLE)["rows"] == 1
+
+
+def waiting(conn, pid: int) -> bool:
+    row = conn.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", [pid]).fetchone()
+    return row is not None and row["wait_event_type"] == "Lock"
+
+
+def test_a_rebuild_holds_back_files_of_its_day_only_and_loses_none(conn, store):
+    """While a day is rebuilt, a file of another day loads at once, and a file of that day waits
+    and is counted once."""
+    post = BY_ID["lse-post"]
+    store(conn, post, POST_FILE, POST_UK)
+    errors: list[psycopg.Error] = []
+
+    def run(target, c, *args) -> threading.Thread:
+        def body():
+            try:
+                target(c, *args)
+            except psycopg.Error as e:  # reported by the assertion below
+                errors.append(e)
+
+        thread = threading.Thread(target=body, daemon=True)
+        thread.start()
+        return thread
+
+    # Closed in reverse order: the blocker first, so a failure here cannot leave the threads stuck.
+    with connect() as rebuilder, connect() as loader, connect() as blocker:
+        # Hold a row the rebuild must delete, so it stays in progress.
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT * FROM serving.trades_day WHERE day = '2026-01-05' FOR UPDATE")
+        pid = rebuilder.info.backend_pid
+        rebuild = run(serving.rebuild, rebuilder, date(2026, 1, 5))
+        deadline = time.monotonic() + 20
+        while not waiting(conn, pid):
+            assert time.monotonic() < deadline, "the rebuild did not start"
+            time.sleep(0.05)
+
+        with connect() as other:
+            other.execute("SET lock_timeout = '5s'")
+            next_day = trades_file("ZZ0000000001;10;5;GBP;XLON;2026-01-06T10:00:10Z")
+            store(other, post, "XLON-post-2026-01-06T10_00.csv", next_day)
+
+        same_day = trades_file("ZZ0000000001;11;5;GBP;XLON;2026-01-05T10:05:10Z")
+        late = run(store, loader, post, "XLON-post-2026-01-05T10_05.csv", same_day)
+        time.sleep(0.5)
+        assert late.is_alive(), "a file of the day being rebuilt did not wait"
+        blocker.execute("COMMIT")
+        rebuild.join(30)
+        late.join(30)
+        assert not rebuild.is_alive() and not late.is_alive() and errors == []
+
+    assert count(conn, "SELECT count(*) AS n FROM trades") == 5 + 1 + 1
+    assert summaries(conn) == recomputed(conn)

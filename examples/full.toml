@@ -38,8 +38,8 @@ access_key_id_env = "S3_ACCESS_KEY_ID"
 secret_access_key_env = "S3_SECRET_ACCESS_KEY"
 
 [retention]
-# Drop rows and per-minute aggregates older than this many days (1 to 36500); leave out to
-# keep everything.
+# Drop rows, their day summaries and per-minute aggregates older than this many whole UTC days
+# (1 to 36500); leave out to keep everything.
 days = 90
 
 [api]
