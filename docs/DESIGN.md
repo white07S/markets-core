@@ -62,16 +62,22 @@ Facts about that source the design depends on:
 
 ## 3. Identity, clocks and numbers
 
-### Securities, listings and series
+### Entities, instruments, listings and series
 
-- `instrument_id`: the economic security.
-- `listing_id`: the security on one venue, in one currency, over a validity range.
-- `series_id`: the stream actually observed: one quote book or one trade-reporting source, with
-  its feed, venue, currency and price notation.
+The full design is [REFERENCE_DATA.md](REFERENCE_DATA.md). In short:
 
-Every event references a numeric `series_id`. Identifiers that cannot be resolved get a
-provisional identity and a work item, never a guess. Reference data records both when a mapping
-was valid and when the system learned it.
+- `entity_id`: a legal entity. `instrument_id`: one economically distinct instrument (a share
+  class, a bond issue), issued by entities in dated roles. `listing_id`: one instrument on one
+  venue (MIC, segment or operating) in one quote currency, over dated periods; an instrument has
+  zero or more. `series_id`: the stream a feed delivers, keyed by its feed, ISIN, MIC, currency
+  and price notation, linked to an instrument and, when on a listed line, a listing.
+- These ids are internal and stable. LEI, CIK, ISIN, ticker and vendor ids are dated
+  identifiers attached at their own level; a missing one matches nothing.
+- Every event references a numeric `series_id`, which exists from the first row seen. An
+  unresolved series stays unlinked with a work item, never a guess.
+- Every fact has two clocks, when it held (`valid`) and when the system believed it (`known`),
+  and every link cites its resolution: rule, model or manual, with evidence and rejected
+  alternatives.
 
 ### Source identity
 
@@ -149,8 +155,9 @@ Three levels, plus the original files:
 
 ### PostgreSQL schemas
 
-- `reference`: feeds, venues, currencies, instruments, listings, series, identifiers, calendars,
-  corporate actions. Bitemporal where it matters.
+- `ref`: legal entities, venues, instruments, listings, series, identifiers and the resolution
+  record ([REFERENCE_DATA.md](REFERENCE_DATA.md), `sql/reference_data.sql`), bitemporal; later
+  feeds, currencies, calendars and corporate actions.
 - `ingestion`: `file_versions`, `batches`, `feed_coverage`, `processing_errors`,
   `unresolved_identifiers`, `projection_work`.
 - `market`: `quote_events` (hypertable on distribution time), `trade_reports` (hypertable on
