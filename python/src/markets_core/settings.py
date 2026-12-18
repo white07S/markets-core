@@ -21,7 +21,7 @@ import httpx
 import psycopg
 from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
 
 from markets_core import __version__
 from markets_core.feeds import BY_ID, FEEDS, Feed
@@ -192,6 +192,47 @@ class Originals(_Section):
     )
 
 
+class S3(_Section):
+    bucket: Line = Field(
+        pattern=r"^[a-zA-Z0-9._-]{3,63}$",
+        description="existing bucket for originals",
+        examples=["example-originals"],
+    )
+    endpoint: Line = Field(
+        description="S3 endpoint URL without credentials, query or fragment",
+        examples=["https://storage.example.com"],
+    )
+    region: Line = Field(
+        pattern=r"^[a-zA-Z0-9-]+$",
+        description="region for signing requests",
+        examples=["us-east-1"],
+    )
+    access_key_id_env: EnvName = Field(
+        description="the environment variable holding the access key ID", examples=["S3_ACCESS_KEY_ID"]
+    )
+    secret_access_key_env: EnvName = Field(
+        description="the environment variable holding the secret access key",
+        examples=["S3_SECRET_ACCESS_KEY"],
+    )
+
+    @field_validator("endpoint")
+    @classmethod
+    def _endpoint(cls, value: str) -> str:
+        url = HttpUrl(value)
+        if url.username or url.password or url.query is not None or url.fragment is not None:
+            raise ValueError("use an endpoint URL without credentials, query or fragment")
+        return str(url)
+
+
+@dataclass(frozen=True)
+class S3Settings:
+    bucket: str
+    endpoint: str
+    region: str
+    access_key_id: str = field(repr=False)
+    secret_access_key: str = field(repr=False)
+
+
 class Retention(_Section):
     days: int | None = Field(
         default=None,
@@ -238,6 +279,7 @@ class ConfigFile(_Section):
     database: Database
     collector: Collector = Collector()
     originals: Originals = Originals()
+    s3: S3 | None = None
     retention: Retention = Retention()
     api: Api = Api()
     names: Names = Names()
@@ -262,11 +304,15 @@ class Settings:
     port: int
     web_dir: Path
     theme_css: Path | None
+    s3: S3Settings | None = None
 
     def secrets(self) -> Sequence[str]:
         """The secret values held, for the logs to hide."""
         password = conninfo_to_dict(self.database_url).get("password") or ""
-        return [s for s in (password, self.openfigi_key) if s]
+        values = [s for s in (password, self.openfigi_key) if s]
+        if self.s3:
+            values.extend((self.s3.access_key_id, self.s3.secret_access_key))
+        return values
 
 
 def load(path: Path | None = None, env: Mapping[str, str] | None = None) -> Settings:
@@ -316,12 +362,22 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         except RuntimeError:  # ~user for a user this machine does not know
             raise SettingsError(f"{key}: the home directory of {p.split('/')[0]} is not known") from None
 
+    def header_secret(key: str, name: str | None) -> str:
+        value = secret(key, name)
+        if value and not re.fullmatch(r"[\x21-\x7e]+", value):
+            raise SettingsError(f"{key}: the key it names holds a space or another character a header cannot")
+        return value
+
     password = secret("database.password_env", config.database.password_env)
-    openfigi_key = secret("names.openfigi_key_env", config.names.openfigi_key_env)
-    if openfigi_key and not re.fullmatch(r"[\x21-\x7e]+", openfigi_key):
-        # Sent as an HTTP header: visible ASCII only, or every request fails, quoting it.
-        raise SettingsError(
-            "names.openfigi_key_env: the key it names holds a space or another character a header cannot"
+    openfigi_key = header_secret("names.openfigi_key_env", config.names.openfigi_key_env)
+    s3 = None
+    if store := config.s3:
+        s3 = S3Settings(
+            store.bucket,
+            store.endpoint,
+            store.region,
+            header_secret("s3.access_key_id_env", store.access_key_id_env),
+            secret("s3.secret_access_key_env", store.secret_access_key_env),
         )
     theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
@@ -331,6 +387,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         if password
         else config.database.url,
         originals_dir=local("originals.dir", config.originals.dir),
+        s3=s3,
         feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
         recheck_days=config.collector.recheck_days,

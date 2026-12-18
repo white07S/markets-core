@@ -56,6 +56,17 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
     return path, digest
 
 
+def locate(root: Path, feed: str, day: str, name: str, digest: str) -> Path:
+    """Find a recorded digest even if another version landed first or failed to load."""
+    folder = _folder(root, feed, day, name)
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError(f"{name}: invalid SHA-256")
+    alternate = folder / f"{name}.{digest}"
+    path = alternate if alternate.exists() else folder / name
+    _verify(path, digest)
+    return path
+
+
 def _verify(path: Path, digest: str) -> None:
     if path.is_symlink() or _sha256(path) != digest:
         raise OSError(f"{path}: existing file does not match its digest")

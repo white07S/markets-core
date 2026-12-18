@@ -26,7 +26,11 @@ ALTER TABLE files ADD COLUMN IF NOT EXISTS sha256 text;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS bytes bigint;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS kept_at timestamptz;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS problems jsonb;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS uploaded_at timestamptz;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS remote_sha256 text;
 CREATE INDEX IF NOT EXISTS files_day ON files (feed, day);
+CREATE INDEX IF NOT EXISTS files_pending_upload ON files (feed, name)
+    WHERE uploaded_at IS NULL AND sha256 IS NOT NULL;
 
 -- Changed resends await review here. Version 1 is the published row in files.
 -- The first resend of a legacy file can have an unknown predecessor digest.
@@ -42,6 +46,32 @@ CREATE TABLE IF NOT EXISTS file_versions (
     UNIQUE (feed, name, version),
     FOREIGN KEY (feed, name) REFERENCES files (feed, name)
 );
+ALTER TABLE file_versions ADD COLUMN IF NOT EXISTS uploaded_at timestamptz;
+ALTER TABLE file_versions ADD COLUMN IF NOT EXISTS remote_sha256 text;
+CREATE INDEX IF NOT EXISTS versions_pending_upload ON file_versions (feed, name)
+    WHERE uploaded_at IS NULL;
+
+-- A failed parse or COPY must not take its original out of the upload queue.
+-- On success the published file or correction takes over in the same transaction.
+CREATE TABLE IF NOT EXISTS unloaded_originals (
+    feed          text NOT NULL,
+    name          text NOT NULL,
+    day           date NOT NULL,
+    sha256        text NOT NULL,
+    bytes         bigint NOT NULL,
+    uploaded_at   timestamptz,
+    remote_sha256 text,
+    PRIMARY KEY (feed, name, sha256)
+);
+
+CREATE OR REPLACE VIEW kept_originals AS
+    SELECT 'files' AS source, feed, name, day, sha256, bytes, uploaded_at, remote_sha256 FROM files
+    UNION ALL
+    SELECT 'file_versions', v.feed, v.name, f.day, v.sha256, v.bytes, v.uploaded_at, v.remote_sha256
+    FROM file_versions v JOIN files f USING (feed, name)
+    UNION ALL
+    SELECT 'unloaded_originals', feed, name, day, sha256, bytes, uploaded_at, remote_sha256
+    FROM unloaded_originals;
 
 -- Top of book: one row per change, as published. A price of 0 in the file is stored as NULL:
 -- no order on that side.

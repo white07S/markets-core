@@ -15,7 +15,7 @@ import httpx
 import psycopg
 from psycopg.rows import tuple_row
 
-from markets_core import db, dmd, logs, names
+from markets_core import db, dmd, logs, names, uploads
 from markets_core.dmd import Client, DownloadError, FileRef, files
 from markets_core.feeds import Feed
 from markets_core.ingest import land, store
@@ -149,7 +149,10 @@ def main() -> None:
         finally:
             ended.set()
 
-    for loop in (files_loop, names_loop):
+    loops = [files_loop, names_loop]
+    if settings.s3:
+        loops.append(uploads.upload_loop)
+    for loop in loops:
         threading.Thread(target=run, args=(loop,), daemon=True).start()
     try:
         ended.wait()  # the loops run until stopped, so a loop that returns has failed

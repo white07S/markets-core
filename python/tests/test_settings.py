@@ -9,10 +9,15 @@ from markdown_it import MarkdownIt
 from psycopg.conninfo import conninfo_to_dict
 
 from markets_core.feeds import BY_ID, FEEDS
-from markets_core.settings import ROOT, ConfigFile, Settings, SettingsError, load
+from markets_core.settings import ROOT, ConfigFile, S3Settings, Settings, SettingsError, load
 
 EXAMPLES = ROOT / "examples"
-SECRETS = {"MARKETS_DATABASE_PASSWORD": "example-password", "OPENFIGI_API_KEY": "example-key"}
+SECRETS = {
+    "MARKETS_DATABASE_PASSWORD": "example-password",
+    "OPENFIGI_API_KEY": "example-key",
+    "S3_ACCESS_KEY_ID": "example-access",
+    "S3_SECRET_ACCESS_KEY": "example-secret",
+}
 
 
 def write(tmp_path: Path, text: str) -> Path:
@@ -26,7 +31,9 @@ def schema() -> dict[str, typing.Any]:
     return {
         f"{section}.{key}": f
         for section, s in ConfigFile.model_fields.items()
-        for key, f in s.annotation.model_fields.items()
+        for model in (typing.get_args(s.annotation) or (s.annotation,))
+        if model is not type(None)
+        for key, f in model.model_fields.items()
     }
 
 
@@ -40,6 +47,7 @@ def test_the_minimal_example_loads_with_the_defaults():
     assert s.web_dir == ROOT / "web" / "dist" and s.theme_css is None
     assert s.user_agent.startswith("markets-core/")
     assert s.dmd_url == "https://dmd.lseg.com/api/web"
+    assert s.s3 is None
 
 
 def test_the_compose_example_listens_on_every_interface_and_keeps_originals_in_its_volume():
@@ -58,6 +66,13 @@ def test_the_full_example_sets_every_option():
     assert s == Settings(
         database_url=s.database_url,
         originals_dir=Path("/srv/markets/originals"),
+        s3=S3Settings(
+            "example-originals",
+            "https://storage.example.com/",
+            "us-east-1",
+            "example-access",
+            "example-secret",
+        ),
         feeds=tuple(BY_ID[i] for i in ("lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post")),
         round_seconds=60,
         recheck_days=1,
@@ -89,7 +104,7 @@ def test_the_path_comes_from_markets_config(tmp_path):
 
 def test_secrets_are_not_in_the_settings_repr():
     s = load(EXAMPLES / "full.toml", SECRETS)
-    assert "example-password" not in repr(s) and "example-key" not in repr(s)
+    assert all(value not in repr(s) for value in SECRETS.values())
 
 
 @pytest.mark.parametrize(
@@ -304,8 +319,36 @@ def test_an_ip_address_is_a_valid_host(tmp_path, host):
 
 
 def test_the_settings_name_their_secrets_for_the_logs_to_hide():
-    assert load(EXAMPLES / "full.toml", SECRETS).secrets() == ["example-password", "example-key"]
+    assert load(EXAMPLES / "full.toml", SECRETS).secrets() == list(SECRETS.values())
     assert load(EXAMPLES / "minimal.toml", {}).secrets() == []
+
+
+@pytest.mark.parametrize("name", ["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"])
+def test_s3_requires_both_credentials_in_the_environment(name):
+    with pytest.raises(SettingsError, match="s3.*not set") as error:
+        load(EXAMPLES / "full.toml", {**SECRETS, name: " "})
+    assert name not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "option, key",
+    [
+        ("", "bucket"),
+        ('bucket = "bucket/path"', "bucket"),
+        ('region = "bad region"', "region"),
+        ('access_key_id_env = "not-a-name"', "access_key_id_env"),
+        ('secret_access_key = "hunter2"', "secret_access_key"),
+        ('endpoint = "ftp://example.com"', "endpoint"),
+        ('endpoint = "https://user:hunter2@example.com"', "endpoint"),
+        ('endpoint = "https://example.com?token=hunter2"', "endpoint"),
+    ],
+)
+def test_incomplete_or_invalid_s3_configuration_is_refused(tmp_path, option, key):
+    with pytest.raises(
+        SettingsError, match=f"s3.{key}: (?!required)" if option else "s3.bucket: required"
+    ) as error:
+        load(write(tmp_path, DB + "[s3]\n" + option), {})
+    assert "hunter2" not in str(error.value)
 
 
 # Second review: each case below was accepted before.

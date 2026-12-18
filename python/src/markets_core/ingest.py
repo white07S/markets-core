@@ -215,7 +215,17 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
     m = NAME.fullmatch(ref.name)
     if not m or m[2] != ref.date:
         raise ValueError(f"not a minute file for {ref.date}: {ref.name}")
+    # Keep the digest even if parsing or COPY rolls back. The collector uses autocommit.
+    key = (feed.id, ref.name, original.sha256)
+    conn.execute(
+        "INSERT INTO unloaded_originals (feed, name, sha256, day, bytes)"
+        " SELECT %s, %s, %s, %s, %s WHERE NOT EXISTS"
+        " (SELECT FROM kept_originals WHERE feed = %s AND name = %s AND sha256 = %s)"
+        " ON CONFLICT DO NOTHING",
+        (*key, date.fromisoformat(ref.date), len(original.content), *key),
+    )
     with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute("DELETE FROM unloaded_originals WHERE feed = %s AND name = %s AND sha256 = %s", key)
         if _record_resend(cur, original):
             return None
         parsed = parse(dmd.text(ref, original.content), feed, ref.name)

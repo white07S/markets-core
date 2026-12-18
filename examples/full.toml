@@ -29,6 +29,14 @@ dmd_url = "http://feed.example.com:8080/api/web"
 # Where each file's original bytes are kept, as <feed>/<date>/<name>.
 dir = "/srv/markets/originals"
 
+# Omit this whole section for local storage only.
+[s3]
+bucket = "example-originals"
+endpoint = "https://storage.example.com"
+region = "us-east-1"
+access_key_id_env = "S3_ACCESS_KEY_ID"
+secret_access_key_env = "S3_SECRET_ACCESS_KEY"
+
 [retention]
 # Drop rows and per-minute aggregates older than this many days (1 to 36500); leave out to
 # keep everything.

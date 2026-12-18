@@ -138,6 +138,9 @@ use.
   digest (`replaces_sha256`). Version 1 stays in `files`. A legacy file with no digest has an
   unknown predecessor digest on its first recheck. Corrections await review and do not change
   published counts or prices. The prototype has no approval command yet.
+- **Backs up originals to S3** when configured. A separate collector loop uploads pending
+  files, including corrections and failed loads, without removing local copies. See
+  [Verifying originals](#verifying-originals).
 - **Normalises** the three layouts the feeds use (pre-trade, UK post-trade, EU post-trade) into
   `quotes` and `trades` hypertables, keeping every original line; a zero price is no order,
   percentage-quoted bonds get the right notional, trades are placed by publication time. What
@@ -192,6 +195,30 @@ use.
 
 The full design, with its reasons and its open questions, is [docs/DESIGN.md](docs/DESIGN.md).
 
+## Verifying originals
+
+For a second copy, add the `[s3]` section from [the full example](examples/full.toml) to
+`markets.toml`. All five settings are required together. Omit the section for local storage
+only. Set both named environment variables, run `markets-migrate`, then start `markets-collect`.
+Use an existing bucket that supports conditional PUT, SHA-256 checksums and HEAD with checksum
+mode enabled. The collector needs permission to write and read objects. The check also needs
+permission to list the bucket.
+
+The object key mirrors the local path under `originals/<feed>/<day>/`, including the
+`.<sha256>` suffix on changed files. The uploader checks each local digest, sends
+`x-amz-checksum-sha256` and compares the SHA-256 and length returned by HEAD before recording
+`uploaded_at` and `remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
+that failed to load). It never replaces an existing object. Transient errors trigger retries
+with backoff. Unverified files stay pending across rounds and restarts, even after they leave
+the catalogue. Uploads cover all recorded feeds. Keep the bucket and local directory paired
+with the database as upload receipts refer to that destination.
+
+Run `uv run originals-check 2026-01-05` from `python/` to compare a day's local files,
+database records and S3 objects. This read-only check exits nonzero for missing or extra
+files, differences in size or digest, and unverified uploads. It also reports legacy records
+without a known digest and files kept before a database connection could be made. The
+collector cannot verify those against a recorded digest until a new landing is recorded.
+
 ## Configuration
 
 One TOML file configures a deployment: `markets.toml` in the working directory, or the path in
@@ -220,6 +247,11 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
 | `collector.dmd_url` | string | `"https://dmd.lseg.com/api/web"` | the DMD site's API, where the collector asks for the catalogue (`/files`) and each file's download link (`/download`); change it only for a mirror or a test feed | `"http://feed.example.com:8080/api/web"` |
 | `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |
+| `s3.bucket` | string | required | existing bucket for originals | `"example-originals"` |
+| `s3.endpoint` | string | required | S3 endpoint URL without credentials, query or fragment | `"https://storage.example.com"` |
+| `s3.region` | string | required | region for signing requests | `"us-east-1"` |
+| `s3.access_key_id_env` | string | required | the environment variable holding the access key ID | `"S3_ACCESS_KEY_ID"` |
+| `s3.secret_access_key_env` | string | required | the environment variable holding the secret access key | `"S3_SECRET_ACCESS_KEY"` |
 | `retention.days` | integer, 1 to 36500 | unset | drop rows and per-minute aggregates older than this many days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |

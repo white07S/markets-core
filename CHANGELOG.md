@@ -6,6 +6,10 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- The optional `[s3]` section enables verified uploads of originals and corrections.
+  Run `markets-migrate` before restarting the collector. Use `originals-check YYYY-MM-DD`
+  to compare local files, database records and bucket objects.
+
 ## [0.1.0] - 2026-12-18
 
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,

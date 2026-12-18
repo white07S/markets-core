@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import threading
+from base64 import b64encode
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -16,13 +17,14 @@ from pathlib import Path
 import httpx
 import psycopg
 import pytest
+from botocore.exceptions import ClientError
 from fixtures import POST_UK, PRE
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
-from markets_core import collect, dmd, ingest, migrate, names, queries, sizes
+from markets_core import collect, dmd, ingest, migrate, names, queries, sizes, uploads
 from markets_core.feeds import BY_ID
-from markets_core.settings import ROOT, load
+from markets_core.settings import ROOT, S3Settings, load
 
 URL = os.environ.get("MARKETS_TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.skipif(not URL, reason="MARKETS_TEST_DATABASE_URL is not set")
@@ -41,7 +43,7 @@ def empty(c: psycopg.Connection) -> None:
     for name in ("quotes_1m", "trades_1m"):
         c.execute(f"DROP MATERIALIZED VIEW IF EXISTS {name} CASCADE")
     c.execute(
-        "DROP TABLE IF EXISTS file_versions, files, quotes, trades, instruments, name_queue, name_lookups,"
+        "DROP TABLE IF EXISTS unloaded_originals, file_versions, files, quotes, trades, instruments, name_queue, name_lookups,"
         " schema_version, aggregate_definitions CASCADE"
     )
 
@@ -512,6 +514,7 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, c
     assert set(report) == {
         "files",
         "file_versions",
+        "unloaded_originals",
         "instruments",
         "schema_version",
         "aggregate_definitions",
@@ -631,3 +634,81 @@ def test_upgrading_leaves_unknown_original_metadata_unset(bare, store):
         version["replaces_sha256"] is None and version["sha256"] == hashlib.sha256(PRE.encode()).hexdigest()
     )
     assert count(bare, "SELECT count(*) AS n FROM quotes") == 0
+
+
+def test_uploads_and_audits_every_kept_version_even_after_a_failed_load(
+    conn, store, tmp_path, monkeypatch, capsys
+):
+    feed = BY_ID["lse-pre"]
+    day = date(2026, 1, 5)
+    prefix = f"originals/{feed.id}/{day}/"
+    settings = replace(
+        load(ROOT / "examples/minimal.toml", {}),
+        database_url=URL,
+        originals_dir=tmp_path,
+        s3=S3Settings("example-originals", "https://storage.example.com", "us-east-1", "id", "secret"),
+    )
+    bucket = uploads.Bucket(settings.s3)
+    broken = "bad header"
+    changed = PRE.replace("100.00", "101.00")
+    with pytest.raises(ValueError, match="no ISIN"):
+        store(conn, feed, PRE_FILE, broken)
+    store(conn, feed, PRE_FILE, PRE)
+    store(conn, feed, PRE_FILE, changed)
+    expected = {prefix + PRE_FILE: broken.encode()}
+    for text in (PRE, changed):
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        expected[f"{prefix}{PRE_FILE}.{digest}"] = text.encode()
+
+    objects = {}
+    puts = []
+    failed = prefix + PRE_FILE
+
+    def put_object(**params):
+        key = params["Key"]
+        puts.append(key)
+        assert params["Bucket"] == bucket.name and params["IfNoneMatch"] == "*"
+        if key in objects:
+            raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 412}}, "PutObject")
+        objects[key] = params["Body"].read()
+        assert params["ChecksumSHA256"] == b64encode(hashlib.sha256(objects[key]).digest()).decode()
+
+    def head_object(**params):
+        key = params["Key"]
+        assert params["Bucket"] == bucket.name and params["ChecksumMode"] == "ENABLED"
+        if key == failed and puts.count(key) == 1:
+            return {}
+        return {
+            "ContentLength": len(objects[key]),
+            "ChecksumSHA256": b64encode(hashlib.sha256(objects[key]).digest()).decode(),
+        }
+
+    monkeypatch.setattr(bucket.client, "put_object", put_object)
+    monkeypatch.setattr(bucket.client, "head_object", head_object)
+    monkeypatch.setattr(bucket, "keys", lambda day: set(objects))
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert objects == expected
+    pending = conn.execute("SELECT * FROM kept_originals WHERE uploaded_at IS NULL").fetchall()
+    assert len(pending) == 1 and pending[0]["remote_sha256"] is None
+    assert pending[0]["sha256"] == hashlib.sha256(expected[failed]).hexdigest()
+
+    # The object already exists on the next pass. Verify it and do not replace it.
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert puts[3:] == [failed]
+    rows = conn.execute("SELECT * FROM kept_originals").fetchall()
+    assert {r["source"] for r in rows} == {"files", "file_versions", "unloaded_originals"}
+    assert all(r["uploaded_at"] and r["sha256"] == r["remote_sha256"] for r in rows)
+    for key, content in expected.items():
+        assert (tmp_path / key.removeprefix("originals/")).read_bytes() == content
+
+    monkeypatch.setattr(uploads, "load_or_exit", lambda: settings)
+    monkeypatch.setattr(uploads.logs, "setup", lambda _: None)
+    monkeypatch.setattr(uploads, "Bucket", lambda _: bucket)
+    monkeypatch.setattr(sys, "argv", ["originals-check", str(day)])
+    uploads.main()
+    assert "agree" in capsys.readouterr().out
+    objects[failed] = b"x" * len(objects[failed])
+    with pytest.raises(SystemExit) as error:
+        uploads.main()
+    assert error.value.code == 1
