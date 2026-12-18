@@ -40,6 +40,14 @@ def connect() -> psycopg.Connection:
     return psycopg.connect(URL, autocommit=True, row_factory=dict_row, connect_timeout=10)
 
 
+# A job that holds a lock on quotes (when there is one) for two minutes.
+SLOW_JOB = (
+    "CREATE OR REPLACE PROCEDURE slow_test_job(job int, config jsonb) LANGUAGE plpgsql AS $$ BEGIN"
+    " IF to_regclass('quotes') IS NOT NULL THEN LOCK TABLE quotes IN ACCESS SHARE MODE; END IF;"
+    " PERFORM pg_sleep(120); END $$"
+)
+
+
 def empty(c: psycopg.Connection) -> None:
     c.execute("SET client_min_messages = warning")
     # Jobs registered by the previous test's schema may still be running; a drop under one fails.
@@ -112,10 +120,7 @@ def test_emptying_stops_a_running_job_before_dropping(conn):
     """The fixtures' own guarantee: a TimescaleDB job still running from the previous test's
     schema is stopped first, so the drop neither fails nor waits for it. The job here holds a
     lock on quotes for two minutes, which a drop would otherwise wait for."""
-    conn.execute(
-        "CREATE OR REPLACE PROCEDURE slow_test_job(job int, config jsonb) LANGUAGE plpgsql"
-        " AS $$ BEGIN LOCK TABLE quotes IN ACCESS SHARE MODE; PERFORM pg_sleep(120); END $$"
-    )
+    conn.execute(SLOW_JOB)
     job = conn.execute("SELECT add_job('slow_test_job', '1 hour', initial_start => now()) AS id").fetchone()[
         "id"
     ]
@@ -394,6 +399,68 @@ def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
     }
 
 
+def _rebuild(conn, name: str) -> None:
+    """Forgets the definition `name` was built from, so the next migrate rebuilds it."""
+    conn.execute("DELETE FROM aggregate_definitions WHERE name = %s", [name])
+    migrate.migrate(conn, None)
+
+
+def test_rebuilding_an_aggregate_keeps_the_jobs_of_a_namesake_in_another_schema(conn):
+    conn.execute("DROP SCHEMA IF EXISTS archive CASCADE")
+    conn.execute("CREATE SCHEMA archive")
+    try:
+        conn.execute("CREATE TABLE archive.quotes_1m (ts timestamptz NOT NULL)")
+        conn.execute("SELECT create_hypertable('archive.quotes_1m', by_range('ts'))")
+        conn.execute("SELECT add_retention_policy('archive.quotes_1m', INTERVAL '30 days')")
+        jobs = "SELECT count(*) AS n FROM timescaledb_information.jobs WHERE hypertable_schema = %s AND hypertable_name = 'quotes_1m'"
+        public = count(conn, jobs, "public")
+        _rebuild(conn, "quotes_1m")
+        assert count(conn, jobs, "archive") == 1
+        assert count(conn, jobs, "public") == public
+    finally:
+        empty(conn)  # its jobs first: a drop under a running one fails
+        conn.execute("DROP SCHEMA archive CASCADE")
+
+
+def test_stopping_jobs_leaves_another_databases_workers_alone(conn):
+    """Job ids are per database, so a job in another database can run under the same
+    application name ("<policy> [<id>]") as one stopped here."""
+    other_db = "markets_test_other"
+    conn.execute(f"DROP DATABASE IF EXISTS {other_db} WITH (FORCE)")
+    conn.execute(f"CREATE DATABASE {other_db}")
+    conn.execute(SLOW_JOB)
+    try:
+        here = conn.execute("SELECT add_job('slow_test_job', '1 hour', scheduled => false) AS id").fetchone()[
+            "id"
+        ]
+        with psycopg.connect(
+            make_conninfo(URL, dbname=other_db), autocommit=True, row_factory=dict_row
+        ) as other:
+            # TimescaleDB's loader wants CREATE EXTENSION as the session's first command.
+            other.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+            other.execute(SLOW_JOB)
+            add = "SELECT add_job('slow_test_job', '1 hour', initial_start => now() + INTERVAL '1 day') AS id"
+            while (there := other.execute(add).fetchone()["id"]) < here:
+                other.execute("SELECT delete_job(%s)", [there])
+            assert there == here
+            other.execute("SELECT alter_job(%s, next_start => now())", [there])
+            name = other.execute(
+                "SELECT application_name FROM timescaledb_information.jobs WHERE job_id = %s", [there]
+            ).fetchone()["application_name"]
+            running = (
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = %s AND application_name = %s"
+            )
+            deadline = time.monotonic() + 60
+            while not count(conn, running, other_db, name):
+                assert time.monotonic() < deadline, "the scheduler never started the other database's job"
+                time.sleep(0.1)
+
+            migrate.stop_jobs(conn, [here], timeout=5)
+            assert count(conn, running, other_db, name) == 1
+    finally:
+        conn.execute(f"DROP DATABASE IF EXISTS {other_db} WITH (FORCE)")
+
+
 def test_an_aggregate_from_an_earlier_schema_is_rebuilt_with_the_data_held(bare, caplog):
     """A database made by the schema as first published: its aggregates lack priced_qty and the
     priced order. Migrating rebuilds them, refreshes them over the rows already there, and
@@ -478,6 +545,18 @@ def test_failed_rebuild_keeps_the_original_and_its_hash(conn, store, failure):
     conn.execute("SELECT high FROM trades_1m")
     assert not migrate.apply_aggregate(conn, "trades_1m", sql)
     assert count(conn, "SELECT count(*) AS n FROM timescaledb_information.continuous_aggregates") == 2
+
+
+def test_a_day_counts_its_files_the_aggregates_cover_only_once_they_are_refreshed(conn, store):
+    """The explorer keys a day's totals on this count: a file taken in but not yet in the
+    per-minute aggregates must not look the same as one that is."""
+    pre = BY_ID["lse-pre"]
+    store(conn, pre, PRE_FILE, PRE)
+    day = lambda: queries.days(conn)["lse-pre"][0]
+    assert (day()["files"], day()["aggregated"]) == (1, 0)
+    match = ingest.NAME.fullmatch(PRE_FILE)
+    collect.refresh(conn, [(pre, dmd.FileRef(PRE_FILE, "key", match[2], f"{match[3]}:{match[4]}"))])
+    assert (day()["files"], day()["aggregated"]) == (1, 1)
 
 
 def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn, store):

@@ -4,8 +4,8 @@ import { describe, expect, it } from "vitest";
 import { coverageQuery, edition, instrumentsQuery, summaryQuery, type Day, type Scope, type Summary } from "./api";
 import { outcome } from "./view";
 
-const DAY: Day = { day: "2026-01-05", files: 480, rows: 1000, first: "08:00:00", last: "16:00:00" };
-const BACKFILLED: Day = { ...DAY, files: 481, first: "07:59:00" };
+const DAY: Day = { day: "2026-01-05", files: 480, aggregated: 480, rows: 1000, first: "08:00:00", last: "16:00:00" };
+const BACKFILLED: Day = { ...DAY, files: 481, aggregated: 481, first: "07:59:00" };
 const summary = (rows: number): Summary => ({ rows, instruments: 1, first: null, last: null, activity: [], columns: [] });
 const scope = (day: Day, start = ""): Scope => ({ feed: "lse-post", day: day.day, edition: edition(day), start, end: "" });
 
@@ -23,6 +23,16 @@ describe("the keys of a day's queries", () => {
     const page = { q: "", sort: "notional", desc: true, page: 0 };
     expect(instrumentsQuery(scope(BACKFILLED), page).queryKey).not.toEqual(instrumentsQuery(scope(DAY), page).queryKey);
     expect(coverageQuery("lse-post", BACKFILLED).queryKey).not.toEqual(coverageQuery("lse-post", DAY).queryKey);
+  });
+
+  it("change again once the aggregates cover a file /feeds already counted", () => {
+    // /feeds can list a backfilled file before the collector has refreshed the aggregates over
+    // it: the totals read then are the old ones, and must not stay under the final key.
+    const counted = { ...DAY, files: 481 };
+    const covered = { ...counted, aggregated: 481 };
+    expect(summaryQuery(scope(covered)).queryKey).not.toEqual(summaryQuery(scope(counted)).queryKey);
+    const page = { q: "", sort: "notional", desc: true, page: 0 };
+    expect(instrumentsQuery(scope(covered), page).queryKey).not.toEqual(instrumentsQuery(scope(counted), page).queryKey);
   });
 });
 
