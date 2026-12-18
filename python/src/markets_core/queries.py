@@ -8,6 +8,7 @@ that state none.
 """
 
 from datetime import UTC, date, datetime, time, timedelta
+from itertools import pairwise
 
 import psycopg
 
@@ -44,6 +45,53 @@ def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
             {"day": r["day"], "files": r["files"], "rows": r["rows"], "first": r["first"], "last": r["last"]}
         )
     return out
+
+
+def coverage(conn: psycopg.Connection, feed: Feed, day: date) -> dict:
+    """How complete one feed's day is, from the minute files taken in (see `coverage_of`)."""
+    minutes = conn.execute(
+        "SELECT minute, bool_or(rows > 0) AS has_rows FROM files"
+        " WHERE feed = %s AND day = %s AND minute IS NOT NULL GROUP BY minute",
+        [feed.id, day],
+    ).fetchall()
+    return coverage_of({r["minute"]: r["has_rows"] for r in minutes})
+
+
+def coverage_of(minutes: dict[time, bool]) -> dict:
+    """A day's coverage from its minute files: per minute with a file, whether it held rows.
+
+    No feed publishes a schedule, so the minutes expected are the feed's observed session: every
+    minute from its first file of the day to its last, both included. Of those, a minute is seen
+    (a file with rows), confirmed empty (a file with no rows: the feed said there was nothing) or
+    missing (no file). `gaps` are the runs of missing minutes, each from its first minute to its
+    last, both included. A day without files expects nothing."""
+    if not minutes:
+        return {"first": None, "last": None, "expected": 0, "seen": 0, "empty": 0, "missing": 0, "gaps": []}
+    ordered = sorted(minutes)
+    gaps = []
+    for before, after in pairwise(ordered):
+        a, b = _minute_of_day(before), _minute_of_day(after)
+        if b - a > 1:
+            gaps.append({"from": _time_at(a + 1), "to": _time_at(b - 1)})
+    expected = _minute_of_day(ordered[-1]) - _minute_of_day(ordered[0]) + 1
+    seen = sum(minutes.values())
+    return {
+        "first": ordered[0],
+        "last": ordered[-1],
+        "expected": expected,
+        "seen": seen,
+        "empty": len(minutes) - seen,
+        "missing": expected - len(minutes),
+        "gaps": gaps,
+    }
+
+
+def _minute_of_day(t: time) -> int:
+    return t.hour * 60 + t.minute
+
+
+def _time_at(minute_of_day: int) -> time:
+    return time(minute_of_day // 60, minute_of_day % 60)
 
 
 def summary(conn: psycopg.Connection, feed: Feed, start: datetime, end: datetime) -> dict:

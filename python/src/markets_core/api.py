@@ -82,6 +82,13 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
         with pool.connection() as conn:
             return queries.summary(conn, f, *w)
 
+    @app.get("/api/feeds/{feed_id}/coverage")
+    def coverage(f: FeedDep, day: date) -> dict:
+        """One UTC day of the feed: the minutes expected (its first to its last file), seen,
+        confirmed empty and missing, and the runs of missing minutes."""
+        with pool.connection() as conn:
+            return queries.coverage(conn, f, day)
+
     @app.get("/api/feeds/{feed_id}/instruments")
     def instruments(
         f: FeedDep,
