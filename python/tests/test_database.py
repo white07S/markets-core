@@ -1583,6 +1583,7 @@ def test_a_file_of_an_expired_day_waits_for_retention_and_keeps_its_summaries(co
     quiet(conn)
     job = conn.execute(
         "SELECT job_id FROM timescaledb_information.jobs WHERE proc_schema = 'serving'"
+        " AND proc_name = 'drop_old_days'"
     ).fetchone()["job_id"]
     errors: list[psycopg.Error] = []
     run = in_thread(errors)
