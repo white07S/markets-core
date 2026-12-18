@@ -1,0 +1,4 @@
+/* An example theme (api.theme_css in full.toml): it overrides a few of the variables in
+   web/src/theme/default.css and keeps the rest. */
+:root { --accent: #0b7a75; --chart-line: #0b7a75; --candle-up: #0b7a75; }
+:root[data-scheme="dark"] { --accent: #4cc3bd; --chart-line: #4cc3bd; --candle-up: #4cc3bd; }
