@@ -46,8 +46,16 @@ def _ip(value: str) -> str:
     return value
 
 
+def _header(value: str) -> str:
+    if not re.fullmatch(r"[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?", value):
+        raise ValueError("must be printable ASCII, without spaces at either end (it is an HTTP header)")
+    return value
+
+
 # A value that must say something: not empty, not only spaces, one line.
 Line = Annotated[str, AfterValidator(_line)]
+# A value sent as an HTTP header as it is.
+HeaderValue = Annotated[str, AfterValidator(_header)]
 # The name of an environment variable, never its value.
 EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
@@ -94,6 +102,10 @@ class Database(_Section):
             raise ValueError(
                 f"holds {', '.join(secret)}, a secret; give the password through database.password_env"
             )
+        # Without one, libpq falls back to defaults, and markets-migrate would change whatever
+        # database those name.
+        if not parts.get("dbname"):
+            raise ValueError("names no database; give one, as in postgresql://user@host:5432/markets")
         return url
 
 
@@ -116,7 +128,7 @@ class Collector(_Section):
     concurrency: int = Field(
         default=4, ge=1, le=16, description="files downloaded at the same time", examples=[2]
     )
-    user_agent: Line | None = Field(
+    user_agent: HeaderValue | None = Field(
         default=None,
         description="the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; "
         "unset, `markets-core/<version> (+https://github.com/white07S/markets-core)`",
@@ -259,8 +271,11 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
             raise SettingsError(f"{key}: the environment variable it names is not set, or blank")
         return value
 
-    def local(p: str) -> Path:
-        return base / Path(p).expanduser()
+    def local(key: str, p: str) -> Path:
+        try:
+            return base / Path(p).expanduser()
+        except RuntimeError:  # ~user for a user this machine does not know
+            raise SettingsError(f"{key}: the home directory of {p.split('/')[0]} is not known") from None
 
     password = secret("database.password_env", config.database.password_env)
     openfigi_key = secret("names.openfigi_key_env", config.names.openfigi_key_env)
@@ -269,14 +284,14 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         raise SettingsError(
             "names.openfigi_key_env: the key it names holds a space or another character a header cannot"
         )
-    theme = local(config.api.theme_css) if config.api.theme_css else None
+    theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
         raise SettingsError(f"api.theme_css: no file at {theme}")
     return Settings(
         database_url=make_conninfo(config.database.url, password=password)
         if password
         else config.database.url,
-        originals_dir=local(config.originals.dir),
+        originals_dir=local("originals.dir", config.originals.dir),
         feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
         concurrency=config.collector.concurrency,
@@ -285,7 +300,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         retention_days=config.retention.days,
         host=config.api.host,
         port=config.api.port,
-        web_dir=local(config.api.web_dir) if config.api.web_dir else ROOT / "web" / "dist",
+        web_dir=local("api.web_dir", config.api.web_dir) if config.api.web_dir else ROOT / "web" / "dist",
         theme_css=theme,
     )
 

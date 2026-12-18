@@ -7,7 +7,6 @@ Run with `markets-collect`; it runs until stopped.
 
 import logging
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -108,17 +107,21 @@ def main() -> None:
     logs.setup(settings.secrets())
     logging.getLogger("httpx").setLevel(logging.WARNING)
     log.info("feeds: %s; originals in %s", ", ".join(f.id for f in settings.feeds), settings.originals_dir)
-    stop = threading.Event()
-    threads = [
-        threading.Thread(target=loop, args=(settings, stop), daemon=True) for loop in (files_loop, names_loop)
-    ]
-    for t in threads:
-        t.start()
+    stop, ended = threading.Event(), threading.Event()
+
+    def run(loop) -> None:
+        try:
+            loop(settings, stop)
+        finally:
+            ended.set()
+
+    for loop in (files_loop, names_loop):
+        threading.Thread(target=run, args=(loop,), daemon=True).start()
     try:
-        while all(t.is_alive() for t in threads):
-            time.sleep(5)
+        ended.wait()  # the loops run until stopped, so a loop that returns has failed
     finally:
         stop.set()
+    raise SystemExit("markets-collect: a collector loop stopped (see the log); exiting")
 
 
 if __name__ == "__main__":
