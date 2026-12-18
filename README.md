@@ -168,6 +168,10 @@ use.
   time or a drag on the activity chart; instruments sortable and searchable by name, ticker or
   ISIN; each day's coverage (below); a panel per instrument with candles (1 minute to 1 hour) and its rows as published; the
   raw rows under each file's own header, with flags and venue codes explained; a guide to the data; light and dark schemes.
+  A whole day opens with one request, `/api/feeds/{feed}/day?day=YYYY-MM-DD[&limit=N]`: the
+  summary, the coverage and the first `limit` instruments (default 100, at most 500) in the
+  default order, read in one round trip to the database. Refreshes, narrower windows, other
+  pages, sorts and searches use the separate endpoints.
 
 - **Reports coverage** per feed and UTC day (`/api/feeds/{feed}/coverage?day=YYYY-MM-DD`). No
   feed publishes its schedule, so the minutes expected are its observed session: every minute

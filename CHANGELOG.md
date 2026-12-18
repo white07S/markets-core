@@ -6,6 +6,9 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `GET /api/feeds/{feed}/day?day=YYYY-MM-DD` answers a whole day's summary, coverage and first
+  page of instruments in one call and one database round trip; the explorer opens a day with it.
+
 ## [0.2.0] - 2026-12-18
 
 - Reference data (`sql/reference_data.sql`): foreign keys and the "one at a time" constraints are

@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { App } from "./App";
-import { coverageQuery, edition, summaryQuery, type Coverage, type Feed, type Summary } from "./lib/api";
+import { coverageQuery, edition, summaryQuery, wholeDayQuery, type Coverage, type Feed, type Summary, type WholeDay } from "./lib/api";
 
 const DAY = "2026-01-05";
 const FEEDS: Feed[] = [
@@ -42,6 +42,8 @@ const held = edition(FEEDS[0].days[0]);
 /** The explorer's text for one feed's day, with what the query cache holds set by `fill`. */
 function render(fill: (client: QueryClient) => void, params = "", client = new QueryClient()) {
   client.setQueryData(["feeds"], FEEDS);
+  // The day's first request answered (it fills nothing here: each test sets what it needs).
+  client.setQueryData(wholeDayQuery(client, "lse-post", FEEDS[0].days[0]).queryKey, {} as WholeDay);
   client.setQueryData(summaryQuery({ ...scope, edition: held }).queryKey, SUMMARY);
   fill(client);
   return renderToString(

@@ -6,7 +6,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
-import type { Coverage, Feed, Page, Rows, Summary, TradeRow } from "./lib/api";
+import { QUERY_DEFAULTS, type Coverage, type Feed, type Page, type Rows, type Summary, type TradeRow, type WholeDay } from "./lib/api";
 
 // What the explorer asks the API for, with a stand-in for fetch: no request leaves the test.
 
@@ -45,8 +45,12 @@ const INSTRUMENT: TradeRow = {
   last: `${DAY}T08:09:00Z`,
 };
 const INSTRUMENTS: Page<TradeRow> = { total: 1, items: [INSTRUMENT] };
+const WHOLE_DAY: WholeDay = { summary: SUMMARY, coverage: COVERAGE, instruments: { sort: "notional", desc: true, ...INSTRUMENTS } };
 
 const ROWS: Rows = { total: 450, parts: [{ columns: ["isin", "price"], rows: [[INSTRUMENT.isin, "10"]] }] };
+
+/** An answer that is a server error. */
+const FAILED = Symbol("500");
 
 /**
  * The answers the stand-in gives at once. A path not listed (or deleted by a test) is held: it
@@ -54,6 +58,7 @@ const ROWS: Rows = { total: 450, parts: [{ columns: ["isin", "price"], rows: [[I
  */
 const ANSWERS: Record<string, unknown> = {
   "/api/feeds": FEEDS,
+  "/api/feeds/acme-post/day": WHOLE_DAY,
   "/api/feeds/acme-post/summary": SUMMARY,
   "/api/feeds/acme-post/coverage": COVERAGE,
   "/api/feeds/acme-post/instruments": INSTRUMENTS,
@@ -84,7 +89,7 @@ beforeEach(() => {
         answered: false,
         answer: (body) => {
           request.answered = true;
-          resolve(new Response(JSON.stringify(body)));
+          resolve(body === FAILED ? new Response("failed", { status: 500 }) : new Response(JSON.stringify(body)));
         },
       };
       requests.push(request);
@@ -107,7 +112,8 @@ afterEach(() => {
 const until = (check: () => void) => act(() => vi.waitFor(check));
 
 async function open(address: string) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The app's own defaults (an answer stays fresh for a while), without retries.
+  const client = new QueryClient({ defaultOptions: { queries: { ...QUERY_DEFAULTS.defaultOptions?.queries, retry: false } } });
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
@@ -140,8 +146,35 @@ async function click(label: string) {
 }
 
 describe("the default view", () => {
-  it("asks only for what it shows: the feeds, the day's summary, coverage and instruments", async () => {
+  it("paints from one request for the day after the feeds: its summary, coverage and instruments", async () => {
     await open("/");
+    await until(() => expect(container.textContent).toContain("Example plc"));
+    await pause();
+    expect(paths()).toEqual(["/api/feeds", "/api/feeds/acme-post/day"]);
+    expect(container.textContent).toContain("10 minute files taken in");
+  });
+
+  it("asks for each part on its own when the day cannot be read in one request", async () => {
+    answers["/api/feeds/acme-post/day"] = FAILED;
+    await open("/");
+    await until(() => expect(container.textContent).toContain("Example plc"));
+    expect(paths()).toEqual([
+      "/api/feeds",
+      "/api/feeds/acme-post/coverage",
+      "/api/feeds/acme-post/day",
+      "/api/feeds/acme-post/instruments",
+      "/api/feeds/acme-post/summary",
+    ]);
+  });
+
+  it("asks for instruments in another order on their own", async () => {
+    await open("/?sort=trades");
+    await until(() => expect(container.textContent).toContain("Example plc"));
+    expect(paths()).toEqual(["/api/feeds", "/api/feeds/acme-post/day", "/api/feeds/acme-post/instruments"]);
+  });
+
+  it("asks for each part of a narrower window on its own", async () => {
+    await open("/?from=08:00&to=09:00");
     await until(() => expect(container.textContent).toContain("Example plc"));
     expect(paths()).toEqual([
       "/api/feeds",
@@ -163,13 +196,7 @@ describe("the rows as published", () => {
   it("opened directly, ask for no instruments", async () => {
     await open("/?tab=rows");
     await pause();
-    expect(paths()).toEqual([
-      "/api/feeds",
-      "/api/feeds/acme-post/coverage",
-      "/api/feeds/acme-post/rows",
-      "/api/feeds/acme-post/summary",
-      "/api/glossary",
-    ]);
+    expect(paths()).toEqual(["/api/feeds", "/api/feeds/acme-post/day", "/api/feeds/acme-post/rows", "/api/glossary"]);
   });
 
   it("paged, ask for no instruments", async () => {
@@ -209,8 +236,9 @@ describe("the rows as published", () => {
 
 describe("the instruments", () => {
   it("are no longer asked for once the rows are shown instead, and nothing replaces them", async () => {
+    // Sorted otherwise than the day's first page, so the instruments are asked for on their own.
     delete answers["/api/feeds/acme-post/instruments"];
-    await open("/");
+    await open("/?sort=trades");
     const instruments = requestOf("/api/feeds/acme-post/instruments");
     expect(instruments?.signal?.aborted).toBe(false);
     await click("Rows as published");

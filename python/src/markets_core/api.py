@@ -92,6 +92,16 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
             except ValueError as e:
                 raise HTTPException(422, str(e)) from None
 
+    @app.get("/api/feeds/{feed_id}/day")
+    def whole_day(f: FeedDep, day: date, limit: Annotated[int, Query(ge=1, le=500)] = 100) -> dict:
+        """A whole UTC day as the explorer first shows it, in one call: what /summary, /coverage
+        and the first page of /instruments (default order, `sort` says which) answer for it."""
+        with pool.connection() as conn:
+            try:
+                return queries.day(conn, f, day, limit)
+            except ValueError as e:
+                raise HTTPException(422, str(e)) from None
+
     @app.get("/api/feeds/{feed_id}/instruments")
     def instruments(
         f: FeedDep,

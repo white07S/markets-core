@@ -796,6 +796,28 @@ def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn
     assert queries.coverage(conn, pre, date(2026, 1, 7))["expected"] == 0
 
 
+def test_a_whole_day_in_one_call_answers_what_the_separate_queries_do(conn, store):
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    header_only = PRE.splitlines()[0] + "\n"
+    for minute, text in (("10_00", PRE), ("10_01", header_only), ("10_04", PRE)):
+        store(conn, pre, f"XLON-pre-2026-01-05T{minute}.csv", text)
+    store(conn, post, POST_FILE, POST_UK)
+    day = date(2026, 1, 5)
+
+    for feed, sort in ((pre, "updates"), (post, "notional")):
+        whole = queries.day(conn, feed, day, 1)
+        assert whole["summary"] == queries.summary(conn, feed, *WHOLE)
+        assert whole["coverage"] == queries.coverage(conn, feed, day)
+        ranking = queries.instruments(conn, feed, *WHOLE, "", "", True, 1, 0)
+        assert whole["instruments"] == {"sort": sort, "desc": True} | ranking
+        assert ranking["total"] > 1 and len(ranking["items"]) == 1  # the first page only
+    assert queries.day(conn, pre, day, 1)["coverage"]["missing"] == 2
+    # The connection is usable after the pipeline, and a day without data is empty, not an error.
+    empty_day = queries.day(conn, post, date(2026, 1, 7), 10)
+    assert empty_day["summary"]["rows"] == 0 and empty_day["instruments"]["total"] == 0
+    assert empty_day["coverage"]["expected"] == 0
+
+
 def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn, store):
     pre = BY_ID["lse-pre"]
     header, line = PRE.splitlines()[:2]

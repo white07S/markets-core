@@ -117,3 +117,21 @@ def test_coverage_is_served_per_feed_and_day(monkeypatch):
 
 def test_coverage_of_the_last_day_of_the_calendar_is_refused():
     assert client().get("/api/feeds/lse-post/coverage?day=9999-12-31").status_code == 422
+
+
+def test_a_whole_day_is_served_in_one_call(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        queries, "day", lambda conn, feed, day, limit: seen.append((feed.id, str(day), limit)) or {}
+    )
+    c = client()
+    assert c.get("/api/feeds/lse-pre/day?day=2026-01-05").status_code == 200
+    assert c.get("/api/feeds/lse-post/day?day=2026-01-05&limit=25").status_code == 200
+    assert seen == [("lse-pre", "2026-01-05", 100), ("lse-post", "2026-01-05", 25)]
+    assert c.get("/api/feeds/lse-pre/day?day=2026-01-05&limit=501").status_code == 422
+    assert c.get("/api/feeds/lse-pre/day").status_code == 422
+    assert c.get("/api/feeds/no-such/day?day=2026-01-05").status_code == 404
+
+
+def test_a_whole_day_of_the_last_day_of_the_calendar_is_refused():
+    assert client().get("/api/feeds/lse-post/day?day=9999-12-31").status_code == 422

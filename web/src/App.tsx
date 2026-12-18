@@ -17,6 +17,7 @@ import {
   useRows,
   useCoverage,
   useSummary,
+  useWholeDay,
   type Coverage,
   type Day,
   type Feed,
@@ -152,11 +153,10 @@ export function App() {
 
 function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const day = feed.days.find((d) => d.day === view.day) ?? feed.days[0];
-  const scope: Scope = { feed: feed.id, day: day.day, edition: edition(day), start: view.start, end: view.end };
   const group = market(feed);
-  // An error wins over an earlier answer: gaps from a failed refresh would look current.
-  const coverage = outcome(useCoverage(feed.id, day));
-  const known = coverage.state === "ready" ? coverage.data : undefined;
+  // A whole day opens from one request, whose answer the views below find in the cache. Should it
+  // fail, they ask their own endpoints.
+  const whole = useWholeDay(feed.id, day, !view.start && !view.end);
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-(--block-gap)">
@@ -178,9 +178,27 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
           onChange={(d) => view.set({ day: d, page: null, isin: null, ccy: null })}
         />
       </div>
+      {whole.isLoading ? (
+        <Card>
+          <Empty>Loading {day.day}…</Empty>
+        </Card>
+      ) : (
+        <DayView feed={feed} day={day} view={view} />
+      )}
+    </div>
+  );
+}
+
+function DayView({ feed, day, view }: { feed: Feed; day: Day; view: View }) {
+  const scope: Scope = { feed: feed.id, day: day.day, edition: edition(day), start: view.start, end: view.end };
+  // An error wins over an earlier answer: gaps from a failed refresh would look current.
+  const coverage = outcome(useCoverage(feed.id, day));
+  const known = coverage.state === "ready" ? coverage.data : undefined;
+  return (
+    <>
       <WindowBar day={day} coverage={coverage} view={view} />
       <FileView feed={feed} scope={scope} day={day} coverage={known} view={view} />
-    </div>
+    </>
   );
 }
 

@@ -7,8 +7,13 @@ hypertables.
 Trade figures are per instrument and currency: an ISIN traded in two currencies is two rows, and
 amounts in different currencies are never added together. A currency argument of "" means trades
 that state none.
+
+`summary`, `coverage` and `instruments` each send their statements first and read the results
+after (the private `_summary`, `_coverage` and `_instruments` return the reading step), so that
+`day` can send all of them in one pipeline.
 """
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
 from typing import NamedTuple
@@ -64,13 +69,19 @@ def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
 
 def coverage(conn: psycopg.Connection, feed: Feed, day: date) -> dict:
     """How complete one feed's day is, from the minute files taken in (see `coverage_of`)."""
+    return _coverage(conn, feed, day)()
+
+
+def _coverage(conn: psycopg.Connection, feed: Feed, day: date) -> Callable[[], dict]:
     start, end = window(day, None, None)
     minutes = conn.execute(
         "SELECT minute, file_lines FROM serving.feed_minute"
         " WHERE feed = %s AND minute >= %s AND minute < %s AND file_lines IS NOT NULL",
         [feed.id, start, end],
-    ).fetchall()
-    return coverage_of({r["minute"].astimezone(UTC).time(): r["file_lines"] for r in minutes})
+    )
+    return lambda: coverage_of(
+        {r["minute"].astimezone(UTC).time(): r["file_lines"] for r in minutes.fetchall()}
+    )
 
 
 def coverage_of(minutes: dict[time, bool]) -> dict:
@@ -144,44 +155,62 @@ def _source(feed: Feed, start: datetime, end: datetime) -> Source:
 
 
 def summary(conn: psycopg.Connection, feed: Feed, start: datetime, end: datetime) -> dict:
+    return _summary(conn, feed, start, end)()
+
+
+def _summary(conn: psycopg.Connection, feed: Feed, start: datetime, end: datetime) -> Callable[[], dict]:
     source, p, _, _ = _source(feed, start, end)
+    parts = {}
     if feed.kind == "pre":
         base = conn.execute(
             "SELECT coalesce(sum(updates), 0)::bigint AS rows, count(DISTINCT isin) AS instruments,"
             f" min(first_at) AS first, max(last_at) AS last FROM {source}",
             p,
-        ).fetchone()
+        )
     else:
         base = conn.execute(
             "SELECT coalesce(sum(trades), 0)::bigint AS rows, count(DISTINCT isin) AS instruments,"
             f" min(first_at) AS first, max(last_at) AS last, sum(qty) AS quantity FROM {source}",
             p,
-        ).fetchone()
-        base["by_currency"] = conn.execute(
+        )
+        parts["by_currency"] = conn.execute(
             "SELECT currency, sum(trades)::bigint AS trades, sum(notional) AS notional"
             f" FROM {source} GROUP BY 1 ORDER BY 3 DESC NULLS LAST",
             p,
-        ).fetchall()
-        base["by_venue"] = conn.execute(
+        )
+        parts["by_venue"] = conn.execute(
             f"SELECT venue, sum(trades)::bigint AS trades FROM {source} GROUP BY 1 ORDER BY 2 DESC", p
-        ).fetchall()
+        )
     counts = conn.execute(
         "SELECT minute AS t, events AS n FROM serving.feed_minute"
         " WHERE feed = %(feed)s AND minute >= %(start)s AND minute < %(end)s AND events > 0 ORDER BY 1",
         p,
-    ).fetchall()
-    base["activity"] = _every_minute(counts)
+    )
     header = conn.execute(
         "SELECT header FROM files WHERE feed = %s ORDER BY day DESC, minute DESC LIMIT 1", [feed.id]
-    ).fetchone()
-    base["columns"] = header["header"] if header else []
-    return base
+    )
+
+    def read() -> dict:
+        out = base.fetchone() | {k: cur.fetchall() for k, cur in parts.items()}
+        out["activity"] = _every_minute(counts.fetchall())
+        h = header.fetchone()
+        out["columns"] = h["header"] if h else []
+        return out
+
+    return read
 
 
 SORTS = {
     "pre": {"isin", "name", "updates", "bid", "offer", "spread_bps", "last"},
     "post": {"isin", "name", "trades", "volume", "notional", "vwap", "last_price", "change_pct", "last"},
 }
+
+
+def _sort(feed: Feed, sort: str) -> str:
+    """The column a ranking is sorted by: `sort` if the feed's rows have it, else the default."""
+    if sort in SORTS[feed.kind]:
+        return sort
+    return "updates" if feed.kind == "pre" else "notional"
 
 
 def instruments(
@@ -195,8 +224,21 @@ def instruments(
     limit: int,
     offset: int,
 ) -> dict:
-    if sort not in SORTS[feed.kind]:
-        sort = "updates" if feed.kind == "pre" else "notional"
+    return _instruments(conn, feed, start, end, q, sort, desc, limit, offset)()
+
+
+def _instruments(
+    conn: psycopg.Connection,
+    feed: Feed,
+    start: datetime,
+    end: datetime,
+    q: str,
+    sort: str,
+    desc: bool,
+    limit: int,
+    offset: int,
+) -> Callable[[], dict]:
+    sort = _sort(feed, sort)
     source, p, opens, closes = _source(feed, start, end)
     descending = ", ".join(f"{c} DESC" for c in closes.split(", "))
     if feed.kind == "pre":
@@ -221,14 +263,32 @@ def instruments(
                SELECT a.*{extra}, i.name, i.ticker, i.exch_code, i.security_type
                FROM a LEFT JOIN instruments i USING (isin) {match}"""
     p |= {"q": q, "like": f"%{q}%"}
-    total = conn.execute(f"SELECT count(*) AS n FROM ({body}) x", p).fetchone()["n"]
+    total = conn.execute(f"SELECT count(*) AS n FROM ({body}) x", p)
     items = conn.execute(
         f"SELECT * FROM ({body}) x ORDER BY {sort} {'DESC' if desc else 'ASC'} NULLS LAST, isin"
         + (", currency" if feed.kind == "post" else "")
         + " LIMIT %(limit)s OFFSET %(offset)s",
         p | {"limit": limit, "offset": offset},
-    ).fetchall()
-    return {"total": total, "items": items}
+    )
+    return lambda: {"total": total.fetchone()["n"], "items": items.fetchall()}
+
+
+def day(conn: psycopg.Connection, feed: Feed, day: date, limit: int) -> dict:
+    """A whole UTC day as the explorer first shows it: the summary, the coverage, and the first
+    `limit` instruments in the default order (`instruments.sort`, descending). The statements are
+    those of `summary`, `coverage` and `instruments`, sent together in one pipeline, so they cost
+    one round trip to the database. Each still reads its own snapshot, as the separate calls do."""
+    start, end = window(day, None, None)
+    sort = _sort(feed, "")
+    with conn.pipeline():
+        summary_of = _summary(conn, feed, start, end)
+        coverage_of_day = _coverage(conn, feed, day)
+        ranking = _instruments(conn, feed, start, end, "", sort, True, limit, 0)
+        return {
+            "summary": summary_of(),
+            "coverage": coverage_of_day(),
+            "instruments": {"sort": sort, "desc": True} | ranking(),
+        }
 
 
 def candles(

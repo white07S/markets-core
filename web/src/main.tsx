@@ -5,9 +5,10 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
 
 import { App } from "./App";
+import { QUERY_DEFAULTS } from "./lib/api";
 import "./index.css";
 
-const queries = new QueryClient({ defaultOptions: { queries: { staleTime: 60_000, retry: 1 } } });
+const queries = new QueryClient(QUERY_DEFAULTS);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

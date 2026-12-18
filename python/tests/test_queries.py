@@ -1,8 +1,11 @@
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from markets_core import queries
+from markets_core.feeds import BY_ID
 from markets_core.queries import _cells, _every_minute, coverage_of, window
 
 
@@ -66,3 +69,42 @@ def test_a_gap_can_run_across_the_hour_and_a_day_may_have_one_file_or_none():
     assert coverage_of({}) == {
         "first": None, "last": None, "expected": 0, "seen": 0, "empty": 0, "missing": 0, "gaps": []
     }  # fmt: skip
+
+
+class Recording:
+    """A stand-in connection that notes when statements are sent and results read, and when a
+    pipeline is open."""
+
+    def __init__(self):
+        self.events = []
+        self.piped = False
+
+    @contextmanager
+    def pipeline(self):
+        self.piped = True
+        yield
+        self.piped = False
+
+    def execute(self, sql, params=None):
+        self.events.append(("send", self.piped))
+        return self
+
+    def fetchone(self):
+        self.events.append(("read", self.piped))
+        return {"n": 0, "header": []}
+
+    def fetchall(self):
+        self.events.append(("read", self.piped))
+        return []
+
+
+@pytest.mark.parametrize("feed", ["lse-pre", "lse-post"])
+def test_a_whole_day_sends_every_statement_in_one_pipeline_before_reading_any(feed):
+    conn = Recording()
+    out = queries.day(conn, BY_ID[feed], date(2026, 1, 5), 10)
+    sends = [e for e in conn.events if e[0] == "send"]
+    first_read = next(i for i, e in enumerate(conn.events) if e[0] == "read")
+    assert all(piped for _, piped in conn.events)
+    assert len(sends) == first_read  # one round trip: nothing is read until all is sent
+    assert set(out) == {"summary", "coverage", "instruments"}
+    assert out["instruments"]["sort"] == ("updates" if feed == "lse-pre" else "notional")

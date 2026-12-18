@@ -1,4 +1,4 @@
-import { queryOptions, useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient, type QueryClient, type QueryClientConfig } from "@tanstack/react-query";
 
 import { sameView } from "./view";
 
@@ -66,6 +66,17 @@ export type TradeRow = Named & {
 };
 
 export type Page<T> = { total: number; items: T[] };
+
+/**
+ * A whole day as the explorer first shows it, from one request: the summary, the coverage and the
+ * first page of instruments in the default order (`sort`, descending when `desc`).
+ */
+export type WholeDay = {
+  summary: Summary;
+  coverage: Coverage;
+  instruments: Page<QuoteRow | TradeRow> & { sort: string; desc: boolean };
+};
+
 /** Lines as published. A part is a run of lines whose files share a header: each keeps its own columns. */
 export type Rows = { total: number; parts: { columns: string[]; rows: (string | null)[][] }[] };
 export type Candle = { t: string; open: number; high: number; low: number; close: number; volume: number | null };
@@ -111,6 +122,13 @@ export const MAX_ROWS_OFFSET = 20_000;
 
 // The data of a day still being taken in changes each minute; a past day's does not.
 const live = (day: string) => (day === new Date().toISOString().slice(0, 10) ? 60_000 : false);
+
+/**
+ * The query client's defaults, shared by the app and its tests. An answer stays fresh for a
+ * minute: a view opened again in that time, or one whose answer came with the whole day, is not
+ * asked for again on mounting. Live days still refresh on their interval.
+ */
+export const QUERY_DEFAULTS: QueryClientConfig = { defaultOptions: { queries: { staleTime: 60_000, retry: 1 } } };
 
 export const useFeeds = () => useQuery({ queryKey: ["feeds"], queryFn: ({ signal }) => get<Feed[]>("/feeds", signal), refetchInterval: 60_000 });
 
@@ -170,6 +188,29 @@ export const instrumentsQuery = <T,>(s: Scope, p: InstrumentQuery) =>
     refetchInterval: live(s.day),
   });
 export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) => useQuery(instrumentsQuery<T>(s, p));
+
+/**
+ * The first paint of a whole day, in one request (/feeds/{feed}/day): its answer is stored as the
+ * answers of the summary, the coverage and the first page of instruments, under their own keys
+ * and the day's edition, so those views find them instead of asking. Asked once per feed and day:
+ * later editions, other windows, pages, sorts and searches go to the separate endpoints.
+ */
+export const wholeDayQuery = (client: QueryClient, feed: string, day: Day) =>
+  queryOptions({
+    queryKey: ["day", feed, day.day],
+    queryFn: async ({ signal }) => {
+      const whole = await get<WholeDay>(`/feeds/${feed}/day?day=${day.day}&limit=${PAGE}`, signal);
+      const scope: Scope = { feed, day: day.day, edition: edition(day), start: "", end: "" };
+      const { sort, desc, ...page } = whole.instruments;
+      client.setQueryData(summaryQuery(scope).queryKey, whole.summary);
+      client.setQueryData(coverageQuery(feed, day).queryKey, whole.coverage);
+      client.setQueryData(instrumentsQuery(scope, { q: "", sort, desc, page: 0 }).queryKey, page);
+      return whole;
+    },
+    staleTime: Infinity,
+  });
+export const useWholeDay = (feed: string, day: Day, enabled: boolean) =>
+  useQuery({ ...wholeDayQuery(useQueryClient(), feed, day), enabled });
 
 /** Rows as published: the whole feed's, or one instrument's (in one currency, for trades). */
 export const useRows = (s: Scope, isin: string | null, currency: string | null, page: number, size = 200) =>
