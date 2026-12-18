@@ -9,9 +9,10 @@ any moment. Written in Rust, with a Python package for research.
 optional S3-compatible store for the archive. You choose the feeds, the storage and the
 retention in one configuration file; the data you collect stays yours.
 
-> **Status: design and skeleton.** A working prototype (a Python collector, API and explorer)
-> moves here first and becomes the Docker Compose stack; the Rust crates below then replace its
-> parts release by release, behind the same configuration. The design is
+> **Status: working prototype.** A Python collector, an HTTP API and a web explorer
+> ([`python/`](python), [`web/`](web), [`sql/schema.sql`](sql/schema.sql)) record DMD feeds today;
+> they become the Docker Compose stack, and the Rust crates below then replace their parts
+> release by release, behind the same configuration. The design is
 > [docs/DESIGN.md](docs/DESIGN.md). Until 1.0 there is no stable API.
 
 The first feed adapter targets [LSEG Delayed Market Data](https://dmd.lseg.com/) (DMD): MiFID
@@ -30,16 +31,73 @@ interface. Check the terms of any data source you connect; this project ships no
 
 ## Quick start
 
-There is nothing to run yet. To build and test the workspace:
+You need [uv](https://docs.astral.sh/uv/), Node.js 22.22 or later, and a PostgreSQL server with
+the [TimescaleDB](https://docs.timescale.com/self-hosted/latest/install/) extension available
+(PostgreSQL 15 or later; the extension's community edition, for the columnstore). Create a
+database for it, then:
 
 ```sh
-git clone https://github.com/white07S/markets-core && cd markets-core/rust
+git clone https://github.com/white07S/markets-core && cd markets-core
+export MARKETS_DATABASE_URL=postgresql://markets:secret@127.0.0.1:5432/markets
+
+# the explorer, built once into web/dist
+(cd web && npm ci && npm run build)
+
+cd python
+uv run markets-migrate      # creates or upgrades the schema; safe to run on every start
+uv run markets-collect      # fetches the feeds' files as they appear; runs until stopped
+```
+
+In a second shell, with the same `MARKETS_DATABASE_URL`:
+
+```sh
+cd markets-core/python && uv run markets-api
+```
+
+and open <http://127.0.0.1:8000>. On first start the collector takes in the two days the source
+keeps, oldest first, so the explorer fills as it goes. Original files land in `./originals`
+(`MARKETS_ORIGINALS_DIR`). To work on the explorer with reloading, run `npm run dev` in `web/`
+and open <http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
+
+**Upgrading.** Run `markets-migrate` after pulling a newer version. It refuses a database whose
+schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose
+definition (`sql/aggregates/`) changed, including those made by an earlier unversioned schema:
+it drops the aggregate, creates it again and refreshes it over all the rows held. That can take
+a while on a large database, and each rebuild is logged.
+
+The Rust workspace builds and tests on its own:
+
+```sh
+cd rust
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
 `rust/rust-toolchain.toml` pins the toolchain; [rustup](https://rustup.rs) fetches it on first
 use.
+
+### What the prototype does
+
+- **Collects** every minute file of the configured DMD feeds as it appears, checking the
+  catalogue every 30 seconds with four downloads at a time; keeps each file's original bytes
+  (with its SHA-256) before loading it; loads each file in one transaction, exactly once.
+- **Normalises** the three layouts the feeds use (pre-trade, UK post-trade, EU post-trade) into
+  `quotes` and `trades` hypertables, keeping every original line; a zero price is no order,
+  percentage-quoted bonds get the right notional, trades are placed by publication time. What
+  cannot be read as published (a value that is not a number, a missing publication time) is
+  counted per file in `files.problems`, never silently changed; a trade without a publication
+  time is placed at its file's minute and flagged `published_estimated`. An empty or short
+  download is refused and fetched again on the next round.
+- **Aggregates** per minute and instrument in continuous aggregates (`quotes_1m`, `trades_1m`),
+  refreshed for the minutes just loaded, so every view reads minutes, not rows.
+- **Names instruments** from [OpenFIGI](https://www.openfigi.com/api), preferring the home market's
+  listing, within OpenFIGI's rate limits; unknown ISINs are asked again after a week.
+- **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/instruments`, `…/candles`, `…/rows`,
+  `/api/glossary`, `/healthz`) and the explorer, with trade figures per instrument and currency
+  (amounts in different currencies are never added together): per feed and UTC day, a window picked by preset,
+  time or a drag on the activity chart; instruments sortable and searchable by name, ticker or
+  ISIN; a panel per instrument with candles (1 minute to 1 hour) and its rows as published; the
+  raw rows with flags and venue codes explained; a guide to the data; light and dark schemes.
 
 ## How it works
 
@@ -72,8 +130,31 @@ The full design, with its reasons and its open questions, is [docs/DESIGN.md](do
 
 ## Configuration
 
-None yet. Each component will take a validated configuration file with documented defaults; the
-options will be listed here, with a minimal and a full example under `examples/`, checked in CI.
+For now every setting is an environment variable, read and checked when a program starts: a
+value that is set but not valid stops it with a message naming the variable. Unset or empty
+means the default. A validated configuration file replaces these later.
+
+| Variable | Used by | Meaning | Default |
+|---|---|---|---|
+| `MARKETS_DATABASE_URL` | all | PostgreSQL connection URL (libpq form); the password may also come from `PGPASSWORD` or `~/.pgpass` | `postgresql:///markets` (local socket) |
+| `MARKETS_FEEDS` | collector, API | comma-separated feed ids to collect and show: `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post` | all eight |
+| `MARKETS_ORIGINALS_DIR` | collector | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `originals` (relative to the working directory) |
+| `MARKETS_USER_AGENT` | collector | the User-Agent sent to the feed and to OpenFIGI; name yourself and a contact | `markets-core/<version> (+https://github.com/white07S/markets-core)` |
+| `MARKETS_OPENFIGI_KEY` | collector | an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups | none (works without, more slowly) |
+| `MARKETS_RETENTION_DAYS` | migrate | drop rows and minute aggregates older than this many days (a whole number, 1 or more); unset removes any such policy | unset: keep everything |
+| `MARKETS_HOST` | API | address to listen on | `127.0.0.1` |
+| `MARKETS_PORT` | API | port to listen on | `8000` |
+| `MARKETS_WEB_DIR` | API | the built explorer (`npm run build` in `web/`) | `web/dist` in the checkout |
+| `MARKETS_THEME_CSS` | API | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding | none |
+
+**The explorer's look** is the CSS variables in [`web/src/theme/default.css`](web/src/theme/default.css):
+fonts, colours (light and dark), corners and spacing. Replace that file before building, or set
+`MARKETS_THEME_CSS` to a file that overrides some of the variables, for example:
+
+```css
+:root { --accent: #0b7a75; --chart-line: #0b7a75; --candle-up: #0b7a75; }
+:root[data-scheme="dark"] { --accent: #4cc3bd; --chart-line: #4cc3bd; --candle-up: #4cc3bd; }
+```
 
 ## Deployment
 
