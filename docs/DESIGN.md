@@ -69,8 +69,13 @@ The full design is [REFERENCE_DATA.md](REFERENCE_DATA.md). In short:
 - `entity_id`: a legal entity. `instrument_id`: one economically distinct instrument (a share
   class, a bond issue), issued by entities in dated roles. `listing_id`: one instrument on one
   venue (MIC, segment or operating) in one quote currency, over dated periods; an instrument has
-  zero or more. `series_id`: the stream a feed delivers, keyed by its feed, ISIN, MIC, currency
-  and price notation, linked to an instrument and, when on a listed line, a listing.
+  zero or more. `series_id`: the stream a feed delivers, linked to an instrument and, when on a
+  listed line, a listing. Its key is declared per feed: the venue's order-book id, scoped by the
+  source venue, where the feed gives one (ISIN, currency and MIC are then checked attributes);
+  otherwise the identifier's scheme and value, the MIC and the currency. A blank field never
+  becomes a key part: the row gets no series. The price notation is not in the key; it is kept on
+  every event, and price aggregates group by series and notation. For book-keyed series the MIC
+  of execution is an event field.
 - These ids are internal and stable. LEI, CIK, ISIN, ticker and vendor ids are dated
   identifiers attached at their own level; a missing one matches nothing.
 - Every event references a numeric `series_id`, which exists from the first row seen. An
@@ -97,7 +102,13 @@ The full design is [REFERENCE_DATA.md](REFERENCE_DATA.md). In short:
 | received time | when this system first held the bytes |
 | available time (`available_at`) | the earliest time a strategy could have used the row |
 
-An absent publication time stays unknown; an estimate is labelled as one. Original timestamps are
+An absent publication time stays unknown; an estimate is labelled as one. `available_at` carries
+its method: **observed** (the first catalogue response that listed the file, an upper bound on
+the listing) when a file is taken in live, otherwise **estimated** by the rule
+`dmd-minute-plus-delay` v1 (the end of the file's minute plus the feed's delay), since a later
+listing cannot be excluded. A listing before the minute's start plus the delay, or after the
+estimate, raises an alert. File membership is kept, not rebuilt from row times: a few rows fall
+just past their file's minute. Original timestamps are
 kept as integer UTC nanoseconds; a microsecond `timestamptz` derived by flooring is used for
 partitioning and predicates.
 
@@ -107,8 +118,13 @@ order the source never published.
 
 ### Numbers
 
-Prices and quantities are parsed straight into exact decimals or scaled integers with a declared
-unit, range checks and checked arithmetic. The original text and notation are kept. A
+Prices and quantities are parsed straight into exact decimals (at most 28 significant digits;
+the feeds' fields have at most 17) with a declared unit, range checks and checked arithmetic.
+The original text and notation are kept. Post-trade prices are in the row's currency; a
+pre-trade price is in its book's own quote unit, which the row does not carry and which comes
+from the listing once the series is resolved. Quantity and notional are separate optional
+fields stored as reported, the notional with its currency; no nominal or scale is inferred from
+them. A
 percentage-quoted price (bonds) gives a cash amount only with a compatible nominal quantity. A
 missing price keeps its reason. Floats are for statistics and indicators, never for stored
 prices, quantities or amounts.
@@ -322,10 +338,10 @@ with a different command; it is built and smoke-tested in CI and published for e
 
 - **Open:** how APA cancellations and amendments reference the original report, per feed.
 - **Open:** whether a feed ever replaces a published file, and how often.
-- **Open:** whether the source exposes a per-file publication time to set `available_at` exactly,
-  or only a lower bound from the delay.
-- **Open:** price scales and units per feed and notation.
-- **Open:** exactly which fields define a series per feed.
+- **Decided:** the source gives a file no publication time of its own; `available_at` is observed
+  by polling or estimated by rule (section 3).
+- **Decided:** price scales and units per feed and notation (section 3, Numbers).
+- **Decided:** the series key is declared per feed (section 3).
 - **Open:** segment-by choice for sparse series in the columnstore.
 - **Decided:** the `s3` profile runs the Versity S3 Gateway (Apache-2.0, released about monthly,
   a 39 MB image, objects kept as plain files); MinIO's community images are no longer published.

@@ -336,6 +336,9 @@ the feed's text as delivered, required, and ASCII letters and digits only: a row
 ISIN, or with a blank one (spaces of any script included), gets no series. The other key fields,
 when present, have their own strict forms: a MIC is four letters or digits, a currency three
 letters, a notation four.
+This is the key of the current schema. The domain types (`market-core`) already declare the key
+per feed, without the notation ([DESIGN.md](DESIGN.md#3-identity-clocks-and-numbers)); the
+schema follows in a later version.
 The series exists from the first row seen, before anything is resolved. That is the
 *provisional identity* of [DESIGN.md](DESIGN.md#3-identity-clocks-and-numbers): every event
 can reference it at once.
