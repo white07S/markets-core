@@ -634,19 +634,42 @@ def test_an_upgrade_replaces_the_columnstore_policies_with_serving_compression(b
     ]
 
 
-def test_compression_moves_old_chunks_to_the_columnstore_once(conn, store):
+COMPRESS = 'CALL serving.compress_old_chunks(0, \'{"after": "1 day"}\')'
+
+
+def chunk_state(conn, chunk: str) -> dict:
+    """A chunk's columnstore status bits (1 compressed, 8 partial: rows added since) and its
+    compressed table with the transaction ids of that table's rows, which change when it is
+    rewritten. Read from TimescaleDB's catalog: no public view tells a partial chunk apart."""
+    row = conn.execute(
+        "SELECT c.status, format('%%I.%%I', cc.schema_name, cc.table_name) AS compressed"
+        " FROM _timescaledb_catalog.chunk c LEFT JOIN _timescaledb_catalog.chunk cc ON cc.id = c.compressed_chunk_id"
+        " WHERE format('%%I.%%I', c.schema_name, c.table_name)::regclass = %s::regclass",
+        [chunk],
+    ).fetchone()
+    xmins = sorted(r["x"] for r in conn.execute(f"SELECT xmin::text AS x FROM {row['compressed']}"))
+    return {"status": row["status"], "compressed": row["compressed"], "xmins": xmins}
+
+
+def test_compression_rewrites_a_chunk_only_when_it_took_rows_since(conn, store):
+    """Old chunks go to the columnstore; a later run leaves them as they are, and compresses again
+    only a chunk a late file added rows to."""
     quiet(conn)
-    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
-    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
-    compressed = (
-        "SELECT count(*) FILTER (WHERE is_compressed) AS n FROM timescaledb_information.chunks"
-        " WHERE hypertable_name IN ('quotes', 'trades')"
-    )
-    assert count(conn, compressed) == 0
-    for _ in range(2):  # a second run finds nothing left to do
-        conn.execute('CALL serving.compress_old_chunks(0, \'{"after": "1 day"}\')')
-        assert count(conn, compressed) == 2
-    assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
+    pre = BY_ID["lse-pre"]
+    store(conn, pre, PRE_FILE, PRE)
+    chunk = conn.execute("SELECT show_chunks('quotes')::text AS name").fetchone()["name"]
+    conn.execute(COMPRESS)
+    first = chunk_state(conn, chunk)
+    assert first["status"] & 1 and not first["status"] & 8
+    conn.execute(COMPRESS)
+    assert chunk_state(conn, chunk) == first, "an unchanged chunk was compressed again"
+
+    store(conn, pre, "XLON-pre-2026-01-05T10_01.csv", PRE.replace("T10:00:", "T10:01:"))
+    assert chunk_state(conn, chunk)["status"] & 8
+    conn.execute(COMPRESS)
+    again = chunk_state(conn, chunk)
+    assert again["status"] & 1 and not again["status"] & 8
+    assert count(conn, "SELECT count(*) AS n FROM quotes") == 6
 
 
 def test_retention_and_compression_at_the_same_time_cannot_deadlock(conn, store):
@@ -1603,6 +1626,54 @@ def test_a_file_of_an_expired_day_waits_for_retention_and_keeps_its_summaries(co
         backfill.join(30)
         assert not running.is_alive() and not backfill.is_alive() and errors == []
     assert count(conn, "SELECT count(*) AS n FROM trades") == 1
+    assert summaries(conn) == recomputed(conn)
+
+
+def test_an_upgrade_stops_the_old_policies_on_the_rows_before_it_schedules_compression(conn, monkeypatch):
+    """TimescaleDB starts a new job at once. When serving's compression job is scheduled, neither
+    an older version's retention policies on the rows nor its columnstore policies, which take
+    none of serving.LOCK, may still be there to run beside it."""
+    for table in ("quotes", "trades"):
+        conn.execute("SELECT add_retention_policy(%s, INTERVAL '30 days')", [table])
+        conn.execute("CALL add_columnstore_policy(%s, after => INTERVAL '1 day')", [table])
+    policies = (
+        "SELECT count(*) AS n FROM timescaledb_information.jobs"
+        " WHERE proc_name IN ('policy_retention', 'policy_compression') AND hypertable_name IN ('quotes', 'trades')"
+    )
+    assert count(conn, policies) == 4
+    seen = []
+    schedule = serving.schedule_compression
+
+    def spy(c):
+        seen.append(count(c, policies))
+        schedule(c)
+
+    monkeypatch.setattr(serving, "schedule_compression", spy)
+    migrate.migrate(conn, 30)
+    assert seen == [0]
+
+
+def test_a_rebuild_and_retention_of_its_day_cannot_deadlock(conn, store):
+    """A rebuild takes retention's lock (shared) before its day's, as a file does. A rebuild
+    queued for its day while retention drops that day's chunk: both finish."""
+    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+    quiet(conn)
+    day = date(2026, 1, 5)
+    errors: list[psycopg.Error] = []
+    run = in_thread(errors)
+    with connect() as rebuilder, connect() as retention, connect() as blocker:
+        # Hold the day, so the rebuild queues for it and retention reaches it with the chunk dropped.
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT pg_advisory_xact_lock(%s, %s)", [serving.LOCK, (day - serving.EPOCH).days])
+        rebuild = run(serving.rebuild, rebuilder, day)
+        wait_for_lock(conn, rebuilder.info.backend_pid, "the rebuild")
+        dropping = run(lambda c: c.execute("CALL serving.drop_old_days(0, '{\"days\": 30}')"), retention)
+        wait_for_lock(conn, retention.info.backend_pid, "the retention job")
+        blocker.execute("COMMIT")
+        rebuild.join(30)
+        dropping.join(30)
+        assert not rebuild.is_alive() and not dropping.is_alive() and errors == []
+    assert count(conn, "SELECT count(*) AS n FROM trades") == 0
     assert summaries(conn) == recomputed(conn)
 
 
