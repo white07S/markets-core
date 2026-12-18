@@ -35,8 +35,9 @@ Every file needs its instrument column and its own time column, and the columns 
 series key is built from: the source venue and book id for the feeds whose layout has them
 (pre-trade, and LSE and Turquoise UK post-trade), the venue of execution and currency for the
 others (Turquoise Europe post-trade, in the EU layout, and the TRADEcho reports). Times are
-`YYYY-MM-DDTHH:MM:SS`, an optional fraction of up to nine digits, and `Z` or `±HH:MM`, kept to
-the nanosecond; a leap second (`:60`) is refused rather than read as `:59`.
+`YYYY-MM-DDTHH:MM:SS`, an optional fraction of up to nine digits, and `Z` or `±HH:MM` (at most
+`±23:59`, as RFC 3339 allows), kept to the nanosecond; a leap second (`:60`) is refused rather
+than read as `:59`.
 
 ## How a row is read
 

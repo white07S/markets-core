@@ -325,6 +325,15 @@ fn times_are_exact_and_a_leap_second_is_refused() {
         quote_at("2026-01-05T11:01:59.000001+01:00"),
         Ok(1_767_607_319_000_001_000)
     );
+    // The widest offsets RFC 3339 allows, against values computed by hand (±86_340 s).
+    assert_eq!(
+        quote_at("2026-01-05T10:01:00+23:59"),
+        Ok(1_767_520_920_000_000_000)
+    );
+    assert_eq!(
+        quote_at("2026-01-05T10:01:00-23:59"),
+        Ok(1_767_693_600_000_000_000)
+    );
     for leap in [
         "2026-01-05T10:01:60.123456789Z",
         "2026-12-31T23:59:60Z",
@@ -334,6 +343,11 @@ fn times_are_exact_and_a_leap_second_is_refused() {
         "2026-01-05T10:01:59.1234567891Z",
         "2026-01-05T10:01:59z",
         "2026-01-05T10:01:59+0100",
+        // Review finding: an offset beyond RFC 3339's ±23:59 is refused, not read as a
+        // neighbouring day.
+        "2026-01-05T10:01:00+24:00",
+        "2026-01-05T10:01:00-25:59",
+        "2026-01-05T10:01:00+23:60",
     ] {
         assert_eq!(
             quote_at(leap),

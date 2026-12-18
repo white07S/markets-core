@@ -455,7 +455,7 @@ fn side(
 }
 
 /// An RFC 3339 time, `YYYY-MM-DDTHH:MM:SS`, an optional fraction of one to nine digits, and `Z`
-/// or an offset `±HH:MM`, as nanoseconds since 1970.
+/// or an offset `±HH:MM` of at most `23:59`, as nanoseconds since 1970.
 ///
 /// The shape is checked here and the calendar arithmetic left to `jiff`. A leap second (`:60`)
 /// is refused: `jiff` would read it as `:59`, which turns one valid instant into another and
@@ -484,11 +484,18 @@ fn time(text: &str) -> Option<UtcNanos> {
         fraction.is_none_or(|f| (1..=9).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()));
     if !shaped(whole, "dddd-dd-ddTdd:dd:dd")
         || !fraction_ok
-        || offset.is_some_and(|offset| !shaped(offset, "+dd:dd"))
+        || offset.is_some_and(|offset| !shaped(offset, "+dd:dd") || !offset_in_range(offset))
         || whole.get(17..) == Some("60")
     {
         return None;
     }
     let at: jiff::Timestamp = text.parse().ok()?;
     i64::try_from(at.as_nanosecond()).ok().map(UtcNanos::from_nanos)
+}
+
+/// Whether an offset `±HH:MM`, already of that shape, is within RFC 3339's `±23:59`. `jiff`
+/// accepts up to `±25:59`, which would move a time into a neighbouring day.
+fn offset_in_range(offset: &str) -> bool {
+    let (hours, minutes) = (offset.get(1..3), offset.get(4..6));
+    hours.is_some_and(|h| h <= "23") && minutes.is_some_and(|m| m <= "59")
 }
