@@ -173,12 +173,12 @@ impl Landing {
         // A routine recheck should never write even a temporary copy. A previous attempt might
         // have stopped between the link and the directory sync, hence the sync.
         if regular_file(&path)? && sha256_of(&path)? == digest {
-            sync_dir(&folder)?;
+            sync_up(&folder)?;
             return Ok(Kept { path, sha256: digest });
         }
         if exists(&alternate)? {
             verify(&alternate, digest)?;
-            sync_dir(&folder)?;
+            sync_up(&folder)?;
             return Ok(Kept {
                 path: alternate,
                 sha256: digest,
@@ -189,7 +189,7 @@ impl Landing {
         let removed = fs::remove_file(&temporary).map_err(io_error(&temporary));
         let kept = linked?;
         removed?;
-        sync_dir(&folder)?;
+        sync_up(&folder)?;
         Ok(Kept {
             path: kept,
             sha256: digest,
@@ -337,9 +337,15 @@ impl Landing {
     ///
     /// # Errors
     /// A file system failure, or bytes that do not match.
+    ///
+    /// The file's folders are flushed first: a keep whose last flush failed leaves a name that
+    /// may not survive a power loss, and nothing read here may be committed before it would.
     pub fn read(found: &Found) -> Result<(Vec<u8>, Sha256), LandingError> {
         if !regular_file(&found.path)? {
             return Err(LandingError::Mismatch(found.path.clone()));
+        }
+        if let Some(day) = found.path.parent() {
+            sync_up(day)?;
         }
         let bytes = fs::read(&found.path).map_err(io_error(&found.path))?;
         let digest = Sha256::from_bytes(sha2::Sha256::digest(&bytes).into());
@@ -359,10 +365,14 @@ impl Landing {
     ) -> Result<PathBuf, LandingError> {
         plain_component("feed", feed.as_str())?;
         plain_component("file name", name.as_str())?;
-        let folder = self.root.join(feed.as_str()).join(date.to_string());
+        let feed_folder = self.root.join(feed.as_str());
+        let folder = feed_folder.join(date.to_string());
         if create {
             create_dirs(&folder)?;
-        } else if !exists(&folder)? {
+        }
+        // The feed's and the day's folders are real folders: a link, even to another feed's
+        // folder under the root, would file one feed's originals under another's name.
+        if !real_folder(&feed_folder)? || !real_folder(&folder)? {
             return Ok(folder);
         }
         // A symbolic link on the way (the feed or date folder) must not lead outside the root.
@@ -376,6 +386,35 @@ impl Landing {
         }
         Ok(folder)
     }
+}
+
+/// Whether `path` is a folder (false if absent); [`LandingError::Unsafe`] for a link or
+/// anything else.
+fn real_folder(path: &Path) -> Result<bool, LandingError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(LandingError::Unsafe(format!(
+            "{} is not a folder",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(path)(error)),
+    }
+}
+
+/// Flushes a day's folder, then the feed's and the root's, so that the file's name and each
+/// folder's entry in its parent are on disk, whoever created the folders. Another writer may
+/// have created one and not flushed it yet.
+fn sync_up(day: &Path) -> Result<(), LandingError> {
+    let mut folder = Some(day);
+    for _ in 0..3 {
+        let Some(current) = folder.filter(|f| !f.as_os_str().is_empty()) else {
+            break;
+        };
+        sync_dir(current)?;
+        folder = current.parent();
+    }
+    Ok(())
 }
 
 /// Creates `dir` and its missing ancestors, flushing each new folder's entry into its parent:
@@ -529,6 +568,50 @@ mod tests {
     use market_core::{FeedId, FileName};
 
     use super::{FileDate, Landing, SYNCED, plain_component};
+
+    fn flushed(root: &std::path::Path, folders: &[&str]) {
+        let synced = SYNCED.with(|synced| synced.borrow().clone());
+        for folder in folders {
+            let folder = root.join(folder);
+            let folder = folder.to_str().unwrap().trim_end_matches('/');
+            assert!(
+                synced
+                    .iter()
+                    .any(|s| s.to_str().unwrap().trim_end_matches('/') == folder),
+                "{folder} not flushed: {synced:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_in_a_folder_another_writer_made_flushes_the_folders_above_it() {
+        // Another downloader made the day's folder and has not flushed it into its parent yet.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("lse-pre/2026-01-05")).unwrap();
+        let landing = Landing::new(root.path());
+        SYNCED.with(|synced| synced.borrow_mut().clear());
+        let feed = FeedId::parse("lse-pre").unwrap();
+        let name = FileName::parse("XLON-pre-2026-01-05T10_00.csv").unwrap();
+        let date = FileDate::parse("2026-01-05").unwrap();
+        landing.keep(&feed, date, &name, b"abc").unwrap();
+        flushed(root.path(), &["", "lse-pre", "lse-pre/2026-01-05"]);
+    }
+
+    #[test]
+    fn reading_a_kept_file_back_flushes_its_folders_first() {
+        // A keep whose last directory flush failed leaves a visible name that may not survive a
+        // power loss; it must not be committed before it would.
+        let root = tempfile::tempdir().unwrap();
+        let landing = Landing::new(root.path());
+        let feed = FeedId::parse("lse-pre").unwrap();
+        let name = FileName::parse("XLON-pre-2026-01-05T10_00.csv").unwrap();
+        let date = FileDate::parse("2026-01-05").unwrap();
+        landing.keep(&feed, date, &name, b"abc").unwrap();
+        let found = landing.first_version(&feed, date, &name).unwrap().unwrap();
+        SYNCED.with(|synced| synced.borrow_mut().clear());
+        Landing::read(&found).unwrap();
+        flushed(root.path(), &["", "lse-pre", "lse-pre/2026-01-05"]);
+    }
 
     #[test]
     fn the_first_file_of_a_day_flushes_every_folder_it_created_into_its_parent() {

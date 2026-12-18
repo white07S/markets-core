@@ -320,7 +320,7 @@ where
                     self.consume(queue, &report, &again);
                 });
             }
-            self.recover(queue, &report, &queued);
+            self.recover(queue, &report, &queued, &again);
             loop {
                 self.round(queue, &report, &again, &queued);
                 if queue.is_closed() {
@@ -359,7 +359,13 @@ where
     }
 
     /// Queues every kept file of every source again. Run before any download.
-    fn recover(&self, queue: &ByteQueue<Item>, report: &Mutex<Report>, queued: &Queued) {
+    fn recover(
+        &self,
+        queue: &ByteQueue<Item>,
+        report: &Mutex<Report>,
+        queued: &Queued,
+        retry: &Mutex<Vec<Again>>,
+    ) {
         for (index, source) in self.sources.iter().enumerate() {
             let scan = match self.landing.scan(&source.feed) {
                 Ok(scan) => scan,
@@ -379,7 +385,7 @@ where
                     found,
                     received: None,
                 };
-                if self.requeue(again, queue, report) {
+                if self.requeue(again, queue, report, retry) {
                     let mut report = lock(report);
                     report.recovered = report.recovered.saturating_add(1);
                 }
@@ -387,33 +393,56 @@ where
         }
     }
 
-    /// Reads a kept file back and queues it; false (and a failure reported) if it cannot be.
-    fn requeue(&self, again: Again, queue: &ByteQueue<Item>, report: &Mutex<Report>) -> bool {
+    /// Reads a kept file back and queues it; true once queued. On failure it is reported and
+    /// kept in `retry` for the next round: a file this run took on is never dropped because one
+    /// read failed (storage that hiccups at start, say).
+    fn requeue(
+        &self,
+        again: Again,
+        queue: &ByteQueue<Item>,
+        report: &Mutex<Report>,
+        retry: &Mutex<Vec<Again>>,
+    ) -> bool {
         let Some(source) = self.sources.get(again.source) else {
             return false;
         };
+        match self.read_back(&again, &source.feed) {
+            Ok(item) => {
+                let length = size(&item.bytes);
+                if queue.push(item, length).is_ok() {
+                    return true;
+                }
+                // Closed: the run is ending; the file stays kept for the next start.
+                Self::fail(
+                    report,
+                    &source.feed,
+                    Some(&again.found.name),
+                    Stage::Recover,
+                    "the queue closed; the file stays kept",
+                );
+            }
+            Err((stage, message)) => {
+                Self::fail(report, &source.feed, Some(&again.found.name), stage, message);
+            }
+        }
+        lock(retry).push(again);
+        false
+    }
+
+    /// The queue item for a kept file, read back from the landing area.
+    fn read_back(&self, again: &Again, feed: &FeedId) -> Result<Item, (Stage, String)> {
         let found = &again.found;
-        let fail = |stage, message: &dyn fmt::Display| {
-            Self::fail(report, &source.feed, Some(&found.name), stage, message);
-            false
-        };
-        let (bytes, sha256) = match Landing::read(found) {
-            Ok(read) => read,
-            Err(error) => return fail(Stage::Land, &error),
-        };
+        let (bytes, sha256) = Landing::read(found).map_err(|error| (Stage::Land, error.to_string()))?;
         // A recovered file was received when it was kept: its modification time. If the ledger
         // registered it before the crash, it keeps the time it was given then.
         let received = match again.received {
             Some(received) => received,
-            None => match modified(found) {
-                Ok(at) => ReceivedAt::new(at),
-                Err(error) => return fail(Stage::Recover, &error),
-            },
+            None => ReceivedAt::new(modified(found).map_err(|error| (Stage::Recover, error.to_string()))?),
         };
-        let item = Item {
+        Ok(Item {
             source: again.source,
             key: FileVersionKey {
-                feed: source.feed.clone(),
+                feed: feed.clone(),
                 name: found.name.clone(),
                 sha256,
             },
@@ -421,12 +450,7 @@ where
             path: found.path.clone(),
             received,
             bytes,
-        };
-        let length = size(&item.bytes);
-        match queue.push(item, length) {
-            Ok(()) => true,
-            Err(_) => fail(Stage::Recover, &"the queue closed; the file stays kept"),
-        }
+        })
     }
 
     /// One round: queue the files whose ledger call failed, discover, queue what is kept but was
@@ -440,7 +464,7 @@ where
     ) {
         let retry = std::mem::take(&mut *lock(again));
         for item in retry {
-            self.requeue(item, queue, report);
+            self.requeue(item, queue, report, again);
         }
         let mut work: Vec<(usize, Listing)> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
@@ -464,14 +488,14 @@ where
                     .first_version(&source.feed, listing.date, &listing.name)
                 {
                     Ok(Some(found)) => {
-                        let again = Again {
+                        let again_item = Again {
                             source: index,
                             found,
                             received: None,
                         };
-                        if self.requeue(again, queue, report) {
-                            lock(queued).insert(key);
-                        }
+                        // Taken on by this run from here: queued now, or retried each round.
+                        lock(queued).insert(key);
+                        self.requeue(again_item, queue, report, again);
                     }
                     Ok(None) => work.push((index, listing)),
                     Err(error) => Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error),

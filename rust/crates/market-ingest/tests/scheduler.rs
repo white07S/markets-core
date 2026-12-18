@@ -11,10 +11,11 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Condvar, Mutex};
 
-use market_core::{FileName, FileVersionId, FileVersionKey, ReceivedAt, UtcNanos};
+use market_core::{FeedId, FileName, FileVersionId, FileVersionKey, ReceivedAt, UtcNanos};
 use market_ingest::{
     Clock, Commit, FeedAdapter, FileDate, FileError, Landing, Ledger, Limits, Listing, Opened, Outcome,
     ParsedFile, Report, Scheduler, Source, Stage, dmd_feed, parse,
@@ -557,4 +558,68 @@ fn a_panicking_parse_worker_ends_the_run_instead_of_blocking_it() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the run did not end after its worker panicked");
     assert!(panicked, "the worker's panic reaches the caller");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kept_file_recovery_could_not_read_is_tried_again_once_it_can() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let (listing, bytes) = file(3);
+    let kept = landing
+        .keep(
+            &FeedId::parse("lse-pre").unwrap(),
+            listing.date,
+            &listing.name,
+            &bytes,
+        )
+        .unwrap();
+    // Unreadable at start (a storage hiccup); the feed's catalogue has forgotten the file.
+    fs::set_permissions(&kept.path, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read(&kept.path).is_err(); // false when the tests run as root
+    let feed = Feed::new(0..0);
+    let ledger = FakeLedger::new(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    let mut failed = false;
+    let report = scheduler.run(|report| {
+        failed |= !report.failures.is_empty();
+        fs::set_permissions(&kept.path, fs::Permissions::from_mode(0o644)).unwrap();
+        report.rounds < 3
+    });
+    assert_eq!(failed, unreadable);
+    assert_eq!(report.committed, 1);
+    assert_each_committed_once(&ledger, 3..4);
+}
+
+#[test]
+fn a_scheduler_whose_worker_panicked_runs_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let landing = Landing::new(root.path());
+        let feed = Feed::new(0..4);
+        let ledger = FakeLedger::new(Fault::Panics);
+        let sources = [Source {
+            feed: feed.feed.id.clone(),
+            adapter: &feed,
+        }];
+        let clock = clock();
+        let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits(1, 1, 1, 1 << 20));
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scheduler.run(|_| true)));
+        assert!(first.is_err());
+        ledger.set_fault(Fault::None);
+        let report = scheduler.run(|_| false);
+        assert_each_committed_once(&ledger, 0..4);
+        done.send(report.committed).unwrap();
+    });
+    let committed = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the second run did not end");
+    assert_eq!(committed, 4);
 }

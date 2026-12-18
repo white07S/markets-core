@@ -220,3 +220,40 @@ fn a_stray_link_or_folder_does_not_stop_the_scan_of_the_others() {
     assert_eq!(found, [kept.path]);
     assert_eq!(scan.strays, [folder.join("A-link.csv"), folder.join("B-folder")]);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_feed_or_day_folder_linked_inside_the_root_is_refused_when_landing() {
+    // `lse-pre` pointing at `trq-uk-pre` would file one feed's originals under another's name.
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("trq-uk-pre/2026-01-05")).unwrap();
+    std::os::unix::fs::symlink(root.path().join("trq-uk-pre"), root.path().join("lse-pre")).unwrap();
+    let landing = Landing::new(root.path());
+    assert!(matches!(
+        landing.keep(&feed(), date(), &name(), b"abc"),
+        Err(LandingError::Unsafe(_))
+    ));
+    assert!(
+        fs::read_dir(root.path().join("trq-uk-pre/2026-01-05"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("lse-pre/2026-01-04")).unwrap();
+    std::os::unix::fs::symlink(
+        root.path().join("lse-pre/2026-01-04"),
+        root.path().join("lse-pre/2026-01-05"),
+    )
+    .unwrap();
+    let landing = Landing::new(root.path());
+    assert!(matches!(
+        landing.keep(&feed(), date(), &name(), b"abc"),
+        Err(LandingError::Unsafe(_))
+    ));
+    assert!(matches!(
+        landing.contains(&feed(), date(), &name()),
+        Err(LandingError::Unsafe(_))
+    ));
+}

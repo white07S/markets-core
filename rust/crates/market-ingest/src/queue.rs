@@ -130,8 +130,16 @@ impl<T> ByteQueue<T> {
     }
 
     /// Accepts pushes again, for the next run.
+    /// Empties the queue and accepts pushes again, for the next run. Nothing of an earlier run is
+    /// held any more (its workers are joined), but one that panicked never released its file's
+    /// room, and a closed queue may still hold files nobody took: every queued file is also
+    /// kept, so the next run's recovery queues it again.
     pub(crate) fn reopen(&self) {
-        self.lock().closed = false;
+        let mut state = self.lock();
+        state.items.clear();
+        state.usage.files = 0;
+        state.usage.bytes = 0;
+        state.closed = false;
     }
 
     /// Whether the queue was closed (at the end of a run, or by a worker that panicked).
@@ -182,6 +190,18 @@ mod tests {
         });
         assert_eq!(pushed.load(Ordering::SeqCst), 1);
         assert_eq!(queue.usage().peak_files, 2);
+    }
+
+    #[test]
+    fn reopening_frees_the_room_a_lost_consumer_never_released() {
+        let queue = ByteQueue::new(Bounds { files: 1, bytes: 100 });
+        queue.push('a', 1).unwrap();
+        queue.pop().unwrap(); // its consumer panicked: no release
+        queue.close();
+        queue.reopen();
+        assert_eq!((queue.usage().files, queue.usage().bytes), (0, 0));
+        queue.push('b', 1).unwrap();
+        assert_eq!(queue.pop(), Some(('b', 1)));
     }
 
     #[test]

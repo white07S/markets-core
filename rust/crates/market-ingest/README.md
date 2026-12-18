@@ -25,8 +25,10 @@ flushed. A version, once there, is never replaced. A resent identical file chang
 whose bytes differ lands beside the first as `<name>.<sha256>`. The feed id and the name must
 each be one plain path component (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`), the date `YYYY-MM-DD`,
 the folder must resolve under the root, and a symbolic link where a kept file should be is
-refused. Each folder created for a file is flushed into its parent, so a new day's folder
-survives a power loss with the file. The Python collector writes the same layout, so both can share `originals.dir`.
+refused, as is a feed or day folder that is a link (even to another feed's folder under the
+root). After each file, its day's, feed's and root's folders are flushed, whoever created them,
+so a new day's folder survives a power loss with the file; a kept file read back for parsing is
+flushed the same way first, so nothing is committed from a name that might not survive. The Python collector writes the same layout, so both can share `originals.dir`.
 
 ## The scheduler
 
@@ -55,12 +57,14 @@ discover ─▶ download ×downloads ─▶ keep bytes ─▶ queue (files, byte
   database slows downloading instead of filling memory. A single file larger than the byte bound
   passes alone.
 - **Retries.** A failed discovery or download is tried again at the next round (the file is not
-  kept yet); a ledger failure queues the kept file again, from the landing area, at the start of
-  the next round. Every failure is in the `Report`.
+  kept yet). A kept file this run has taken on (by recovery, by discovery, or after a ledger
+  failure) whose read-back or commit fails is read again from the landing area at the start of
+  each next round until it is queued. Every failure is in the `Report`.
 - **Memory.** At most `queue_bytes` (counting files being parsed) plus one file per download.
 - **Threads.** Downloads and parse workers are scoped threads, joined before `run` returns; there
   is no async runtime. A parse worker that panics closes the queue, so no download waits for the
-  room its file held; the run stops after that round and the panic reaches `run`'s caller. Time comes from the `Clock` port; the system clock lives in
+  room its file held; the run stops after that round and the panic reaches `run`'s caller. A
+  later `run` on the same scheduler starts from an empty queue. Time comes from the `Clock` port; the system clock lives in
   `market-collector`.
 
 Recovery reads every kept file of the configured feeds once at start, and the ledger skips the
