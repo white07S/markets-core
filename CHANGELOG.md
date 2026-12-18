@@ -10,8 +10,8 @@ no stable API: a minor version may change any public item, and the entry says ho
   the schema step, the collector and the API with the explorer (on `localhost:7100`) from one
   image (`Dockerfile`), with an optional S3-compatible store under the profile `s3` (Versity S3
   Gateway, its bucket created on start). `examples/compose.external-db.yaml` leaves the database
-  out for one of your own. Each release tag publishes the image to
-  `ghcr.io/white07s/markets-core:<tag>`, with its digest in the release notes.
+  out for one of your own. `MARKETS_DATABASE_PASSWORD` is required. Each release tag publishes
+  the image to `ghcr.io/white07s/markets-core:<tag>`, with its digest in the release notes.
 
 - New option `collector.dmd_url`: the DMD site's API the collector asks (default
   `https://dmd.lseg.com/api/web`), for a mirror or a test feed.

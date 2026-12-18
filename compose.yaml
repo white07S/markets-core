@@ -3,7 +3,8 @@
 # (a database or a bucket of your own).
 #
 # Environment (in the shell, or in a file `.env` beside this one):
-#   MARKETS_DATABASE_PASSWORD  the `db` password; set it before the first start, which fixes it
+#   MARKETS_DATABASE_PASSWORD  required: the database password; for `db`, set before the first
+#                              start, which fixes it (the README's Quick start makes one)
 #   MARKETS_IMAGE              the image to run; default: built here from the Dockerfile
 #   MARKETS_PORT               the explorer's port on the host; default 7100
 #   OPENFIGI_API_KEY           only if markets.toml sets names.openfigi_key_env to it
@@ -14,7 +15,7 @@ x-markets: &markets
   build: .
   restart: unless-stopped
   environment:
-    PGPASSWORD: ${MARKETS_DATABASE_PASSWORD:-markets}
+    PGPASSWORD: ${MARKETS_DATABASE_PASSWORD:?set it in .env; see the README's Quick start}
     OPENFIGI_API_KEY: ${OPENFIGI_API_KEY:-}
   volumes:
     - ./markets.toml:/srv/markets/markets.toml:ro
@@ -27,12 +28,15 @@ services:
     environment:
       POSTGRES_USER: markets
       POSTGRES_DB: markets
-      POSTGRES_PASSWORD: ${MARKETS_DATABASE_PASSWORD:-markets}
+      # No default: the database is reachable from the Docker host on its bridge address.
+      POSTGRES_PASSWORD: ${MARKETS_DATABASE_PASSWORD:?set it in .env; see the README's Quick start}
       TIMESCALEDB_TELEMETRY: "off"
     volumes:
       - db:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U markets -d markets"]
+      # Over TCP: on the first start the image runs its init scripts on a temporary server that
+      # listens on the Unix socket only, and `migrate` connects over TCP.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U markets -d markets"]
       interval: 5s
       timeout: 5s
       retries: 30
