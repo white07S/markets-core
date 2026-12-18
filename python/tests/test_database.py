@@ -4,7 +4,9 @@ empty. Unset, they are skipped; set, a database that cannot be reached is a fail
 URL in CI cannot pass for a green run.
 """
 
+import json
 import os
+import sys
 import threading
 from datetime import date
 from pathlib import Path
@@ -14,7 +16,7 @@ import pytest
 from fixtures import POST_UK, PRE
 from psycopg.rows import dict_row
 
-from markets_core import migrate, queries
+from markets_core import migrate, queries, sizes
 from markets_core.feeds import BY_ID
 from markets_core.ingest import store
 
@@ -261,3 +263,66 @@ def test_open_and_close_follow_priced_trades_across_venues(conn):
 
 def oid(conn, name: str) -> int:
     return conn.execute("SELECT %s::regclass::oid AS n", [name]).fetchone()["n"]
+
+
+def test_sizes_without_data_has_no_daily_average_or_raw_estimate(conn):
+    report = sizes.report(conn)
+    for name in ("files", *migrate.RETAINED):
+        assert report[name]["days_held"] == 0 and report[name]["per_day"] is None
+    for name in ("quotes", "trades"):
+        assert report[name]["chunks"] == []
+        assert report[name]["sample_rows"] == 0 and report[name]["raw_share_estimate"] is None
+
+
+def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys):
+    conn.execute("CALL remove_columnstore_policy('quotes')")
+    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
+    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+    refresh(conn)
+    chunk = conn.execute("SELECT show_chunks('quotes')::text AS name").fetchone()["name"]
+    conn.execute("CALL convert_to_columnstore(%s::regclass)", [chunk])
+    # A gap between days must not count towards the average.
+    store(conn, BY_ID["lse-pre"], PRE_FILE.replace("01-05", "01-08"), PRE.replace("01-05", "01-08"))
+    # A long, poorly compressible value exercises TOAST on an ordinary table.
+    conn.execute(
+        "INSERT INTO instruments (isin, status, name)"
+        " SELECT 'ZZ0000000001', 'ok', string_agg(md5(i::text), '') FROM generate_series(1, 500) i"
+    )
+
+    monkeypatch.setenv("MARKETS_DATABASE_URL", URL)
+    monkeypatch.setattr(sys, "argv", ["markets-sizes", "--json"])
+    sizes.main()
+    report = json.loads(capsys.readouterr().out)
+    assert set(report) == {
+        "files",
+        "instruments",
+        "schema_version",
+        "aggregate_definitions",
+        *migrate.RETAINED,
+    }
+    assert report["instruments"]["toast_bytes"] > 0
+    quotes = report["quotes"]
+    first, last = quotes["chunks"]
+    assert quotes["compressed_chunks"] == quotes["uncompressed_chunks"] == 1
+    assert first["day"] == "2026-01-05" and first["compressed"]
+    assert last["day"] == "2026-01-08" and not last["compressed"]
+    for key in ("before_bytes", "after_bytes"):
+        assert quotes[key] == first[key] > 0
+        assert last[key] is None
+    for row in [*report.values(), first, last]:
+        assert row["total_bytes"] == row["table_bytes"] + row["index_bytes"] + row["toast_bytes"] > 0
+        assert row["index_bytes"] > 0 and row["toast_bytes"] >= 0
+    for name in ("files", *migrate.RETAINED):
+        row = report[name]
+        assert row["table_bytes"] > 0
+        assert row["days_held"] == (1 if name.startswith("trades") else 2)
+        assert row["per_day"]["total_bytes"] == row["total_bytes"] / row["days_held"]
+    assert quotes["sample_rows"] == 6 and report["trades"]["sample_rows"] == 5
+    for name in ("quotes", "trades"):
+        assert 0 < report[name]["raw_share_estimate"] < 1
+
+    monkeypatch.setattr(sys, "argv", ["markets-sizes"])
+    sizes.main()
+    text = capsys.readouterr().out
+    assert "quotes_1m" in text and "1 compressed  1 uncompressed" in text
+    assert "raw share estimate" in text and "2026-01-08" in text

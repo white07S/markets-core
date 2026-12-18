@@ -17,6 +17,7 @@ dependencies = [
 markets-migrate = "markets_core.migrate:main"
 markets-collect = "markets_core.collect:main"
 markets-api = "markets_core.api:main"
+markets-sizes = "markets_core.sizes:main"
 
 [dependency-groups]
 dev = [

@@ -59,6 +59,11 @@ keeps, oldest first, so the explorer fills as it goes. Original files land in `.
 (`MARKETS_ORIGINALS_DIR`). To work on the explorer with reloading, run `npm run dev` in `web/`
 and open <http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
 
+Run `uv run markets-sizes` in `python/` (add `--json` for scripts) for table and aggregate bytes,
+daily chunks and compression. Daily averages use retained UTC days in the source hypertable, or
+distinct file dates for `files`. The estimated `raw` share measures up to 1,000 logical rows per
+hypertable and excludes indexes and columnstore compression.
+
 **Upgrading.** Run `markets-migrate` after pulling a newer version. It refuses a database whose
 schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose
 definition (`sql/aggregates/`) changed, including those made by an earlier unversioned schema:
