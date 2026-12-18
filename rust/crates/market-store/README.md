@@ -63,3 +63,38 @@ From `rust/`, run `cargo test --locked -p market-store -- --nocapture` with
 database with administrative access. The suite rolls back its changes.
 An unset variable skips the database test. An empty value, a connection error
 or a migration failure fails it.
+
+## Resolve a feed row
+
+Install [the reference schema](../../../sql/reference_data.sql) and apply the store migration.
+The resolver login needs both `markets_ingest` and `ref_writer`. Supply the file version and
+the `ref.source_record` for the feed row. Use a READ COMMITTED transaction with deferred
+constraints. For example, given a connected client and a `market_core::resolution::Request` named
+`row`:
+
+```rust
+use market_core::resolution::IdentifierResolver;
+use market_store::resolver::RuleResolver;
+
+let mut tx = client.transaction()?;
+let decision = RuleResolver(&mut tx).resolve(&row)?;
+tx.commit()?;
+```
+
+A call uses a savepoint. Treat its answer as pending until commit has checked the reference
+guards. The caller supplies the trade day and the instant of reference knowledge. PostgreSQL
+dates the new decision. This is a writer for ingestion, not a way to rewrite past beliefs.
+A conflicting live link stays in place for explicit correction.
+
+The provisional key belongs to `ref.event_series`. For an ISIN and MIC the resolver also
+records the notation-specific `ref.series` key. The decision subject keeps both ids, file
+and line, the clocks and the matched ids. An admitted line must match the MIC or its
+operating MIC. Exact currencies take precedence. Only a documented feed convention can
+settle a currency or notation mismatch. A link covers the trade day alone. Repeated matches
+record a new row decision and reuse the day's link.
+
+Missing, contradictory and ambiguous rows go to `ingestion.unresolved_identifiers`.
+UPIs remain provisional because this reference schema has no UPI assignment rule.
+A model can supply a proposal. A conflicting proposal is recorded as held, and an
+agreeing proposal leaves a unique rule match to the rule. Ambiguity stays open for
+review. A later successful resolution marks the work item resolved.

@@ -136,3 +136,12 @@ impl fmt::Display for FeedId {
         f.write_str(&self.0)
     }
 }
+
+numeric_id!(
+    /// One immutable source record cited as evidence.
+    SourceRecordId
+);
+numeric_id!(
+    /// One recorded reference-data decision.
+    ResolutionId
+);

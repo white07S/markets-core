@@ -8,6 +8,9 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 - `GET /api/feeds/{feed}/day?day=YYYY-MM-DD` answers a whole day's summary, coverage and first
   page of instruments in one call and one database round trip; the explorer opens a day with it.
+- Rust feed rows can be resolved through `IdentifierResolver`. The PostgreSQL implementation
+  records the rule or held model proposal, evidence and alternatives, and queues unresolved
+  rows. A separate OpenFIGI adapter supplies names.
 
 ## [0.2.0] - 2026-12-18
 

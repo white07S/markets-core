@@ -1,25 +1,20 @@
 //! Exercise the real migration and its roles on the disposable TimescaleDB service.
 
-use std::{env, error::Error};
+mod common;
+
+use std::error::Error;
 
 use market_core::{EstimateRule, UtcNanos};
 use market_store::{MigrationError, migrate};
-use postgres::{Client, NoTls, Transaction, error::SqlState};
+use postgres::{Transaction, error::SqlState};
 
 type Result = std::result::Result<(), Box<dyn Error>>;
 
 #[test]
 fn timescaledb_migrations() -> Result {
-    let url = match env::var("MARKETS_TEST_DATABASE_URL") {
-        Ok(url) if !url.trim().is_empty() => url,
-        Ok(_) => return Err("MARKETS_TEST_DATABASE_URL is empty".into()),
-        Err(env::VarError::NotPresent) => {
-            eprintln!("Skipping TimescaleDB tests: MARKETS_TEST_DATABASE_URL is unset");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
+    let Some(mut client) = common::database()? else {
+        return Ok(());
     };
-    let mut client = Client::connect(&url, NoTls)?;
     let mut tx = client.transaction()?;
     migrate(&mut tx)?;
     layout(&mut tx)?;

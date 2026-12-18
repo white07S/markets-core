@@ -99,7 +99,21 @@ it travels on every event.
 | `EventError` | Why an event was refused. `KeyMismatch(part)`: for an instrument-keyed series, the event's instrument identifier, MIC of execution, or a price's unit differs from the key (a price must be in the key's currency). A book-keyed series states no instrument, MIC or currency, so those are checked against reference data instead. `LifecycleFlags`: a cancellation must carry `CANC` and not `AMND`, an amendment `AMND` and not `CANC`, a new report or a supplement neither. |
 | `OrderingKey` | The deterministic order: original timestamp (quotes: distribution time; trades: publication time, else execution time), then the source sequence (absent first), then file version and line. No two events of a stream tie. |
 
-## Not here
+## Resolution
 
-The identifier resolver (a port with recorded decisions) and parsing a feed's text into these
-types belong to other crates; a clock adapter belongs to whichever binary reads the time.
+`resolution::IdentifierResolver` takes a `Request` with the source row, its input evidence,
+the feed's key rule and identifiers, trade day and knowledge time. A complete key keeps its
+`SeriesId` even while held. If a key field is missing, the file version and line identify
+the work item. `Outcome::Linked` gives the event series, instrument and optional listing.
+`Outcome::Held` gives the work item. Errors mean the operation failed.
+
+Each `Decision` carries a reference to the recorded decision, its time, recorded method
+(rule, model or manual), evidence, basis, optional confidence in thousandths and alternatives.
+Publish it as a model decision whenever `models` is nonempty. The separate `NamingSource`
+port returns evidence only.
+
+To test another implementation, enable the `testing` feature on the `market-core`
+dev-dependency, load the fixture described in [contract.rs](src/resolution/contract.rs)
+and call `market_core::resolution::contract::run(&mut resolver)?`. The
+[store test](../market-store/tests/resolver.rs) shows the required facts and checks
+persistence separately. The Rust API is internal to the workspace.

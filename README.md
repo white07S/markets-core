@@ -351,8 +351,10 @@ against an existing PostgreSQL ([Without Docker](#without-docker)).
 The extension points planned in the design:
 
 - **Feed adapters** (`market-ingest`): discover files, fetch bytes, map a header to typed events.
-- **Identifier resolvers** (`market-core` port): map a source identifier (an ISIN, say) to a name
-  and listing, from any reference data service.
+- **Identifier resolvers** ([port and contract suite](rust/crates/market-core/README.md#resolution)):
+  resolve feed rows with recorded evidence. The [PostgreSQL adapter](rust/crates/market-store/README.md#resolve-a-feed-row)
+  links a unique match or queues the row for review. [OpenFIGI](rust/crates/market-ingest/README.md#instrument-names)
+  supplies names independently.
 - **Archive targets** (`market-query`): where verified releases live.
 
 Each will have a written contract and a test suite any implementation can run against itself.

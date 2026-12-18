@@ -14,3 +14,6 @@ postgres.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+market-core = { workspace = true, features = ["testing"] }

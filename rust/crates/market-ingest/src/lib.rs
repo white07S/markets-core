@@ -11,10 +11,12 @@
 mod adapter;
 mod dmd;
 mod layout;
+mod openfigi;
 mod parse;
 mod text;
 
 pub use adapter::{FeedAdapter, Listing};
 pub use dmd::{Dmd, DmdError, DmdFeed, FEEDS, HttpError, HttpGet, MinuteFile, dmd_feed};
 pub use layout::{Column, HeaderError, Kind};
+pub use openfigi::{OpenFigi, OpenFigiError};
 pub use parse::{Event, Feed, FileError, ParsedFile, Rejection, RowError, parse};

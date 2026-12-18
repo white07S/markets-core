@@ -87,3 +87,14 @@ by `python/tests/test_ingest_parity.py`). This parser is stricter, and says so p
 
 - Never trust a file's name for its content: the digest is the identity.
 - Tests use made-up files only; no rows from a licensed feed.
+
+## Instrument names
+
+`OpenFigi(post_json)` implements `market_core::resolution::NamingSource`.
+Call `lookup(&isin)` for one ISIN. Supply a function taking the URL and JSON bytes
+and returning `Result<Vec<u8>, HttpError>` for a successful response. The caller handles
+timeouts, rate limiting, the user agent and the optional key from `names.openfigi_key_env`.
+
+Keep the returned bytes and `ID_ISIN:<isin>` key as evidence, including for no match.
+A job failure, malformed answer or disagreement about the name returns an error.
+Exchange codes and tickers stay in the response. A name never selects a listing.

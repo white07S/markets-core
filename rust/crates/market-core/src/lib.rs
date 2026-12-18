@@ -11,6 +11,7 @@ mod decimal;
 mod event;
 mod ids;
 mod price;
+pub mod resolution;
 mod series;
 mod source;
 mod time;
@@ -25,7 +26,8 @@ pub use event::{
     TradeFlags,
 };
 pub use ids::{
-    BatchId, EntityId, FeedId, FileVersionId, IdError, InstrumentId, ListingId, MAX_FEED_ID_LEN, SeriesId,
+    BatchId, EntityId, FeedId, FileVersionId, IdError, InstrumentId, ListingId, MAX_FEED_ID_LEN,
+    ResolutionId, SeriesId, SourceRecordId,
 };
 pub use price::{
     MissingPrice, MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, Quantity, TradePrice,
