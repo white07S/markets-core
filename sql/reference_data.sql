@@ -10,8 +10,12 @@
 --   valid  daterange  when the fact was true in the world, [first day, day after the last);
 --   known  tstzrange  when this database believed it, [the decision's decided_at, superseded).
 --
--- History is append-only, and triggers enforce it (section "Guards" at the end; the checks
--- run at commit, so rows may be written in any order within a transaction):
+-- History is append-only, and triggers enforce it (section "Guards" at the end). The guards'
+-- checks run at commit, so the rows they relate may be written in any order within a
+-- transaction; foreign keys and overlap (exclusion) constraints are still checked per statement,
+-- so a row must follow the rows it references, and a closing must precede its replacement.
+-- Write in READ COMMITTED (the default) or SERIALIZABLE; REPEATABLE READ is refused, because a
+-- check could not see a concurrent writer's committed rows:
 --   decisions, their evidence and alternatives, source records and anchors are never updated
 --   or deleted; a correction is a new decision. A fact row is never deleted, and its only
 --   update closes its `known` range. Every decision has evidence by the end of its transaction.
@@ -24,6 +28,8 @@
 --   RD005  a model deciding what only a rule or a person may (a merge, a contradiction)
 --   RD006  a series link that contradicts the feed's key or reaches outside its listing
 --   RD007  a ticker or trading-line id outside its operating MIC for part of its range
+--   RD008  a decision whose basis omits a decision its facts rely on
+--   RD009  a write to `ref` under REPEATABLE READ
 
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE SCHEMA IF NOT EXISTS ref;
@@ -62,8 +68,12 @@ $$;
 -- Evidence: where a fact came from.
 -- ---------------------------------------------------------------------------------------------
 
+-- kind: `registry` (GLEIF, EDGAR, the MIC list, a numbering agency), `venue` (a venue's
+-- reference data and notices), `specification` (a feed's published documentation), `vendor`,
+-- `issuer`, `feed` (rows of a feed). A feed convention needs `venue` or `specification` evidence.
 CREATE TABLE IF NOT EXISTS ref.source (
     source text PRIMARY KEY CHECK (source ~ '^[a-z0-9][a-z0-9_.-]*$'),
+    kind   text NOT NULL CHECK (kind IN ('registry', 'venue', 'specification', 'vendor', 'issuer', 'feed')),
     name   text NOT NULL,
     url    text
 );
@@ -143,6 +153,16 @@ CREATE TABLE IF NOT EXISTS ref.resolution_alternative (
     rejected_because text     NOT NULL CHECK (rejected_because <> ''),
     PRIMARY KEY (resolution_id, ordinal)
 );
+
+-- The decisions whose facts a decision relied on: what it is derived from. A decision derived,
+-- directly or not, from a model's is published as a model's (ref.published_method).
+CREATE TABLE IF NOT EXISTS ref.resolution_basis (
+    resolution_id bigint NOT NULL REFERENCES ref.resolution,
+    basis_id      bigint NOT NULL REFERENCES ref.resolution,
+    PRIMARY KEY (resolution_id, basis_id),
+    CHECK (basis_id <> resolution_id)
+);
+CREATE INDEX IF NOT EXISTS resolution_basis_basis ON ref.resolution_basis (basis_id);
 
 -- ---------------------------------------------------------------------------------------------
 -- Legal entities.
@@ -480,6 +500,45 @@ CREATE TABLE IF NOT EXISTS ref.feed_convention (
 -- role that owns nothing in `ref`.
 -- ---------------------------------------------------------------------------------------------
 
+-- How a decision is published: `model` when it, or any decision it derives from through its
+-- basis, was a model's; otherwise its own method. Never `rule` for anything a model fed.
+CREATE OR REPLACE FUNCTION ref.published_method(p_resolution_id bigint) RETURNS text
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE derived AS (                  -- UNION: ends even on a cycle
+        SELECT p_resolution_id AS id
+        UNION
+        SELECT b.basis_id FROM ref.resolution_basis b JOIN derived d ON b.resolution_id = d.id)
+    SELECT CASE WHEN EXISTS (SELECT 1 FROM derived d JOIN ref.resolution r ON r.resolution_id = d.id
+                              WHERE r.method = 'model')
+                THEN 'model'
+                ELSE (SELECT method FROM ref.resolution WHERE resolution_id = p_resolution_id) END
+$$;
+
+-- The model decisions a decision derives from, itself included.
+CREATE OR REPLACE FUNCTION ref.model_basis(p_resolution_id bigint) RETURNS bigint[]
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE derived AS (
+        SELECT p_resolution_id AS id
+        UNION
+        SELECT b.basis_id FROM ref.resolution_basis b JOIN derived d ON b.resolution_id = d.id)
+    SELECT array_agg(d.id ORDER BY d.id) FROM derived d JOIN ref.resolution r ON r.resolution_id = d.id
+     WHERE r.method = 'model'
+$$;
+
+-- Serialises the checks over one listing or one ISIN across transactions: the lock is held to
+-- the end of the transaction, so a concurrent writer's check waits and then, in READ COMMITTED,
+-- reads what this one committed. REPEATABLE READ would read a snapshot from before the wait.
+CREATE OR REPLACE FUNCTION ref.lock_for_check(p_key text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_setting('transaction_isolation') = 'repeatable read' THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD009',
+            MESSAGE = 'writes to ref need READ COMMITTED or SERIALIZABLE, not REPEATABLE READ';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_key, 0));
+END
+$$;
+
 CREATE OR REPLACE FUNCTION ref.forbid_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -567,8 +626,8 @@ BEGIN
 END
 $$;
 
--- At commit: evidence and alternatives belong to their decision's transaction, and evidence was
--- retrieved no later than the decision.
+-- At commit: evidence, alternatives and basis belong to their decision's transaction; evidence
+-- was retrieved, and a basis decided, no later than the decision.
 CREATE OR REPLACE FUNCTION ref.check_decision_part() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE r record;
@@ -582,6 +641,11 @@ BEGIN
         IF (SELECT retrieved_at FROM ref.source_record WHERE source_record_id = NEW.source_record_id) > r.decided_at THEN
             RAISE EXCEPTION USING ERRCODE = 'RD002',
                 MESSAGE = format('source record %s was retrieved after decision %s', NEW.source_record_id, NEW.resolution_id);
+        END IF;
+    ELSIF TG_TABLE_NAME = 'resolution_basis' THEN
+        IF (SELECT decided_at FROM ref.resolution WHERE resolution_id = NEW.basis_id) > r.decided_at THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD002',
+                MESSAGE = format('decision %s relies on %s, decided after it', NEW.resolution_id, NEW.basis_id);
         END IF;
     END IF;
     RETURN NULL;
@@ -599,6 +663,10 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = 'RD002',
             MESSAGE = format('ref.%s: known %s must start at decision %s''s decided_at %s',
                              TG_TABLE_NAME, NEW.known, NEW.resolution_id, decided);
+    END IF;
+    IF upper_inc(NEW.known) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD002',
+            MESSAGE = format('ref.%s: known %s must exclude its end', TG_TABLE_NAME, NEW.known);
     END IF;
     IF NOT upper_inf(NEW.known) AND NOT EXISTS (
             SELECT 1 FROM ref.resolution s
@@ -659,17 +727,21 @@ $$;
 CREATE OR REPLACE FUNCTION ref.check_series_link() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE s ref.series; l ref.listing; how text; t_at timestamptz := lower(NEW.known); cls text;
+        relied bigint[]; missing bigint[];
 BEGIN
-    IF TG_OP = 'UPDATE' THEN RETURN NULL; END IF;   -- a closing; the listing fit covers it
+    IF TG_OP = 'UPDATE' THEN RETURN NULL; END IF;   -- a closing; the fit checks cover it
     SELECT * INTO s FROM ref.series WHERE series_id = NEW.series_id;
-    SELECT r.method INTO how FROM ref.resolution r WHERE r.resolution_id = NEW.resolution_id;
+    how := ref.published_method(NEW.resolution_id);
     SELECT class INTO cls FROM ref.instrument WHERE instrument_id = NEW.instrument_id;
-    IF NOT EXISTS (SELECT 1 FROM ref.identifier i
-                    WHERE i.scheme = 'isin' AND i.value = s.isin AND i.instrument_id = NEW.instrument_id
-                      AND i.valid @> NEW.valid AND i.known @> t_at) THEN
-        RAISE EXCEPTION USING ERRCODE = 'RD006',
-            MESSAGE = format('series %s: instrument %s does not hold ISIN %s over %s',
-                             s.series_id, NEW.instrument_id, s.isin, NEW.valid);
+    -- What the link relies on, as known when decided: the ISIN's assignments (ref.check_isin_fit
+    -- checks that they cover the link), the listing, its periods, the conventions applied below.
+    SELECT array_agg(DISTINCT i.resolution_id) INTO relied FROM ref.identifier i
+     WHERE i.scheme = 'isin' AND i.value = s.isin AND i.instrument_id = NEW.instrument_id
+       AND i.valid && NEW.valid AND i.known @> t_at;
+    IF NEW.listing_id IS NOT NULL THEN
+        relied := relied || (SELECT resolution_id FROM ref.listing WHERE listing_id = NEW.listing_id)
+                         || (SELECT array_agg(DISTINCT p.resolution_id) FROM ref.listing_period p
+                              WHERE p.listing_id = NEW.listing_id AND p.valid && NEW.valid AND p.known @> t_at);
     END IF;
     IF s.mic IN ('XOFF', 'XXXX') THEN
         IF NEW.listing_id IS NOT NULL THEN
@@ -687,24 +759,42 @@ BEGIN
                 MESSAGE = format('series %s: listing %s is not on %s, nor under it throughout %s',
                                  s.series_id, l.listing_id, s.mic, NEW.valid);
         END IF;
-        IF s.currency IS NOT NULL AND s.currency <> l.quote_currency AND NOT (how = 'rule' AND EXISTS (
-                SELECT 1 FROM ref.feed_convention c
-                 WHERE c.feed = s.feed AND c.field = 'currency' AND c.reported = s.currency
-                   AND c.means = l.quote_currency AND c.valid @> NEW.valid AND c.known @> t_at)) THEN
-            RAISE EXCEPTION USING ERRCODE = 'RD005',
-                MESSAGE = format('series %s: currency %s against a %s line needs a rule and a recorded feed convention',
-                                 s.series_id, s.currency, l.quote_currency);
+        IF s.currency IS NOT NULL AND s.currency <> l.quote_currency THEN
+            relied := relied || (SELECT array_agg(c.resolution_id) FROM ref.feed_convention c
+                                  WHERE c.feed = s.feed AND c.field = 'currency' AND c.reported = s.currency
+                                    AND c.means = l.quote_currency AND c.valid @> NEW.valid AND c.known @> t_at);
+            IF how <> 'rule' OR NOT EXISTS (
+                    SELECT 1 FROM ref.feed_convention c
+                     WHERE c.feed = s.feed AND c.field = 'currency' AND c.reported = s.currency
+                       AND c.means = l.quote_currency AND c.valid @> NEW.valid AND c.known @> t_at) THEN
+                RAISE EXCEPTION USING ERRCODE = 'RD005',
+                    MESSAGE = format('series %s: currency %s against a %s line needs a rule, not derived from a model, under a recorded feed convention',
+                                     s.series_id, s.currency, l.quote_currency);
+            END IF;
         END IF;
     END IF;
     IF s.notation IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM ref.notation_class nc WHERE nc.notation = s.notation AND nc.class = cls)
-       AND NOT (how = 'rule' AND EXISTS (
+       AND NOT EXISTS (SELECT 1 FROM ref.notation_class nc WHERE nc.notation = s.notation AND nc.class = cls) THEN
+        relied := relied || (SELECT array_agg(c.resolution_id) FROM ref.feed_convention c
+                              WHERE c.feed = s.feed AND c.field = 'notation' AND c.reported = s.notation
+                                AND c.means = cls AND c.valid @> NEW.valid AND c.known @> t_at);
+        IF how <> 'rule' OR NOT EXISTS (
                 SELECT 1 FROM ref.feed_convention c
                  WHERE c.feed = s.feed AND c.field = 'notation' AND c.reported = s.notation
-                   AND c.means = cls AND c.valid @> NEW.valid AND c.known @> t_at)) THEN
-        RAISE EXCEPTION USING ERRCODE = 'RD005',
-            MESSAGE = format('series %s: notation %s does not fit class %s; needs a rule and a recorded feed convention',
-                             s.series_id, s.notation, cls);
+                   AND c.means = cls AND c.valid @> NEW.valid AND c.known @> t_at) THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD005',
+                MESSAGE = format('series %s: notation %s does not fit class %s; needs a rule, not derived from a model, under a recorded feed convention',
+                                 s.series_id, s.notation, cls);
+        END IF;
+    END IF;
+    -- The link's decision names all of it as its basis, so what it derives from is on record.
+    SELECT array_agg(x) INTO missing FROM unnest(relied) AS x
+     WHERE x IS NOT NULL AND x <> NEW.resolution_id
+       AND NOT EXISTS (SELECT 1 FROM ref.resolution_basis b WHERE b.resolution_id = NEW.resolution_id AND b.basis_id = x);
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD008',
+            MESSAGE = format('series %s: decision %s must name decisions %s as its basis',
+                             s.series_id, NEW.resolution_id, missing);
     END IF;
     RETURN NULL;
 END
@@ -718,6 +808,7 @@ LANGUAGE plpgsql AS $$
 DECLARE t timestamptz; bad bigint;
 BEGIN
     IF NEW.listing_id IS NULL THEN RETURN NULL; END IF;
+    PERFORM ref.lock_for_check('ref.listing:' || NEW.listing_id);
     FOR t IN SELECT b FROM (
                  SELECT lower(known) AS b FROM ref.series_link WHERE listing_id = NEW.listing_id
                  UNION SELECT upper(known) FROM ref.series_link WHERE listing_id = NEW.listing_id
@@ -739,13 +830,68 @@ BEGIN
 END
 $$;
 
+-- At commit: at every moment the database's belief changed, each link of a series keyed by an
+-- ISIN went to an instrument the database then held to have that ISIN over the link's whole range.
+-- Correcting an ISIN's assignment without re-deciding the links over it is refused.
+CREATE OR REPLACE FUNCTION ref.check_isin_fit() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE v text; t timestamptz; bad bigint;
+BEGIN
+    IF TG_TABLE_NAME = 'identifier' THEN
+        IF NEW.scheme <> 'isin' THEN RETURN NULL; END IF;
+        v := NEW.value;
+    ELSE
+        SELECT isin INTO v FROM ref.series WHERE series_id = NEW.series_id;
+    END IF;
+    PERFORM ref.lock_for_check('ref.isin:' || v);
+    FOR t IN SELECT b FROM (
+                 SELECT lower(known) AS b FROM ref.identifier WHERE scheme = 'isin' AND value = v
+                 UNION SELECT upper(known) FROM ref.identifier WHERE scheme = 'isin' AND value = v
+                 UNION SELECT lower(sl.known) FROM ref.series_link sl JOIN ref.series s USING (series_id) WHERE s.isin = v
+                 UNION SELECT upper(sl.known) FROM ref.series_link sl JOIN ref.series s USING (series_id) WHERE s.isin = v) x
+             WHERE b IS NOT NULL LOOP
+        SELECT sl.series_id INTO bad FROM ref.series_link sl JOIN ref.series s USING (series_id)
+         WHERE s.isin = v AND sl.known @> t
+           AND NOT coalesce((SELECT range_agg(i.valid) @> sl.valid FROM ref.identifier i
+                              WHERE i.scheme = 'isin' AND i.value = v AND i.instrument_id = sl.instrument_id
+                                AND i.known @> t), false)
+         LIMIT 1;
+        IF bad IS NOT NULL THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD006',
+                MESSAGE = format('as known at %s, series %s is linked to an instrument that does not hold ISIN %s over the link',
+                                 t, bad, v);
+        END IF;
+    END LOOP;
+    RETURN NULL;
+END
+$$;
+
+-- At commit: a feed convention comes from a rule or a person, never from a model, directly or
+-- through its basis, and cites a venue's or a specification's record as evidence.
+CREATE OR REPLACE FUNCTION ref.check_convention() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF ref.published_method(NEW.resolution_id) = 'model' THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = format('feed convention of decision %s derives from a model', NEW.resolution_id);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM ref.resolution_evidence e
+                     JOIN ref.source_record sr USING (source_record_id) JOIN ref.source so USING (source)
+                    WHERE e.resolution_id = NEW.resolution_id AND so.kind IN ('venue', 'specification')) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = format('feed convention of decision %s cites no venue or specification record', NEW.resolution_id);
+    END IF;
+    RETURN NULL;
+END
+$$;
+
 -- Wiring. BEFORE triggers fire in name order; constraint triggers are deferred to commit.
 DO $$
 DECLARE t text;
 BEGIN
     -- Append-only history and anchors.
     FOREACH t IN ARRAY ARRAY['source_record', 'resolution', 'resolution_evidence', 'resolution_alternative',
-                             'legal_entity', 'instrument', 'venue', 'listing', 'series'] LOOP
+                             'resolution_basis', 'legal_entity', 'instrument', 'venue', 'listing', 'series'] LOOP
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_append_only BEFORE UPDATE OR DELETE ON ref.%I
                         FOR EACH ROW EXECUTE FUNCTION ref.forbid_change()', t);
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_truncate BEFORE TRUNCATE ON ref.%I
@@ -770,10 +916,12 @@ BEGIN
     -- The other checks, each deferred.
     FOREACH t IN ARRAY ARRAY[
             'resolution:INSERT:check_resolution', 'resolution_evidence:INSERT:check_decision_part',
-            'resolution_alternative:INSERT:check_decision_part', 'instrument_succession:INSERT:check_merge',
+            'resolution_alternative:INSERT:check_decision_part', 'resolution_basis:INSERT:check_decision_part',
+            'instrument_succession:INSERT:check_merge',
             'entity_relationship:INSERT:check_merge', 'identifier:INSERT:check_identifier_scope',
             'series_link:INSERT:check_series_link', 'series_link:INSERT OR UPDATE:check_listing_fit',
-            'listing_period:INSERT OR UPDATE:check_listing_fit'] LOOP
+            'listing_period:INSERT OR UPDATE:check_listing_fit', 'identifier:INSERT OR UPDATE:check_isin_fit',
+            'series_link:INSERT OR UPDATE:check_isin_fit', 'feed_convention:INSERT:check_convention'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS %I ON ref.%I', 'g90_' || split_part(t, ':', 3), split_part(t, ':', 1));
         EXECUTE format('CREATE CONSTRAINT TRIGGER %I AFTER %s ON ref.%I DEFERRABLE INITIALLY DEFERRED
                         FOR EACH ROW EXECUTE FUNCTION ref.%I()', 'g90_' || split_part(t, ':', 3),
@@ -805,7 +953,10 @@ CREATE OR REPLACE FUNCTION ref.listings_as_of(on_date date, known_at timestamptz
 RETURNS TABLE (listing_id bigint, instrument_id bigint, instrument_name text, isin text,
                mic text, operating_mic text, quote_currency text, ticker text, listed daterange)
 LANGUAGE sql STABLE AS $$
-    SELECT l.listing_id, l.instrument_id, d.name, isin.value, v.mic, coalesce(op.mic, v.mic),
+    -- An operating venue is its own operating MIC; a segment's comes only from its details, and is
+    -- NULL when none are known for that day.
+    SELECT l.listing_id, l.instrument_id, d.name, isin.value, v.mic,
+           CASE WHEN v.mic_type = 'OPRT' THEN v.mic ELSE op.mic END,
            l.quote_currency, tk.value, p.valid
     FROM ref.listing l
     JOIN ref.listing_period p ON p.listing_id = l.listing_id
@@ -822,14 +973,15 @@ LANGUAGE sql STABLE AS $$
                                AND tk.valid @> on_date AND tk.known @> known_at
 $$;
 
--- What each series was, and by which decision.
+-- What each series was, and by which decision; `method` is the published one.
 CREATE OR REPLACE FUNCTION ref.series_as_of(on_date date, known_at timestamptz)
 RETURNS TABLE (series_id bigint, feed text, isin text, mic text, currency text, notation text,
                instrument_id bigint, listing_id bigint, resolution_id bigint, method text,
                confidence numeric, decided_at timestamptz)
 LANGUAGE sql STABLE AS $$
     SELECT s.series_id, s.feed, s.isin, s.mic, s.currency, s.notation,
-           sl.instrument_id, sl.listing_id, r.resolution_id, r.method, r.confidence, r.decided_at
+           sl.instrument_id, sl.listing_id, r.resolution_id, ref.published_method(r.resolution_id),
+           r.confidence, r.decided_at
     FROM ref.series s
     JOIN ref.series_link sl ON sl.series_id = s.series_id
                            AND sl.valid @> on_date AND sl.known @> known_at
@@ -839,7 +991,14 @@ $$;
 -- Why: one decision with its evidence and the alternatives it rejected, as one JSON document.
 CREATE OR REPLACE FUNCTION ref.why(p_resolution_id bigint) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
+    -- `method` is the published method; `recorded_method` what the decision itself was, and
+    -- `derived_from_models` the model decisions it derives from, when they differ.
     SELECT jsonb_strip_nulls(to_jsonb(r) - 'recorded_xact') || jsonb_build_object(
+        'method', ref.published_method(r.resolution_id),
+        'recorded_method', r.method,
+        'derived_from_models', coalesce(to_jsonb(ref.model_basis(r.resolution_id)), '[]'::jsonb),
+        'basis', coalesce((SELECT jsonb_agg(b.basis_id ORDER BY b.basis_id) FROM ref.resolution_basis b
+                            WHERE b.resolution_id = r.resolution_id), '[]'::jsonb),
         'evidence', coalesce((
             SELECT jsonb_agg(jsonb_build_object('source', sr.source, 'record', sr.record_key,
                                                 'retrieved_at', sr.retrieved_at, 'role', e.role)
