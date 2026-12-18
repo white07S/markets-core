@@ -23,8 +23,9 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 - The reference-data model (`docs/REFERENCE_DATA.md`): legal entities, instruments, venues,
   listings and series with dated identifiers, two clocks and a resolution record for every link;
-  its tables in `sql/reference_data.sql` (schema `ref`, PostgreSQL 17), worked rows and as-of
-  tests run in CI.
+  its tables in `sql/reference_data.sql` (schema `ref`, PostgreSQL 17), with database guards for
+  append-only history, evidence, decision times, series links that agree with the feed's key, and
+  what a model may not decide; worked rows and as-of tests run in CI.
 
 - The working prototype: a Python package (`python/`, `markets_core`) with the collector
   (`markets-collect`) for the eight LSEG DMD feeds, the HTTP API that also serves the explorer

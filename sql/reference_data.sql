@@ -8,9 +8,21 @@
 --
 -- Two clocks on every fact (see "Effective and observed dates" in the design):
 --   valid  daterange  when the fact was true in the world, [first day, day after the last);
---   known  tstzrange  when this database believed it, [recorded, superseded).
--- A fact is never deleted or edited in place. To correct it, close its `known` range and insert
--- the corrected row, citing the new decision.
+--   known  tstzrange  when this database believed it, [the decision's decided_at, superseded).
+--
+-- History is append-only, and triggers enforce it (section "Guards" at the end):
+--   decisions, their evidence and alternatives, source records and anchors are never updated
+--   or deleted; a correction is a new decision. A fact row is never deleted, and its only
+--   update closes its `known` range. Every decision has evidence by the end of its transaction.
+--
+-- Errors raised by the guards, by SQLSTATE:
+--   RD001  an update or delete of append-only history
+--   RD002  a time that contradicts its decision (known, evidence retrieval, supersedes)
+--   RD003  a decision without evidence at commit
+--   RD004  evidence or alternatives added after their decision's transaction
+--   RD005  a model deciding what only a rule or a person may (a merge, a contradiction)
+--   RD006  a series link that contradicts the feed's key
+--   RD007  a ticker or trading-line id outside its operating MIC
 
 CREATE EXTENSION IF NOT EXISTS btree_gist;
 CREATE SCHEMA IF NOT EXISTS ref;
@@ -68,8 +80,8 @@ CREATE TABLE IF NOT EXISTS ref.source_record (
 );
 
 -- ---------------------------------------------------------------------------------------------
--- The resolution record: how each link was decided. Immutable once written; a later decision
--- names the one it supersedes.
+-- The resolution record: how each link was decided. Append-only; a later decision names the
+-- one it supersedes.
 -- ---------------------------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS ref.resolution (
@@ -87,10 +99,16 @@ CREATE TABLE IF NOT EXISTS ref.resolution (
     raw_output      text,
     decided_by      text,                          -- who, for a manual decision
     outcome         text        NOT NULL CHECK (outcome IN ('linked', 'held', 'rejected')),
+    -- Why a decision was held. `contradiction`: a source, an identifier or a field of the feed
+    -- speaks against every candidate; only a rule (or, for identifiers, a person) settles it.
+    held_because    text        CHECK (held_because IN ('no_candidate', 'ambiguous', 'contradiction')),
     confidence      numeric(4, 3) CHECK (confidence BETWEEN 0 AND 1),
     reason          text,
     supersedes      bigint      REFERENCES ref.resolution,
     decided_at      timestamptz NOT NULL,
+    -- Set by the database when the row is written (guard ref.resolution_before_insert).
+    recorded_at     timestamptz NOT NULL,
+    recorded_xact   xid8        NOT NULL,
     UNIQUE (resolution_id, outcome),
     CHECK (method <> 'rule' OR (rule_name IS NOT NULL AND rule_version IS NOT NULL)),
     CHECK (method <> 'model' OR (model_id IS NOT NULL AND program_version IS NOT NULL
@@ -99,7 +117,9 @@ CREATE TABLE IF NOT EXISTS ref.resolution (
     -- A model's decision is never presented as a rule's, nor a rule's as a model's.
     CHECK (method = 'rule' OR (rule_name IS NULL AND rule_version IS NULL)),
     CHECK (method = 'model' OR (model_id IS NULL AND raw_output IS NULL)),
-    CHECK (supersedes IS DISTINCT FROM resolution_id)
+    CHECK ((outcome = 'held') = (held_because IS NOT NULL)),
+    CHECK (supersedes IS DISTINCT FROM resolution_id),
+    CHECK (decided_at <= recorded_at)
 );
 CREATE INDEX IF NOT EXISTS resolution_supersedes ON ref.resolution (supersedes);
 
@@ -134,13 +154,14 @@ CREATE TABLE IF NOT EXISTS ref.legal_entity (
 
 -- Every fact table below ends with the same five columns: valid, known, resolution_id, outcome
 -- and the foreign key on (resolution_id, outcome), which admits only a decision that linked.
+-- `known` left out is set to [decided_at, ); given, it must start at decided_at.
 CREATE TABLE IF NOT EXISTS ref.entity_detail (
     entity_id     bigint    NOT NULL REFERENCES ref.legal_entity,
     legal_name    text      NOT NULL CHECK (legal_name <> ''),
     jurisdiction  text      CHECK (jurisdiction ~ '^[A-Z]{2}(-[A-Z0-9]{1,3})?$'),
     entity_status text      CHECK (entity_status IN ('active', 'inactive')),
     valid         daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known         tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known         tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id bigint    NOT NULL,
     outcome       text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -156,7 +177,7 @@ CREATE TABLE IF NOT EXISTS ref.entity_relationship (
                           'fund_managed_by', 'subfund_of', 'succeeded_by')),
     related_entity_id bigint    NOT NULL REFERENCES ref.legal_entity,
     valid             daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known             tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known             tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id     bigint    NOT NULL,
     outcome           text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -182,6 +203,18 @@ INSERT INTO ref.instrument_class (class, description) VALUES
     ('other',       'Anything else with its own identity, until it gets a class of its own.')
 ON CONFLICT (class) DO NOTHING;
 
+-- Which price notations (MiFID II RTS 1/2 codes) fit which instrument class. A feed row whose
+-- notation does not fit its instrument is a contradiction that only a rule settles.
+CREATE TABLE IF NOT EXISTS ref.notation_class (
+    notation text NOT NULL CHECK (notation ~ '^[A-Z]{4}$'),
+    class    text NOT NULL REFERENCES ref.instrument_class,
+    PRIMARY KEY (notation, class)
+);
+INSERT INTO ref.notation_class (notation, class) VALUES
+    ('MONE', 'share_class'), ('MONE', 'fund_unit'), ('MONE', 'debt'),
+    ('PERC', 'debt'), ('YIEL', 'debt'), ('BAPO', 'debt')
+ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS ref.instrument (
     instrument_id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
     class         text        NOT NULL REFERENCES ref.instrument_class,
@@ -193,7 +226,7 @@ CREATE TABLE IF NOT EXISTS ref.instrument_detail (
     instrument_id bigint    NOT NULL REFERENCES ref.instrument,
     name          text      NOT NULL CHECK (name <> ''),
     valid         daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known         tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known         tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id bigint    NOT NULL,
     outcome       text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -215,7 +248,7 @@ CREATE TABLE IF NOT EXISTS ref.instrument_party (
     role          text      NOT NULL REFERENCES ref.party_role,
     entity_id     bigint    NOT NULL REFERENCES ref.legal_entity,
     valid         daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known         tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known         tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id bigint    NOT NULL,
     outcome       text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -226,7 +259,7 @@ CREATE INDEX IF NOT EXISTS instrument_party_entity ON ref.instrument_party (enti
 
 -- The instrument that replaced another: a new ISIN after an amalgamation, a reverse split, a
 -- conversion; or `duplicate` when two records turn out to be one instrument (the predecessor is
--- the duplicate). Both instruments keep their ids.
+-- the duplicate). Both instruments keep their ids. A `duplicate` is a merge: never a model's.
 CREATE TABLE IF NOT EXISTS ref.instrument_succession (
     predecessor_id bigint    NOT NULL REFERENCES ref.instrument,
     successor_id   bigint    NOT NULL REFERENCES ref.instrument,
@@ -234,7 +267,7 @@ CREATE TABLE IF NOT EXISTS ref.instrument_succession (
                        'merger_by_amalgamation', 'reverse_split', 'conversion', 'exchange',
                        'change_of_domicile', 'duplicate', 'other')),
     effective_on   date      NOT NULL,
-    known          tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known          tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id  bigint    NOT NULL,
     outcome        text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -266,7 +299,7 @@ CREATE TABLE IF NOT EXISTS ref.venue_detail (
     market_category    text      CHECK (market_category ~ '^[A-Z]{4}$'),
     operator_entity_id bigint    REFERENCES ref.legal_entity,
     valid              daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known              tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known              tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id      bigint    NOT NULL,
     outcome            text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -301,7 +334,7 @@ CREATE TABLE IF NOT EXISTS ref.listing_period (
     listing_id    bigint    NOT NULL REFERENCES ref.listing,
     valid         daterange NOT NULL CHECK (NOT isempty(valid)),
     end_reason    text      CHECK (end_reason IN ('delisted', 'moved', 'merged', 'matured', 'other')),
-    known         tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known         tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id bigint    NOT NULL,
     outcome       text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -325,8 +358,8 @@ INSERT INTO ref.identifier_scheme (scheme, object_kind, authority, description) 
     ('lei',        'legal_entity', 'ISO 17442, GLEIF',  'Legal Entity Identifier, 20 characters with check digits.'),
     ('cik',        'legal_entity', 'SEC EDGAR',         'Central Index Key of an SEC filer, 10 digits with leading zeros.'),
     ('isin',       'instrument',   'ISO 6166, ANNA',    'International Securities Identification Number, 12 characters with a check digit.'),
-    ('ticker',     'listing',      'the venue',         'Local ticker; scope is the operating MIC; reusable after the line ends.'),
-    ('venue_line', 'listing',      'the venue',         'The venue''s own trading-line id; scope is the MIC that assigned it.'),
+    ('ticker',     'listing',      'the venue',         'Local ticker; scope is the operating MIC; one per listing at a time; reusable after the line ends.'),
+    ('venue_line', 'listing',      'the venue',         'The venue''s own trading-line id; scope is the operating MIC; one per listing at a time.'),
     ('openfigi.figi', 'listing',   'OpenFIGI',          'Exchange-level FIGI as returned by the OpenFIGI mapping API.'),
     ('openfigi.ticker', 'listing', 'OpenFIGI',          'OpenFIGI''s ticker; scope is OpenFIGI''s exchange code, which is not a MIC.'),
     ('openfigi.share_class_figi', 'instrument', 'OpenFIGI', 'Share-class-level FIGI as returned by the OpenFIGI mapping API.')
@@ -345,15 +378,15 @@ CREATE TABLE IF NOT EXISTS ref.identifier (
                            WHEN instrument_id IS NOT NULL THEN 'instrument'
                            ELSE 'listing' END) STORED,
     valid         daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known         tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known         tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id bigint    NOT NULL,
     outcome       text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
     -- The scheme belongs to the object's level: no ISIN on an entity, no LEI on a listing.
     FOREIGN KEY (scheme, object_kind) REFERENCES ref.identifier_scheme (scheme, object_kind),
     CHECK (num_nonnulls(entity_id, instrument_id, listing_id) = 1),
-    -- Stored as text, exactly as allocated: leading zeros kept, no padding, never empty.
-    CHECK (value <> '' AND value = btrim(value)),
+    -- Stored as text, exactly as allocated: leading zeros kept, no padding, never blank.
+    CHECK (value ~ '^[^[:space:]](.*[^[:space:]])?$'),
     CHECK (CASE scheme
                WHEN 'lei'    THEN scope = '' AND ref.lei_is_valid(value)
                WHEN 'isin'   THEN scope = '' AND ref.isin_is_valid(value)
@@ -363,10 +396,10 @@ CREATE TABLE IF NOT EXISTS ref.identifier (
                ELSE true END),
     -- One value names one object at a time, in both clocks.
     EXCLUDE USING gist (scheme WITH =, scope WITH =, value WITH =, valid WITH &&, known WITH &&),
-    -- An object holds at most one LEI, one CIK and one ISIN at a time.
+    -- An object holds at most one LEI, CIK, ISIN, ticker and trading-line id at a time.
     EXCLUDE USING gist (scheme WITH =, (coalesce(entity_id, instrument_id, listing_id)) WITH =,
                         valid WITH &&, known WITH &&)
-        WHERE (scheme IN ('lei', 'cik', 'isin'))
+        WHERE (scheme IN ('lei', 'cik', 'isin', 'ticker', 'venue_line'))
 );
 CREATE INDEX IF NOT EXISTS identifier_value ON ref.identifier (scheme, scope, value);
 CREATE INDEX IF NOT EXISTS identifier_entity ON ref.identifier (entity_id) WHERE entity_id IS NOT NULL;
@@ -380,26 +413,27 @@ CREATE INDEX IF NOT EXISTS identifier_listing ON ref.identifier (listing_id) WHE
 
 -- A field the feed does not carry (pre-trade files without a currency, say) is NULL, and NULLs
 -- compare equal here: they mean "the feed has no such field", not "unknown". A row without an
--- ISIN gets no series at all; it waits as an unresolved row.
+-- ISIN, or with a blank one, gets no series at all; it waits as an unresolved row.
 CREATE TABLE IF NOT EXISTS ref.series (
     series_id     bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-    feed          text        NOT NULL CHECK (feed <> ''),
-    isin          text        NOT NULL CHECK (isin <> ''),
-    mic           text        CHECK (mic <> ''),
-    currency      text        CHECK (currency <> ''),
-    notation      text        CHECK (notation <> ''),
+    feed          text        NOT NULL CHECK (feed ~ '^[^[:space:]]+$'),
+    isin          text        NOT NULL CHECK (isin ~ '^[^[:space:]]+$'),
+    mic           text        CHECK (mic ~ '^[^[:space:]]+$'),
+    currency      text        CHECK (currency ~ '^[^[:space:]]+$'),
+    notation      text        CHECK (notation ~ '^[^[:space:]]+$'),
     first_seen_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE NULLS NOT DISTINCT (feed, isin, mic, currency, notation)
 );
 
 -- What a series is: always an instrument, and a listing when it trades on a listed line. A
 -- series of off-venue reports (MIC XOFF) or of an unlisted instrument (XXXX) has no listing.
+-- The guard ref.check_series_link holds every link to the feed's key.
 CREATE TABLE IF NOT EXISTS ref.series_link (
     series_id     bigint    NOT NULL REFERENCES ref.series,
     instrument_id bigint    NOT NULL REFERENCES ref.instrument,
     listing_id    bigint,
     valid         daterange NOT NULL DEFAULT '(,)' CHECK (NOT isempty(valid)),
-    known         tstzrange NOT NULL DEFAULT tstzrange(now(), NULL) CHECK (NOT isempty(known)),
+    known         tstzrange NOT NULL CHECK (NOT isempty(known)),
     resolution_id bigint    NOT NULL,
     outcome       text      NOT NULL DEFAULT 'linked' CHECK (outcome = 'linked'),
     FOREIGN KEY (resolution_id, outcome) REFERENCES ref.resolution (resolution_id, outcome),
@@ -409,6 +443,256 @@ CREATE TABLE IF NOT EXISTS ref.series_link (
 );
 CREATE INDEX IF NOT EXISTS series_link_listing ON ref.series_link (listing_id);
 CREATE INDEX IF NOT EXISTS series_link_resolution ON ref.series_link (resolution_id);
+
+-- ---------------------------------------------------------------------------------------------
+-- Guards: append-only history, decision times, evidence, and the rules a model cannot break.
+-- They hold for every writer except one that can disable triggers (a superuser or the tables'
+-- owner); run loaders and services as a role that owns nothing in `ref`.
+-- ---------------------------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION ref.forbid_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION USING ERRCODE = 'RD001',
+        MESSAGE = format('ref.%s is append-only: %s refused; record a new decision instead',
+                         TG_TABLE_NAME, TG_OP);
+END
+$$;
+
+-- A fact row's only update: closing its open `known` range, everything else unchanged.
+CREATE OR REPLACE FUNCTION ref.fact_before_update() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- object_kind is a generated column, not yet computed in a BEFORE trigger.
+    IF to_jsonb(NEW) - 'known' - 'object_kind' IS DISTINCT FROM to_jsonb(OLD) - 'known' - 'object_kind'
+       OR NOT upper_inf(OLD.known) OR upper_inf(NEW.known)
+       OR lower(NEW.known) IS DISTINCT FROM lower(OLD.known) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD001',
+            MESSAGE = format('ref.%s: a fact''s only update closes its open known range', TG_TABLE_NAME);
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- A fact is known from its decision's decided_at: filled in when left out, checked when given.
+CREATE OR REPLACE FUNCTION ref.fact_known() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE decided timestamptz;
+BEGIN
+    SELECT decided_at INTO decided FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
+    IF NEW.known IS NULL THEN
+        NEW.known := tstzrange(decided, NULL);
+    ELSIF lower(NEW.known) IS DISTINCT FROM decided THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD002',
+            MESSAGE = format('ref.%s: known %s must start at decision %s''s decided_at %s',
+                             TG_TABLE_NAME, NEW.known, NEW.resolution_id, decided);
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- A decision: stamped with when and in which transaction it was written; no earlier than what it
+-- supersedes; and a model may not link what a held contradiction stands against.
+CREATE OR REPLACE FUNCTION ref.resolution_before_insert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.recorded_at := transaction_timestamp();
+    NEW.recorded_xact := pg_current_xact_id();
+    IF NEW.supersedes IS NOT NULL AND (SELECT decided_at FROM ref.resolution
+                                        WHERE resolution_id = NEW.supersedes) >= NEW.decided_at THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD002',
+            MESSAGE = format('decision supersedes %s, which was not decided before it', NEW.supersedes);
+    END IF;
+    IF NEW.method = 'model' AND NEW.outcome = 'linked' AND EXISTS (
+        WITH RECURSIVE chain AS (
+            SELECT resolution_id, supersedes, held_because FROM ref.resolution
+             WHERE resolution_id = NEW.supersedes
+            UNION ALL
+            SELECT r.resolution_id, r.supersedes, r.held_because
+              FROM ref.resolution r JOIN chain c ON r.resolution_id = c.supersedes)
+        SELECT 1 FROM chain WHERE held_because = 'contradiction') THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = 'a model may not link what a decision held as a contradiction; a rule or a person settles it';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- Every decision cites evidence by the end of the transaction that wrote it.
+CREATE OR REPLACE FUNCTION ref.resolution_has_evidence() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM ref.resolution_evidence WHERE resolution_id = NEW.resolution_id) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD003',
+            MESSAGE = format('decision %s cites no evidence', NEW.resolution_id);
+    END IF;
+    RETURN NULL;
+END
+$$;
+
+-- Evidence and alternatives belong to their decision's transaction, and evidence was retrieved
+-- before the decision was made.
+CREATE OR REPLACE FUNCTION ref.decision_part_before_insert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE r record;
+BEGIN
+    SELECT recorded_xact, decided_at INTO r FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
+    IF r.recorded_xact IS DISTINCT FROM pg_current_xact_id() THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD004',
+            MESSAGE = format('decision %s is recorded; its %s cannot change', NEW.resolution_id, TG_TABLE_NAME);
+    END IF;
+    IF TG_TABLE_NAME = 'resolution_evidence' THEN
+        IF (SELECT retrieved_at FROM ref.source_record WHERE source_record_id = NEW.source_record_id) > r.decided_at THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD002',
+                MESSAGE = format('source record %s was retrieved after decision %s', NEW.source_record_id, NEW.resolution_id);
+        END IF;
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- A merge (a duplicate instrument, a successor entity) is decided by a rule or a person.
+CREATE OR REPLACE FUNCTION ref.check_merge() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF (TG_TABLE_NAME = 'instrument_succession' AND NEW.kind = 'duplicate'
+        OR TG_TABLE_NAME = 'entity_relationship' AND NEW.kind = 'succeeded_by')
+       AND (SELECT method FROM ref.resolution WHERE resolution_id = NEW.resolution_id) = 'model' THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = format('ref.%s %s merges two records: a model may not decide it', TG_TABLE_NAME, NEW.kind);
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- A ticker or trading-line id is scoped by the operating MIC of the listing's venue.
+CREATE OR REPLACE FUNCTION ref.check_identifier_scope() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE v record; scopes text[];
+BEGIN
+    IF NEW.scheme NOT IN ('ticker', 'venue_line') THEN RETURN NEW; END IF;
+    SELECT ve.venue_id, ve.mic, ve.mic_type INTO v
+      FROM ref.listing l JOIN ref.venue ve ON ve.venue_id = l.venue_id
+     WHERE l.listing_id = NEW.listing_id;
+    IF v.mic_type = 'OPRT' THEN
+        scopes := ARRAY[v.mic];
+    ELSE
+        SELECT array_agg(DISTINCT op.mic) INTO scopes
+          FROM ref.venue_detail d JOIN ref.venue op ON op.venue_id = d.operating_venue_id
+         WHERE d.venue_id = v.venue_id AND d.valid && NEW.valid AND d.known @> lower(NEW.known);
+    END IF;
+    IF scopes IS DISTINCT FROM ARRAY[NEW.scope] THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD007',
+            MESSAGE = format('%s %s: scope %s is not the operating MIC of listing %s (%s)',
+                             NEW.scheme, NEW.value, NEW.scope, NEW.listing_id, scopes);
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- A series link agrees with the feed's key, over its whole valid range, as known when decided:
+-- the instrument holds the series' ISIN; an off-venue MIC has no listing and any other has one;
+-- the listing is on that MIC or a segment of it, and admitted throughout; a currency or notation
+-- that does not fit is settled only by a rule.
+CREATE OR REPLACE FUNCTION ref.check_series_link() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE s ref.series; l ref.listing; how text; t_at timestamptz := lower(NEW.known);
+BEGIN
+    SELECT * INTO s FROM ref.series WHERE series_id = NEW.series_id;
+    SELECT r.method INTO how FROM ref.resolution r WHERE r.resolution_id = NEW.resolution_id;
+    IF NOT EXISTS (SELECT 1 FROM ref.identifier i
+                    WHERE i.scheme = 'isin' AND i.value = s.isin AND i.instrument_id = NEW.instrument_id
+                      AND i.valid @> NEW.valid AND i.known @> t_at) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD006',
+            MESSAGE = format('series %s: instrument %s does not hold ISIN %s over %s',
+                             s.series_id, NEW.instrument_id, s.isin, NEW.valid);
+    END IF;
+    IF s.mic IN ('XOFF', 'XXXX') THEN
+        IF NEW.listing_id IS NOT NULL THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD006',
+                MESSAGE = format('series %s: MIC %s is off-venue and has no listing', s.series_id, s.mic);
+        END IF;
+    ELSIF NEW.listing_id IS NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD006',
+            MESSAGE = format('series %s: a series on a venue (%s) needs its listing', s.series_id, s.mic);
+    ELSE
+        SELECT * INTO l FROM ref.listing WHERE listing_id = NEW.listing_id;
+        IF s.mic IS NOT NULL AND s.mic <> (SELECT mic FROM ref.venue WHERE venue_id = l.venue_id)
+           AND NOT EXISTS (SELECT 1 FROM ref.venue_detail d JOIN ref.venue op ON op.venue_id = d.operating_venue_id
+                            WHERE d.venue_id = l.venue_id AND op.mic = s.mic
+                              AND d.valid && NEW.valid AND d.known @> t_at) THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD006',
+                MESSAGE = format('series %s: listing %s is not on %s or a segment of it',
+                                 s.series_id, l.listing_id, s.mic);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM ref.listing_period p
+                        WHERE p.listing_id = l.listing_id AND p.valid @> NEW.valid AND p.known @> t_at) THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD006',
+                MESSAGE = format('series %s: listing %s was not admitted throughout %s',
+                                 s.series_id, l.listing_id, NEW.valid);
+        END IF;
+        IF s.currency IS NOT NULL AND s.currency <> l.quote_currency AND how <> 'rule' THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD005',
+                MESSAGE = format('series %s: currency %s against a %s line is settled only by a rule',
+                                 s.series_id, s.currency, l.quote_currency);
+        END IF;
+    END IF;
+    IF s.notation IS NOT NULL AND how <> 'rule' AND NOT EXISTS (
+            SELECT 1 FROM ref.notation_class nc JOIN ref.instrument i ON i.class = nc.class
+             WHERE i.instrument_id = NEW.instrument_id AND nc.notation = s.notation) THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = format('series %s: notation %s does not fit instrument %s; settled only by a rule',
+                             s.series_id, s.notation, NEW.instrument_id);
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+-- Wiring. BEFORE triggers fire in name order: `g10_known` fills `known` before the checks read it.
+DO $$
+DECLARE t text;
+BEGIN
+    -- Append-only history and anchors.
+    FOREACH t IN ARRAY ARRAY['source_record', 'resolution', 'resolution_evidence', 'resolution_alternative',
+                             'legal_entity', 'instrument', 'venue', 'listing', 'series'] LOOP
+        EXECUTE format('CREATE OR REPLACE TRIGGER g00_append_only BEFORE UPDATE OR DELETE ON ref.%I
+                        FOR EACH ROW EXECUTE FUNCTION ref.forbid_change()', t);
+        EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_truncate BEFORE TRUNCATE ON ref.%I
+                        FOR EACH STATEMENT EXECUTE FUNCTION ref.forbid_change()', t);
+    END LOOP;
+    -- Facts: known from the decision; never deleted; only closed.
+    FOREACH t IN ARRAY ARRAY['entity_detail', 'entity_relationship', 'instrument_detail', 'instrument_party',
+                             'instrument_succession', 'venue_detail', 'listing_period', 'identifier',
+                             'series_link'] LOOP
+        EXECUTE format('CREATE OR REPLACE TRIGGER g10_known BEFORE INSERT ON ref.%I
+                        FOR EACH ROW EXECUTE FUNCTION ref.fact_known()', t);
+        EXECUTE format('CREATE OR REPLACE TRIGGER g00_close_only BEFORE UPDATE ON ref.%I
+                        FOR EACH ROW EXECUTE FUNCTION ref.fact_before_update()', t);
+        EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_delete BEFORE DELETE ON ref.%I
+                        FOR EACH ROW EXECUTE FUNCTION ref.forbid_change()', t);
+        EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_truncate BEFORE TRUNCATE ON ref.%I
+                        FOR EACH STATEMENT EXECUTE FUNCTION ref.forbid_change()', t);
+    END LOOP;
+END
+$$;
+
+CREATE OR REPLACE TRIGGER g10_stamp BEFORE INSERT ON ref.resolution
+    FOR EACH ROW EXECUTE FUNCTION ref.resolution_before_insert();
+DROP TRIGGER IF EXISTS g90_has_evidence ON ref.resolution;
+CREATE CONSTRAINT TRIGGER g90_has_evidence AFTER INSERT ON ref.resolution
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ref.resolution_has_evidence();
+CREATE OR REPLACE TRIGGER g20_same_transaction BEFORE INSERT ON ref.resolution_evidence
+    FOR EACH ROW EXECUTE FUNCTION ref.decision_part_before_insert();
+CREATE OR REPLACE TRIGGER g20_same_transaction BEFORE INSERT ON ref.resolution_alternative
+    FOR EACH ROW EXECUTE FUNCTION ref.decision_part_before_insert();
+CREATE OR REPLACE TRIGGER g20_merge BEFORE INSERT ON ref.instrument_succession
+    FOR EACH ROW EXECUTE FUNCTION ref.check_merge();
+CREATE OR REPLACE TRIGGER g20_merge BEFORE INSERT ON ref.entity_relationship
+    FOR EACH ROW EXECUTE FUNCTION ref.check_merge();
+CREATE OR REPLACE TRIGGER g20_scope BEFORE INSERT ON ref.identifier
+    FOR EACH ROW EXECUTE FUNCTION ref.check_identifier_scope();
+CREATE OR REPLACE TRIGGER g20_feed_key BEFORE INSERT ON ref.series_link
+    FOR EACH ROW EXECUTE FUNCTION ref.check_series_link();
 
 -- ---------------------------------------------------------------------------------------------
 -- As-of reads. Each takes the day in the world (on_date) and the moment of belief (known_at).
@@ -464,7 +748,7 @@ $$;
 -- Why: one decision with its evidence and the alternatives it rejected, as one JSON document.
 CREATE OR REPLACE FUNCTION ref.why(p_resolution_id bigint) RETURNS jsonb
 LANGUAGE sql STABLE AS $$
-    SELECT jsonb_strip_nulls(to_jsonb(r)) || jsonb_build_object(
+    SELECT jsonb_strip_nulls(to_jsonb(r) - 'recorded_xact') || jsonb_build_object(
         'evidence', coalesce((
             SELECT jsonb_agg(jsonb_build_object('source', sr.source, 'record', sr.record_key,
                                                 'retrieved_at', sr.retrieved_at, 'role', e.role)
