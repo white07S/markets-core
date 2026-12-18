@@ -456,9 +456,15 @@ BEGIN
     ASSERT a->>'put_call' = 'call' AND a->>'exercise_style' = 'european' AND a->>'strike_currency' = 'EUR'
        AND a->>'expiry' = '2026-06-19' AND (a->>'multiplier')::numeric = 100 AND (a->>'deliverable_units')::numeric = 100
        AND a->>'settlement' = 'physical', a::text;
-    -- Same underlying, different ISINs and lines: two instruments.
-    ASSERT (SELECT array_agg(DISTINCT related_id) FROM ref.instrument_relationship
-             WHERE instrument_id IN (216, 217) AND kind = 'has_underlying' AND valid @> date '2026-01-15' AND known @> now()) = ARRAY[211]::bigint[];
+    -- Same underlying, different ISINs and lines: two instruments. Every relationship, exactly.
+    ASSERT (SELECT jsonb_object_agg(instrument_id || ' ' || kind, related_id) FROM ref.instrument_relationship
+             WHERE valid @> date '2026-06-01' AND known @> now())
+           = '{"216 has_underlying":211,"217 has_underlying":211,"219 has_underlying":218,"221 contract_of":219,
+               "231 has_underlying":211}'::jsonb;
+    ASSERT (SELECT jsonb_object_agg(instrument_id || ' ' || kind, related_id) FROM ref.instrument_relationship
+             WHERE valid @> date '2026-01-15' AND known @> now())
+           = '{"216 has_underlying":211,"217 has_underlying":211,"219 has_underlying":218,"220 contract_of":219,
+               "221 contract_of":219}'::jsonb;
     ASSERT (SELECT count(DISTINCT listing_id) FROM ref.listings_as_of('2026-01-15', now()) WHERE instrument_id IN (216, 217)) = 2;
 
     -- The underlying's issuer stays on the underlying; the option has an exchange and a clearing house.
@@ -500,7 +506,7 @@ END $$;
 -- 16. A futures product and two delivery months on the same index -------------------------------
 
 DO $$
-DECLARE c record;
+DECLARE c record; n int := 0;
 BEGIN
     -- The product owns the shared terms, the underlying and the contract roles.
     ASSERT (SELECT (multiplier, unit, price_currency, settlement) FROM ref.futures_product_terms WHERE instrument_id = 219 AND known @> now())
@@ -522,7 +528,9 @@ BEGIN
         ASSERT c.multiplier = 10 AND c.settlement = 'cash' AND c.underlying = 218, to_jsonb(c)::text;
         ASSERT (c.instrument_id, c.contract_month, c.expiry) IN ((220::bigint, date '2026-03-01', date '2026-03-20'),
                                                                  (221::bigint, date '2026-06-01', date '2026-06-19')), to_jsonb(c)::text;
+        n := n + 1;
     END LOOP;
+    ASSERT n = 2, format('%s contracts with their product''s terms, want 2', n);
     -- After March's expiry only June trades.
     ASSERT (SELECT array_agg(instrument_id) FROM ref.listings_as_of('2026-03-23', now()) WHERE mic = 'ZXFA' AND instrument_id IN (220, 221))
            = ARRAY[221]::bigint[];
@@ -560,6 +568,89 @@ BEGIN
                                 VALUES (220, 'call', 'european', 1, 'EUR', '2026-03-20', 1, 1, 'cash', 163)$q$, 'RD010');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.futures_contract_terms (instrument_id, contract_month, expiry, resolution_id)
                                 VALUES (231, '2027-12-01', '2027-12-17', 193)$q$, 'RD010');
+END $$;
+
+-- Review of the families: what a second reading found -------------------------------------------
+
+-- A model never replaces an instrument relationship that a rule or a person decided: option 216's
+-- underlying, resolved by ISIN (167), cannot be moved to class B by a model's decision, though a
+-- rule may correct it.
+DO $$
+DECLARE m bigint := pg_temp.decide('model', 'linked', 1165, 167); r bigint := pg_temp.decide('rule', 'linked', 1165, 167);
+BEGIN
+    ASSERT pg_temp.fails_with(ARRAY[
+        format($q$UPDATE ref.instrument_relationship SET known = tstzrange(lower(known), %L)
+                   WHERE instrument_id = 216 AND kind = 'has_underlying' AND upper_inf(known)$q$, now()),
+        format($q$INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, valid, resolution_id)
+                   VALUES (216, 'has_underlying', 212, '[2025-09-15,2026-06-20)', %s)$q$, m)], 'RD005');
+    -- Nor through a rule fed by a model's decision.
+    INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (r, m);
+    ASSERT pg_temp.fails_with(ARRAY[
+        format($q$UPDATE ref.instrument_relationship SET known = tstzrange(lower(known), %L)
+                   WHERE instrument_id = 216 AND kind = 'has_underlying' AND upper_inf(known)$q$, now()),
+        format($q$INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, valid, resolution_id)
+                   VALUES (216, 'has_underlying', 212, '[2025-09-15,2026-06-20)', %s)$q$, r)], 'RD005');
+END $$;
+
+DO $$
+DECLARE r bigint := pg_temp.decide('rule', 'linked', 1165, 167);
+BEGIN
+    UPDATE ref.instrument_relationship SET known = tstzrange(lower(known), now())
+     WHERE instrument_id = 216 AND kind = 'has_underlying' AND upper_inf(known);
+    INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, valid, resolution_id)
+    VALUES (216, 'has_underlying', 212, '[2025-09-15,2026-06-20)', r);
+    ASSERT (SELECT related_id FROM ref.instrument_relationship WHERE instrument_id = 216 AND known @> now()) = 212;
+END $$;
+
+-- Two option series are the same only if every term agrees, the deliverable included: after the
+-- split, a standard contract delivering 100 shares is not series 216, which delivers 150.
+DO $$
+DECLARE std jsonb := '{"put_call":"call","exercise_style":"european","strike":40,"strike_currency":"EUR","expiry":"2026-06-19",
+                       "multiplier":100,"deliverable_units":100,"settlement":"physical"}';
+BEGIN
+    ASSERT (SELECT array_agg(instrument_id) FROM ref.option_series_with_terms('ZXFA', 211, std, '2026-01-15', '2026-02-01'))
+           = ARRAY[216]::bigint[], 'before the split, the standard terms are 216''s';
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.option_series_with_terms('ZXFA', 211, std, '2026-03-02', '2026-03-01')),
+        'after the split, a 100-share contract is another series';
+    ASSERT (SELECT array_agg(instrument_id) FROM ref.option_series_with_terms('ZXFA', 211,
+                std || '{"deliverable_units":150}', '2026-03-02', '2026-03-01')) = ARRAY[216]::bigint[];
+    ASSERT (SELECT array_agg(instrument_id) FROM ref.option_series_with_terms('ZXFA', 211,
+                std || '{"strike":45.00}', '2026-01-15', '2026-02-01')) = ARRAY[217]::bigint[];
+    -- A term the record lacks matches nothing; nor does another market or underlying.
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.option_series_with_terms('ZXFA', 211, std - 'multiplier', '2026-01-15', '2026-02-01'));
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.option_series_with_terms('ZXAA', 211, std, '2026-01-15', '2026-02-01'));
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.option_series_with_terms('ZXFA', 212, std, '2026-01-15', '2026-02-01'));
+END $$;
+
+-- A line ends no later than its instrument's life: the 2030 notes are not listed after maturity.
+DO $$
+DECLARE bad bigint[];
+BEGIN
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.listings_as_of('2030-06-11', now()) WHERE listing_id = 413);
+    ASSERT (SELECT (valid, end_reason) FROM ref.listing_period WHERE listing_id = 413 AND known @> now())
+           = (daterange('2025-06-12', '2030-06-10'), 'matured'::text);
+    SELECT array_agg(p.listing_id) INTO bad FROM ref.listing_period p JOIN ref.listing l USING (listing_id)
+     WHERE p.known @> now()
+       AND NOT coalesce((SELECT range_agg(d.valid) @> p.valid FROM ref.instrument_detail d
+                          WHERE d.instrument_id = l.instrument_id AND d.known @> now()), false);
+    ASSERT bad IS NULL, format('listed outside their instrument''s life: %s', bad);
+END $$;
+
+-- The class-to-terms mapping the terms check reads cannot be withdrawn under it.
+DO $$
+BEGIN
+    ASSERT pg_temp.fails_with($q$DELETE FROM ref.terms_class WHERE terms = 'debt_terms'$q$, 'RD001');
+    ASSERT pg_temp.fails_with($q$UPDATE ref.terms_class SET class = 'share_class' WHERE terms = 'debt_terms'$q$, 'RD001');
+    ASSERT pg_temp.fails_with($q$TRUNCATE ref.terms_class$q$, 'RD001');
+END $$;
+
+-- The model's choice of the warrant's underlying cites the prices it reasoned from.
+DO $$
+BEGIN
+    ASSERT jsonb_path_exists(ref.why(195), '$.evidence[*] ? (@.source == "venue-a" && @.record == "closing-prices:2026-03-09" && @.role == "support")'),
+        ref.why(195)::text;
+    ASSERT (SELECT content ?& ARRAY['QZ51203311A9', 'QZ51203312B5'] FROM ref.source_record
+             WHERE source = 'venue-a' AND record_key = 'closing-prices:2026-03-09');
 END $$;
 
 -- Final review: what derives from a model is published as a model's ------------------------------

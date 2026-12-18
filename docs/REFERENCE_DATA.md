@@ -206,7 +206,8 @@ One at a time per `(predecessor_id, successor_id)`.
 `kind` related*. Kinds: `has_underlying` (an option on a share class, a futures product on an
 index, a warrant on a share) and `contract_of` (a dated futures contract of its product). One of
 each kind at a time per instrument, never to itself. Which instrument a source's underlying names
-is a decision of its own, `subject_kind = 'underlying'`.
+is a decision of its own, `subject_kind = 'underlying'`. A relationship that a rule or a person
+decided is never replaced by a model's (RD005).
 
 ### Terms
 
@@ -218,7 +219,7 @@ option contract or an amended coupon is a new period on the same instrument.
 `option_terms` to `option_series`, `futures_product_terms` to `futures_product`,
 `futures_contract_terms` to `futures_contract`. A family that shares another's terms (a warrant
 has an option's) is a row here. Terms on an instrument of another class are refused at commit
-(RD010).
+(RD010). Rows are never updated or deleted (RD001), so terms accepted under a mapping stay valid.
 
 **`debt_terms`**: a bond issue or tranche.
 
@@ -380,6 +381,7 @@ feed's own rows, or a guess from its prices, do not establish what its fields me
 | `ref.listings_as_of(on_date, known_at)` | each admitted listing with instrument, ISIN, name, MIC, operating MIC (an operating venue's own; a segment's from its details, NULL when none is known that day), currency, ticker |
 | `ref.series_as_of(on_date, known_at)` | each linked series with its instrument, listing and the deciding method as published |
 | `ref.why(resolution_id)` | one decision with its evidence, basis and rejected alternatives, as JSON; `method` is the published method |
+| `ref.option_series_with_terms(mic, underlying_id, terms, on_date, known_at)` | the option series on that market and underlying whose terms, every column of `option_terms` given as JSON, are exactly `terms` on that day: the identity rule of [section 11](#when-two-source-records-are-the-same-instrument) |
 | `ref.published_method(resolution_id)` | `model` when the decision, or any decision in its basis (transitively), was a model's; otherwise its own method |
 
 ## 4. Identifiers at their own level
@@ -552,6 +554,10 @@ not on what a row could see when it was inserted.
      `contradiction`; a model asked anyway writes its proposal as a `held` decision;
    - it cannot merge records: a `duplicate` succession or a `succeeded_by` relationship citing a
      model's decision is refused;
+   - it cannot replace an instrument relationship (an underlying, a contract's product) that a
+     rule or a person decided: a relationship published as a model's is refused where the
+     database already held another related instrument, over part of its range, on a decision
+     that was not a model's;
    - it cannot give an object a second LEI, CIK or ISIN, or an identifier a second holder: the
      exclusion constraints refuse that whatever the method;
    - a feed's currency that differs from the line's, or a notation that does not fit the
@@ -574,8 +580,9 @@ role that owns nothing in `ref`; the owner or a superuser can still bypass them.
 
 **Concurrent writers.** The checks over one listing's links and periods, and over one ISIN's
 assignments and links, take a transaction-scoped advisory lock on that listing or ISIN before
-they read. The terms check (RD010) reads only an instrument's class, which never changes, so it
-needs no lock. A second writer's check waits until the first transaction ends, then reads what it
+they read, and so does the check over one instrument's relationships of one kind. The terms
+check (RD010) reads an instrument's class, which never changes, and a `terms_class` row, which
+is never withdrawn, so it needs no lock. A second writer's check waits until the first transaction ends, then reads what it
 committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a new
 link to it cannot both pass against each other's old state. Under SERIALIZABLE, PostgreSQL's
 own conflict detection applies as well. REPEATABLE READ is refused, because after the wait it
@@ -688,7 +695,7 @@ The instrument families ([section 11](#11-instrument-families)), in the same fil
 | One listing query for every family | `ref.listings_as_of` on 2026-01-15 over instruments 211–231 | one line each for the share classes, the listed bond, the ETF, the options and the futures contracts; none for the perpetual notes, the index, the futures product, or the warrant before its first day (test 13) |
 | An ETF share class | 215 (`QZ90155070E9`, `fund_unit`), issued by sub-fund 127, which is `subfund_of` umbrella 126 and `fund_managed_by` 128; listed on `ZXAB` | (test 13) |
 | Two equity classes of one issuer | 211 (class A, `QZ51203311A9`) and 212 (class B, `QZ51203312B5`), both issued by Brightwater (121), each with its own line on `ZXAB` | two instruments, two ISINs, two tickers (test 14) |
-| Two bond issues of one issuer | 213 (3.50% fixed, annual, ACT/ACT, EUR 100,000, maturing 2030-06-10, listed) and 214 (3-month EURIBOR + 2.75%, quarterly, EUR 1,000, perpetual, unlisted), both issued by Halden Energy Finance (123); 213 guaranteed by Halden Energy ASA (122) | terms on each issue; the guarantor from its own decision (137, manual) citing the guarantee (test 14) |
+| Two bond issues of one issuer | 213 (3.50% fixed, annual, ACT/ACT, EUR 100,000, maturing 2030-06-10, listed until it matures) and 214 (3-month EURIBOR + 2.75%, quarterly, EUR 1,000, perpetual, unlisted), both issued by Halden Energy Finance (123); 213 guaranteed by Halden Energy ASA (122) | terms on each issue; the guarantor from its own decision (137, manual) citing the guarantee (test 14) |
 | Two options differing only by strike | 216 and 217: calls on 211, European, EUR, expiring 2026-06-19, multiplier 100, physical, strikes 40 and 45; each its own ISIN and line on `ZXFA`; exchange 124, clearing house 125 | every term equal but the strike; the underlying's issuer (121) is no party of the options (test 15) |
 | An adjusted contract | a 3-for-2 split of 211 from 2026-03-02, learned 2026-02-20: 216 and 217 deliver 150 shares from that day | dated terms on the same instrument, and the belief before the notice (test 15) |
 | Two records, one instrument | the agency's ISIN record for 216 (decision 169) and the exchange's series record | a `same_instrument` decision by terms, 217 rejected for its strike (test 15) |
@@ -715,7 +722,7 @@ The decisions in the examples:
 | 169, 170: the agency's ISIN record names option series 216 (or 217) | rule `same-instrument-by-terms` | linked |
 | 171, 172: the split adjusts 216 and 217 from 2026-03-02 | rule `venue-adjustment-notice` | linked, supersedes 165 and 166 |
 | 194: the warrant's underlying, named only as "Brightwater Holdings N.V. ordinary shares" | rule | held (ambiguous): two share classes |
-| 195: class A, from the strike and the share prices | model, 0.86 | linked, supersedes 194 |
+| 195: class A, from the strike and both classes' closing prices (venue A's record of 2026-03-09) | model, 0.86 | linked, supersedes 194 |
 
 The as-of query for series 504 and the CIK override:
 
@@ -836,8 +843,11 @@ method, evidence (both records), confidence, and the candidates rejected. What d
    the database refuses one instrument holding both at once, whatever the method.
 2. **Without a shared identifier, the family's identity terms, all of them, against exactly one
    candidate.**
-   - Listed option: the market, the underlying (resolved), put or call, exercise style, strike
-     and strike currency, expiry and settlement, as of the same date.
+   - Listed option: the market, the underlying (resolved), and every column of `option_terms`
+     as of the record's date: put or call, exercise style, strike and strike currency, expiry,
+     multiplier, deliverable units and cash, settlement. The deliverable matters: after a split,
+     an adjusted series delivering 150 shares and a new standard series delivering 100 are two
+     instruments with otherwise equal terms. `ref.option_series_with_terms` is this rule.
    - Futures product: the exchange's operating MIC and its product code.
    - Futures contract: its product and its delivery month.
    - Warrant: the issuer, the underlying, put or call, strike, expiry and ratio.
@@ -861,7 +871,8 @@ decision that assigned the identifier as its basis. A source that names it only 
 as ambiguous or as having no candidate; a model may then choose among candidates nothing speaks
 against, and its link is published as a model's (the warrant's underlying in the worked
 extension). An identifier that the source gives and no instrument holds is held, never resolved
-by a name.
+by a name. A model never replaces an underlying a rule or a person decided: once a rule has
+resolved it by ISIN, only a rule or a person can move it (RD005).
 
 ### Adding a family
 
@@ -938,9 +949,14 @@ answer is still given and that only the warrant's rows were added.
 - **Open:** option products. Futures have a product that owns the shared terms and roles; option
   series carry their exchange and clearing house each. Is an option class (all series on one
   underlying on one exchange) worth its own instrument?
-- **Open:** the identity rule for derivatives (section 11) is applied by the resolver. The
-  database does not refuse two instruments with identical terms, nor check the class of the
-  instrument at the other end of `contract_of` or `has_underlying`. Should it?
+- **Open:** the identity rule for derivatives (section 11) is applied by the resolver
+  (`ref.option_series_with_terms` for options). The database does not refuse two instruments
+  with identical terms, nor check the class of the instrument at the other end of `contract_of`
+  or `has_underlying`. Should it?
+- **Open:** a line should end no later than its instrument's life (a bond's maturity, a
+  derivative's expiry). The tests check it for the worked rows; the database does not, because a
+  correction of an instrument's life would then have to re-decide its listings, as a listing's
+  correction re-decides its series links. Should it?
 
 ## 13. Sources
 
