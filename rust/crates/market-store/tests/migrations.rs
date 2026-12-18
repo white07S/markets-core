@@ -100,7 +100,7 @@ fn layout(tx: &mut Transaction<'_>) -> Result {
         "SELECT '-Infinity'::market.amount",
         "SELECT 1e-29::market.amount",
         "SELECT 1e28::market.amount",
-        "SELECT -0.01::market.quantity",
+        "SELECT (-0.01)::market.quantity",
     ] {
         refused(tx, sql, &SqlState::CHECK_VIOLATION)?;
     }
