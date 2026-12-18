@@ -255,6 +255,22 @@ describe("the rows as published", () => {
     expect([again.query.get("day"), again.query.get("cursor")]).toEqual([DAY, "page-2"]);
   });
 
+  it("open at their first page when the day a saved cursor came from is gone", async () => {
+    // Retention dropped 2026-01-04: the explorer shows the newest day held, from its start.
+    answers["/api/feeds/acme-post/rows"] = ROWS;
+    await mount("/?feed=acme-post&day=2026-01-04&tab=rows&page=page-2");
+    await until(() => expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(1));
+    const [rows] = requestsOf("/api/feeds/acme-post/rows");
+    expect([rows.query.get("day"), rows.query.get("cursor")]).toEqual([DAY, null]);
+  });
+
+  it("open at their first page for a cursor saved without its day", async () => {
+    answers["/api/feeds/acme-post/rows"] = ROWS;
+    await mount("/?tab=rows&page=page-2");
+    await until(() => expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(1));
+    expect(requestsOf("/api/feeds/acme-post/rows")[0].query.get("cursor")).toBeNull();
+  });
+
   it("are no longer asked for once their tab is left, and nothing replaces them", async () => {
     await open("/?tab=rows");
     const rows = requestOf("/api/feeds/acme-post/rows");

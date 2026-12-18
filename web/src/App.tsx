@@ -353,8 +353,13 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
           <InstrumentsView feed={feed} scope={scope} view={view} />
         ) : (
           // A cursor is a place in one feed's day: the address keeps the feed and day it was found
-          // in, or it would be read against whatever day is newest when the address is opened.
-          <RowsView scope={scope} cursor={view.cursor} onCursor={(c) => view.set({ feed: scope.feed, day: scope.day, page: c })} />
+          // in, and it is used only while they are the ones shown. When that day is gone (retention)
+          // or the address does not name it, the day shown opens at its first page.
+          <RowsView
+            scope={scope}
+            cursor={view.feed === scope.feed && view.day === scope.day ? view.cursor : null}
+            onCursor={(c) => view.set({ feed: scope.feed, day: scope.day, page: c })}
+          />
         )}
       </Card>
     </>
