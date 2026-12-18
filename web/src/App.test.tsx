@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { App } from "./App";
-import type { Coverage, Feed, Summary } from "./lib/api";
+import { coverageKey, type Coverage, type Feed, type Summary } from "./lib/api";
 
 const DAY = "2026-01-05";
 const FEEDS: Feed[] = [
@@ -54,7 +54,7 @@ function render(fill: (client: QueryClient) => void) {
 
 describe("the day's coverage in the header", () => {
   it("says how many minutes are missing once known", () => {
-    expect(render((c) => c.setQueryData(["coverage", "lse-post", DAY], COVERAGE))).toContain("23 minutes missing");
+    expect(render((c) => c.setQueryData(coverageKey("lse-post", FEEDS[0].days[0]), COVERAGE))).toContain("23 minutes missing");
   });
 
   it("says coverage is not known yet while it loads", () => {
@@ -65,7 +65,7 @@ describe("the day's coverage in the header", () => {
 
   it("says coverage is unavailable when the request failed, never showing an earlier answer", () => {
     const shown = render((c) => {
-      const query = c.getQueryCache().build(c, { queryKey: ["coverage", "lse-post", DAY] });
+      const query = c.getQueryCache().build(c, { queryKey: coverageKey("lse-post", FEEDS[0].days[0]) });
       query.setState({
         ...query.state,
         data: COVERAGE,
@@ -78,5 +78,15 @@ describe("the day's coverage in the header", () => {
     });
     expect(shown).toContain("coverage unavailable");
     expect(shown).not.toContain("23 minutes missing");
+  });
+});
+
+describe("a day taken in after its coverage was read", () => {
+  it("never shows the earlier answer once the day's files changed", () => {
+    // The collector backfilled a minute: /feeds now lists one more file for the same day.
+    const before = { ...FEEDS[0].days[0], files: 487 };
+    const shown = render((c) => c.setQueryData(coverageKey("lse-post", before), COVERAGE));
+    expect(shown).not.toContain("23 minutes missing");
+    expect(shown).toContain("checking coverage");
   });
 });

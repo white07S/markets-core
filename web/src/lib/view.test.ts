@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, windowEnd } from "./view";
+import { chartDomain, coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, windowEnd } from "./view";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -101,6 +101,13 @@ describe("gaps", () => {
       { x1: at("2026-01-05T10:03:00Z"), x2: at("2026-01-05T10:03:30Z") },
     ]);
     expect(gapAreas(spans, at("2026-01-05T11:00:00Z"), at("2026-01-05T12:00:00Z"))).toEqual([]);
+  });
+
+  it("gives a chart of one minute an area with width", () => {
+    const t = at("2026-01-05T10:06:00Z");
+    expect(gapAreas(spans, t, t)).toEqual([{ x1: t - 30, x2: t + 30 }]);
+    expect(chartDomain(t, t)).toEqual([t - 30, t + 30]);
+    expect(chartDomain(t, t + 60)).toEqual([t, t + 60]);
   });
 
   it("knows which minutes had no file", () => {

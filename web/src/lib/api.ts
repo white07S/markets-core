@@ -106,12 +106,14 @@ export const useSummary = (s: Scope) =>
     refetchInterval: live(s.day),
   });
 
-export const useCoverage = (feed: string, day: string) =>
+export const coverageKey = (feed: string, day: Day) => ["coverage", feed, day.day];
+
+export const useCoverage = (feed: string, day: Day) =>
   useQuery({
-    queryKey: ["coverage", feed, day],
-    queryFn: () => get<Coverage>(`/feeds/${feed}/coverage?day=${day}`),
-    enabled: !!day,
-    refetchInterval: live(day),
+    queryKey: coverageKey(feed, day),
+    queryFn: () => get<Coverage>(`/feeds/${feed}/coverage?day=${day.day}`),
+    enabled: !!day.day,
+    refetchInterval: live(day.day),
   });
 
 export type InstrumentQuery = { q: string; sort: string; desc: boolean; page: number };
