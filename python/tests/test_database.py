@@ -1412,6 +1412,31 @@ def test_uploads_and_audits_every_kept_version_even_after_a_failed_load(
     assert error.value.code == 1
 
 
+@pytest.mark.parametrize("uploaded", [True, False])
+@pytest.mark.parametrize("table", ["files", "file_versions"])
+def test_a_failed_original_keeps_its_upload_state_when_it_loads(conn, store, tmp_path, table, uploaded):
+    """An original that failed to load may be uploaded, or its PUT begun, before a retry loads
+    it as the published file or as a correction; what the uploader recorded moves with it."""
+    feed = BY_ID["lse-pre"]
+    text = PRE if table == "files" else PRE.replace("100.00", "101.00")
+    if table == "file_versions":
+        store(conn, feed, PRE_FILE, PRE)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    put_at = datetime(2026, 1, 6, 12, tzinfo=UTC)
+    state = (put_at + timedelta(seconds=1), digest) if uploaded else (None, None)
+    conn.execute(
+        "INSERT INTO unloaded_originals (feed, name, day, sha256, bytes, uploaded_at, remote_sha256, put_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        (feed.id, PRE_FILE, date(2026, 1, 5), digest, len(text), *state, put_at),
+    )
+    store(conn, feed, PRE_FILE, text)
+    assert count(conn, "SELECT count(*) AS n FROM unloaded_originals") == 0
+    row = conn.execute(
+        f"SELECT uploaded_at, remote_sha256, put_at FROM {table} WHERE sha256 = %s", [digest]
+    ).fetchone()
+    assert (row["uploaded_at"], row["remote_sha256"], row["put_at"]) == (*state, put_at)
+
+
 SERVING = {
     "feed_minute": "feed, minute",
     "quotes_day": "feed, day, isin",

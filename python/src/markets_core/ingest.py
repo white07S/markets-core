@@ -179,8 +179,9 @@ def land(root: Path, feed: Feed, ref: dmd.FileRef, content: bytes) -> Original:
     return Original(feed, ref, content, digest, datetime.now(UTC))
 
 
-def _record_resend(cur: psycopg.Cursor, original: Original) -> bool:
-    """Return whether the name is already claimed. Only new digests await review."""
+def _record_resend(cur: psycopg.Cursor, original: Original, upload: tuple) -> bool:
+    """Return whether the name is already claimed. Only new digests await review, carrying
+    `upload` (uploaded_at, remote_sha256, put_at) over from unloaded_originals."""
     feed, name, digest = original.feed.id, original.ref.name, original.sha256
     key = (feed, name)
     # Serialize the first claim and all its successors, even before a files row exists.
@@ -198,10 +199,11 @@ def _record_resend(cur: psycopg.Cursor, original: Original) -> bool:
     ).fetchone()
     version, previous = latest or (1, first[0])
     added = cur.execute(
-        "INSERT INTO file_versions (feed, name, version, sha256, bytes, kept_at, replaces_sha256)"
-        " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+        "INSERT INTO file_versions (feed, name, version, sha256, bytes, kept_at, replaces_sha256,"
+        " uploaded_at, remote_sha256, put_at)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
         " ON CONFLICT (feed, name, sha256) DO NOTHING RETURNING 1",
-        (feed, name, version + 1, digest, len(original.content), original.kept_at, previous),
+        (feed, name, version + 1, digest, len(original.content), original.kept_at, previous, *upload),
     ).fetchone()
     if added:
         reason = "unknown predecessor digest" if previous is None else "changed original"
@@ -245,17 +247,25 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
         (*key, date.fromisoformat(ref.date), len(original.content), *key),
     )
     with conn.transaction(), conn.cursor(row_factory=tuple_row) as cur:
-        cur.execute("DELETE FROM unloaded_originals WHERE feed = %s AND name = %s AND sha256 = %s", key)
-        if _record_resend(cur, original):
+        # What the uploader recorded for the original goes with it, so it is not sent again and an
+        # earlier PUT of it still counts.
+        moved = cur.execute(
+            "DELETE FROM unloaded_originals WHERE feed = %s AND name = %s AND sha256 = %s"
+            " RETURNING uploaded_at, remote_sha256, put_at",
+            key,
+        ).fetchone()
+        upload = moved or (None, None, None)
+        if _record_resend(cur, original, upload):
             return None
         parsed = parse(dmd.text(ref, original.content), feed, ref.name)
         cur.execute(
-            "INSERT INTO files (feed, name, day, minute, header, rows, sha256, bytes, kept_at, problems, days_recorded)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, true)",
+            "INSERT INTO files (feed, name, day, minute, header, rows, sha256, bytes, kept_at, problems, days_recorded,"
+            " uploaded_at, remote_sha256, put_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, true, %s, %s, %s)",
             [
                 feed.id, ref.name, date.fromisoformat(m[2]), time(int(m[3]), int(m[4])), parsed.header,
                 len(parsed.rows), original.sha256, len(original.content), original.kept_at,
-                Jsonb(dict(parsed.problems)) if parsed.problems else None,
+                Jsonb(dict(parsed.problems)) if parsed.problems else None, *upload,
             ],
         )  # fmt: skip
         table, columns = ("quotes", QUOTE_COLUMNS) if feed.kind == "pre" else ("trades", TRADE_COLUMNS)

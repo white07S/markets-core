@@ -3,6 +3,7 @@
 import hashlib
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from botocore.config import Config
@@ -10,6 +11,11 @@ from botocore.exceptions import ClientError
 from botocore.session import get_session
 
 from markets_core.settings import S3Settings
+
+# How much older than the first PUT an object without x-amz-meta-sha256 must be to count as
+# written before it. The store stamps Last-Modified and the database stamps put_at, each by its
+# own clock; the margin keeps clock skew from passing our own PUT off as an older object.
+CLOCK_MARGIN = timedelta(hours=1)
 
 
 class Bucket:
@@ -29,8 +35,11 @@ class Bucket:
             ),
         )
 
-    def upload(self, key: str, path: Path, digest: str, size: int, *, earlier_put: bool) -> str:
-        """`earlier_put`: a PUT of this object may have been sent before, in an earlier round."""
+    def upload(
+        self, key: str, path: Path, digest: str, size: int, *, put_at: datetime, earlier_put: bool
+    ) -> str:
+        """`put_at`: when the first PUT of this object was recorded. `earlier_put`: a PUT of
+        this object may have been sent before, in an earlier round."""
         md5 = local_md5(path, digest)
         with path.open("rb") as body:
             try:
@@ -48,17 +57,28 @@ class Bucket:
                 # The previous PUT may have succeeded before its response or the DB update was lost.
                 if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                     raise
-                # Only a 412 to the first try of our first PUT proves the object predates our
-                # writes; it may then predate x-amz-meta-sha256 too.
+                # An object that predates our writes may predate x-amz-meta-sha256 too. A 412 to
+                # the first try of our first PUT proves that; after a retried, failed or unsent
+                # PUT only the object's age can, when the store stamped it well before put_at.
                 first = not earlier_put and error.response["ResponseMetadata"].get("RetryAttempts") == 0
-                return self.verify(key, digest, size, md5, legacy=first)
+                return self.verify(key, digest, size, md5, legacy=first, written_before=put_at)
         return self.verify(key, digest, size, md5, legacy=False)
 
-    def verify(self, key: str, digest: str, size: int, md5: str, *, legacy: bool) -> str:
+    def verify(
+        self,
+        key: str,
+        digest: str,
+        size: int,
+        md5: str,
+        *,
+        legacy: bool,
+        written_before: datetime | None = None,
+    ) -> str:
         """Return the verified SHA-256. Without the store's SHA-256, trust the ETag of a
         single-part PUT, which is the MD5 of its bytes; `md5` was computed from the same
-        local bytes as `digest`. Only a `legacy` object, which may predate
-        `x-amz-meta-sha256`, may lack that metadata then."""
+        local bytes as `digest`. Only an object which may predate `x-amz-meta-sha256` may lack
+        that metadata then: a `legacy` one, or one whose Last-Modified is more than
+        CLOCK_MARGIN before `written_before`."""
         head = self.client.head_object(Bucket=self.name, Key=key, ChecksumMode="ENABLED")
         if head.get("ContentLength") != size:
             raise OSError(f"{key}: S3 size missing or different")
@@ -75,7 +95,7 @@ class Bucket:
                 raise OSError(f"{key}: S3 SHA-256 different")
         elif head.get("ETag", "").strip('"').lower() != md5:
             raise OSError(f"{key}: no S3 SHA-256 and the ETag is not the MD5")
-        elif not stated and not legacy:
+        elif not stated and not (legacy or _older(head.get("LastModified"), written_before)):
             raise OSError(f"{key}: no S3 SHA-256 and no x-amz-meta-sha256 after a PUT")
         return digest
 
@@ -89,6 +109,10 @@ class Bucket:
                 for batch in pages.paginate(Bucket=self.name, Prefix=prefix):
                     keys.update(obj["Key"] for obj in batch.get("Contents", []))
         return keys
+
+
+def _older(modified: datetime | None, than: datetime | None) -> bool:
+    return modified is not None and than is not None and modified < than - CLOCK_MARGIN
 
 
 def local_md5(path: Path, digest: str) -> str:

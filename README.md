@@ -238,20 +238,40 @@ the same length and, when present, the same `x-amz-meta-sha256`. A store that re
 `x-amz-checksum-sha256` must return the same digest. Otherwise the `ETag` must equal the MD5 of the
 local bytes, as it does for a single-part PUT without encryption by a KMS key, and an object
 written by the uploader must carry `x-amz-meta-sha256` (metadata names are compared without
-case). Before its first PUT of an original it records `put_at`; only an object that answers
-that first try with 412 can be from before the metadata was sent, and is verified by length and
-`ETag` alone. Then it records `uploaded_at` and
-`remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
-that failed to load). It never replaces an existing object. Transient errors trigger retries
-with backoff. Unverified files stay pending across rounds and restarts, even after they leave
-the catalogue. Uploads cover all recorded feeds. Keep the bucket and local directory paired
-with the database as upload receipts refer to that destination.
+case). Before its first PUT of an original it records `put_at`. Only an object from before that
+PUT may lack the metadata, and is then verified by length and `ETag` alone: one that answers the
+first try of the first PUT with 412, or one whose `Last-Modified` is more than an hour before
+`put_at` (the hour allows for the store's clock and the database's to differ). Then it records
+`uploaded_at` and `remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
+that failed to load); when such a file loads later, these and `put_at` move with it. It never
+replaces an existing object. Transient errors trigger retries with backoff. Unverified files
+stay pending across rounds and restarts, even after they leave the catalogue. Uploads cover all
+recorded feeds. Keep the bucket and local directory paired with the database as upload receipts
+refer to that destination.
 
 Run `uv run originals-check 2026-01-05` from `python/` to compare a day's local files,
 database records and S3 objects. This read-only check exits nonzero for missing or extra
 files, differences in size or digest, and unverified uploads. It also reports legacy records
 without a known digest and files kept before a database connection could be made. The
 collector cannot verify those against a recorded digest until a new landing is recorded.
+
+### Checking a store without additional checksums
+
+The tests use a simulated store. Before relying on a store that keeps no additional checksums
+(HEAD with `x-amz-checksum-mode: ENABLED` returns no `x-amz-checksum-sha256`), run these steps
+once against it, with a scratch bucket and database:
+
+1. Configure `[s3]` for the scratch bucket and run `markets-collect` until a round has uploaded
+   a day. `originals-check <day>` must print that local originals, database and S3 agree, and a HEAD of
+   one object must show its `x-amz-meta-sha256` and no `x-amz-checksum-sha256`.
+2. Replace one uploaded object's bytes with others of the same length (delete it, put the new
+   bytes without metadata). `originals-check <day>` must report that the `ETag` is not the MD5.
+3. For an object from before the metadata: delete one object, put its original bytes back
+   without metadata, and wait more than an hour. Then set that row's `uploaded_at` and
+   `remote_sha256` to null, leaving `put_at` as it is, and let a round run. The log must show no
+   error for it, and the row must have `uploaded_at` again. Do the same with another object
+   without waiting the hour: its row must stay pending, logged as having no
+   `x-amz-meta-sha256` after a PUT.
 
 ## Configuration
 

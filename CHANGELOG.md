@@ -29,6 +29,11 @@ no stable API: a minor version may change any public item, and the entry says ho
   `market.late_events`. Store migration 3 lets `markets_ingest` reserve file version ids and
   refuses any update that moves the ingestion head back. `Event` moves to `market-core`;
   `market_ingest::Event` re-exports it.
+- An object without `x-amz-meta-sha256` whose `Last-Modified` is more than an hour before the
+  original's recorded first PUT is verified by size and `ETag` and recorded. Before, such an
+  object stayed pending for good when the first PUT was retried, failed or never sent.
+- When a file that failed to load loads later, its `uploaded_at`, `remote_sha256` and `put_at`
+  move with it to `files` or `file_versions`, so a verified upload is not sent again.
 
 ## [0.2.1] - 2026-12-19
 

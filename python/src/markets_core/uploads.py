@@ -4,7 +4,7 @@ import argparse
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import psycopg
@@ -29,7 +29,7 @@ class Record:
     bytes: int | None
     uploaded: bool
     remote_sha256: str | None
-    put: bool = False
+    put_at: datetime | None = None
 
     def local(self, root: Path) -> tuple[Path, str]:
         if not self.sha256 or self.bytes is None:
@@ -42,7 +42,7 @@ class Record:
 
 _RECORDS = """
     SELECT source, feed, name, day, sha256, bytes, uploaded_at IS NOT NULL AS uploaded, remote_sha256,
-        put_at IS NOT NULL AS put
+        put_at
     FROM kept_originals
 """
 
@@ -69,15 +69,23 @@ def upload_pending(conn: psycopg.Connection, root: Path, bucket: Bucket, stop: t
             after = (row.feed, row.name, row.sha256)
             try:
                 path, key = row.local(root)
-                if not row.put:
+                put_at = row.put_at
+                if put_at is None:
                     # Committed before the PUT, so a later 412 cannot pass for an older object.
-                    conn.execute(
+                    marked = conn.execute(
                         sql.SQL(
-                            "UPDATE {} SET put_at = now() WHERE feed = %s AND name = %s AND sha256 = %s"
+                            "UPDATE {} SET put_at = coalesce(put_at, now())"
+                            " WHERE feed = %s AND name = %s AND sha256 = %s RETURNING put_at"
                         ).format(sql.Identifier(row.source)),
                         after,
-                    )
-                remote = bucket.upload(key, path, row.sha256, row.bytes, earlier_put=row.put)
+                    ).fetchone()
+                    if marked is None:
+                        # Loaded since this page was read; the next round finds it where it went.
+                        continue
+                    (put_at,) = marked
+                remote = bucket.upload(
+                    key, path, row.sha256, row.bytes, put_at=put_at, earlier_put=row.put_at is not None
+                )
             except (OSError, ValueError, BotoCoreError, ClientError) as error:
                 log.warning("%s %s %s: upload pending: %s", *after, error)
                 continue
