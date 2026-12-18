@@ -1,0 +1,13 @@
+# The smoke test's configuration (.github/workflows/ci.yml, job compose): the stack's own
+# database, and the stand-in feed in ci/smoke/compose.yaml.
+
+[database]
+url = "postgresql://markets@db:5432/markets"
+
+[collector]
+feeds = ["lse-pre", "lse-post"]
+round_seconds = 5
+dmd_url = "http://feed:8080/api/web"
+
+[api]
+host = "0.0.0.0"

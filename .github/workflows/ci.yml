@@ -139,3 +139,148 @@ jobs:
           if git ls-files | grep -E '(^|/)(target|__pycache__|dist|\.venv|node_modules)/|\.(pyc|so)$'; then
             echo "::error::build output is tracked (above); remove it and rely on .gitignore"; exit 1
           fi
+
+  # The Docker Compose stack, as a user starts it: the image built from a clean checkout, then
+  # `docker compose up` with a stand-in feed (ci/smoke) until the API is healthy and rows have
+  # arrived. Run twice: with the stack's own database and the profile s3, and with a database
+  # outside the stack (examples/compose.external-db.yaml), and with the stack's own database on a
+  # slow first start (ci/smoke/slow-db-init.yaml), which `migrate` must wait out. The image size
+  # and the times go to the job's summary.
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [bundled, external, slow-first-start]
+        include:
+          - database: bundled
+            config: ci/smoke/bundled-db.toml
+            compose_file: compose.yaml:ci/smoke/compose.yaml
+            profiles: s3
+          - database: external
+            config: ci/smoke/external-db.toml
+            compose_file: compose.yaml:ci/smoke/compose.yaml:examples/compose.external-db.yaml:ci/smoke/external-db.yaml
+            profiles: ""
+          - database: slow-first-start
+            config: ci/smoke/bundled-db.toml
+            compose_file: compose.yaml:ci/smoke/compose.yaml:ci/smoke/slow-db-init.yaml
+            profiles: ""
+    services:
+      # Started for both runs, used by the external one only.
+      external-db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_USER: markets
+          POSTGRES_DB: markets
+          POSTGRES_PASSWORD: smoke-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U markets -d markets"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      COMPOSE_FILE: ${{ matrix.compose_file }}
+      COMPOSE_PROFILES: ${{ matrix.profiles }}
+      MARKETS_DATABASE_PASSWORD: smoke-password
+      S3_ACCESS_KEY_ID: smoke-access
+      S3_SECRET_ACCESS_KEY: smoke-secret-key
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the image
+        run: |
+          start=$(date +%s)
+          docker compose build
+          echo "BUILD_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+      - name: docker compose up
+        run: |
+          cp "${{ matrix.config }}" markets.toml
+          echo "UP_START=$(date +%s)" >> "$GITHUB_ENV"
+          docker compose up --detach --no-build
+      - name: The API answers /healthz
+        run: |
+          for _ in $(seq 120); do
+            if curl -fsS http://127.0.0.1:7100/healthz; then
+              echo "HEALTHY_SECONDS=$(( $(date +%s) - UP_START ))" >> "$GITHUB_ENV"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::the API did not answer within 120 seconds"; exit 1
+      - name: Quotes and trades arrived from the stand-in feed
+        run: |
+          count='
+          from markets_core import db, settings
+          with db.connect(settings.load().database_url) as conn:
+              print(*conn.execute("SELECT (SELECT count(*) FROM quotes), (SELECT count(*) FROM trades)").fetchone())
+          '
+          for _ in $(seq 120); do
+            read -r quotes trades < <(docker compose exec -T api python -c "$count") || true
+            echo "quotes: $quotes, trades: $trades"
+            if [ "${quotes:-0}" -gt 0 ] && [ "${trades:-0}" -gt 0 ]; then
+              echo "ROWS_SECONDS=$(( $(date +%s) - UP_START ))" >> "$GITHUB_ENV"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::no rows within 120 seconds"; exit 1
+      - name: The explorer and the API serve them
+        run: |
+          curl -fsS http://127.0.0.1:7100/ | grep -q '<div id="root">'
+          curl -fsS http://127.0.0.1:7100/api/feeds | tee /dev/stderr | grep -q lse-pre
+      - name: The README's command applies an edited markets.toml
+        run: |
+          # The command in the README's Quick start, after "After editing `markets.toml`".
+          apply=$(grep -A3 'After editing `markets.toml`' README.md | grep '^docker compose') \
+            || { echo "::error::no command after \"After editing \`markets.toml\`\" in README.md"; exit 1; }
+          echo "README: $apply"
+          before=$(docker compose ps --quiet collector)
+          sed -i 's/^round_seconds = 5$/round_seconds = 6/' markets.toml   # a new file, as editors write
+          grep -qx 'round_seconds = 6' markets.toml
+          $apply
+          test "$(docker compose ps --quiet collector)" != "$before" || { echo "::error::the collector was not restarted"; exit 1; }
+          for service in collector api; do
+            docker compose exec -T "$service" grep -qx 'round_seconds = 6' /srv/markets/markets.toml \
+              || { echo "::error::$service does not see the edited markets.toml"; exit 1; }
+          done
+          for _ in $(seq 60); do curl -fsS http://127.0.0.1:7100/healthz && exit 0; sleep 1; done
+          echo "::error::the API did not come back"; exit 1
+      - name: The profile s3 made its bucket and refuses unsigned requests
+        if: matrix.profiles == 's3'
+        run: |
+          test "$(docker compose ps --all --format '{{.ExitCode}}' s3-bucket)" = 0
+          docker compose logs s3-bucket
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7070/markets)
+          echo "unsigned request: HTTP $code"; test "$code" = 403
+          code=$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 \
+            --user "$S3_ACCESS_KEY_ID:$S3_SECRET_ACCESS_KEY" --head http://127.0.0.1:7070/markets)
+          echo "signed request: HTTP $code"; test "$code" = 200
+      - name: Image size and times
+        run: |
+          size=$(docker image inspect --format '{{.Size}}' markets-core:local)
+          {
+            echo "### Compose smoke test (${{ matrix.database }} database)"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| image size | $(( size / 1000000 )) MB |"
+            echo "| image build, no cache | ${BUILD_SECONDS} s |"
+            echo "| \`compose up\` to /healthz answering | ${HEALTHY_SECONDS} s |"
+            echo "| \`compose up\` to rows in the database | ${ROWS_SECONDS} s |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compose refuses to start without a database password
+        if: ${{ !cancelled() }}
+        run: |
+          for value in unset ""; do
+            if [ "$value" = unset ]; then run=(env -u MARKETS_DATABASE_PASSWORD); else run=(env MARKETS_DATABASE_PASSWORD=); fi
+            if out=$("${run[@]}" docker compose config --quiet 2>&1); then
+              echo "::error::docker compose accepted MARKETS_DATABASE_PASSWORD $value"; exit 1
+            fi
+            echo "MARKETS_DATABASE_PASSWORD $value: $out"
+            grep -q MARKETS_DATABASE_PASSWORD <<< "$out"
+          done
+      - name: Logs
+        if: always()
+        run: docker compose logs --no-color --timestamps
+      - name: docker compose down -v
+        if: always()
+        run: docker compose down --volumes --remove-orphans

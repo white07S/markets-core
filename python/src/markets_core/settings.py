@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import psycopg
 from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -28,6 +29,7 @@ from markets_core.feeds import BY_ID, FEEDS, Feed
 ROOT = Path(__file__).resolve().parents[3]  # the repository, when run from a checkout
 DEFAULT_USER_AGENT = f"markets-core/{__version__} (+https://github.com/white07S/markets-core)"
 DEFAULT_PATH = "markets.toml"
+DEFAULT_DMD_URL = "https://dmd.lseg.com/api/web"
 
 
 def _line(value: str) -> str:
@@ -50,6 +52,19 @@ def _header(value: str) -> str:
     if not re.fullmatch(r"[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?", value):
         raise ValueError("must be printable ASCII, without spaces at either end (it is an HTTP header)")
     return value
+
+
+def _http_url(value: str) -> str:
+    try:
+        url = httpx.URL(value)
+    except httpx.InvalidURL:
+        raise ValueError("not a URL") from None
+    if url.scheme not in ("http", "https") or not url.host:
+        raise ValueError("must be an http:// or https:// URL with a host")
+    if url.userinfo or url.query or url.fragment:
+        # A user, a password or a token in a query would be a secret written in the file.
+        raise ValueError("must not hold a user, a password, a query or a fragment")
+    return value.rstrip("/")
 
 
 # A value that must say something: not empty, not only spaces, one line.
@@ -149,6 +164,13 @@ class Collector(_Section):
         examples=["example-collector/1.0 (+https://example.com/contact)"],
     )
 
+    dmd_url: Annotated[str, AfterValidator(_http_url)] = Field(
+        default=DEFAULT_DMD_URL,
+        description="the DMD site's API, where the collector asks for the catalogue (`/files`) and "
+        "each file's download link (`/download`); change it only for a mirror or a test feed",
+        examples=["http://feed.example.com:8080/api/web"],
+    )
+
     @field_validator("feeds")
     @classmethod
     def _known_feeds(cls, ids: list[str] | None) -> list[str] | None:
@@ -233,6 +255,7 @@ class Settings:
     rechecks_per_round: int
     concurrency: int
     user_agent: str
+    dmd_url: str
     openfigi_key: str = field(repr=False)
     retention_days: int | None
     host: str
@@ -314,6 +337,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         rechecks_per_round=config.collector.rechecks_per_round,
         concurrency=config.collector.concurrency,
         user_agent=config.collector.user_agent or DEFAULT_USER_AGENT,
+        dmd_url=config.collector.dmd_url,
         openfigi_key=openfigi_key,
         retention_days=config.retention.days,
         host=config.api.host,

@@ -7,6 +7,7 @@ import pytest
 from markets_core.dmd import Client, DownloadError, FileRef, files, text
 from markets_core.feeds import BY_ID
 
+API = "https://dmd.example.com/api/web"  # collector.dmd_url
 CATALOGUE = {
     "result": {
         "initialPayloadResponse": {
@@ -38,7 +39,7 @@ def fake_site(request: httpx.Request) -> httpx.Response:
 
 
 def test_the_catalogue_lists_a_feeds_files_newest_first():
-    catalogue = Client(httpx.Client(transport=httpx.MockTransport(fake_site))).catalogue()
+    catalogue = Client(httpx.Client(transport=httpx.MockTransport(fake_site)), API).catalogue()
     refs = files(catalogue, BY_ID["lse-pre"])
     assert [r.name for r in refs] == [
         "XLON-pre-2026-01-05T10_01.csv",
@@ -53,17 +54,17 @@ def test_the_catalogue_is_asked_again_on_every_round():
     asked = []
 
     def site(request: httpx.Request) -> httpx.Response:
-        asked.append(request.url.path)
+        asked.append(str(request.url))
         return fake_site(request)
 
-    client = Client(httpx.Client(transport=httpx.MockTransport(site)))
+    client = Client(httpx.Client(transport=httpx.MockTransport(site)), API)
     client.catalogue()
     client.catalogue()
-    assert asked == ["/api/web/files", "/api/web/files"]
+    assert asked == [f"{API}/files", f"{API}/files"]
 
 
 def test_a_file_is_fetched_through_its_signed_link_and_read_without_bom():
-    client = Client(httpx.Client(transport=httpx.MockTransport(fake_site)))
+    client = Client(httpx.Client(transport=httpx.MockTransport(fake_site)), API)
     ref = FileRef("XLON-pre-2026-01-05T10_00.csv", "k1%3D", "2026-01-05", "10:00")
     content = client.content(ref)
     assert content.startswith(b"\xef\xbb\xbf")  # the bytes as published
@@ -82,7 +83,7 @@ def site_answering(download: httpx.Response):
             return httpx.Response(200, json={"result": {"preSignedUrl": signed}})
         return download
 
-    return Client(httpx.Client(transport=httpx.MockTransport(answer)))
+    return Client(httpx.Client(transport=httpx.MockTransport(answer)), API)
 
 
 REF = FileRef("XLON-pre-2026-01-05T10_00.csv", "k1", "2026-01-05", "10:00")

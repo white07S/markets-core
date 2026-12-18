@@ -22,6 +22,8 @@ rechecks_per_round = 4
 concurrency = 2
 # Sent to the feed and to OpenFIGI: name yourself and a way to reach you (one line).
 user_agent = "example-collector/1.0 (+https://example.com/contact)"
+# The DMD site's API, asked for the catalogue and the download links: a mirror or a test feed.
+dmd_url = "http://feed.example.com:8080/api/web"
 
 [originals]
 # Where each file's original bytes are kept, as <feed>/<date>/<name>.

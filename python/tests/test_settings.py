@@ -39,6 +39,15 @@ def test_the_minimal_example_loads_with_the_defaults():
     assert (s.host, s.port, s.originals_dir) == ("127.0.0.1", 8000, EXAMPLES / "originals")
     assert s.web_dir == ROOT / "web" / "dist" and s.theme_css is None
     assert s.user_agent.startswith("markets-core/")
+    assert s.dmd_url == "https://dmd.lseg.com/api/web"
+
+
+def test_the_compose_example_listens_on_every_interface_and_keeps_originals_in_its_volume():
+    s = load(EXAMPLES / "compose.toml", {})
+    assert conninfo_to_dict(s.database_url)["host"] == "db"
+    assert (s.host, s.port) == ("0.0.0.0", 8000)
+    # compose.yaml mounts the file at /srv/markets/markets.toml and a volume at /srv/markets/originals.
+    assert s.originals_dir == EXAMPLES / "originals"
 
 
 def test_the_full_example_sets_every_option():
@@ -55,6 +64,7 @@ def test_the_full_example_sets_every_option():
         rechecks_per_round=4,
         concurrency=2,
         user_agent="example-collector/1.0 (+https://example.com/contact)",
+        dmd_url="http://feed.example.com:8080/api/web",
         openfigi_key="example-key",
         retention_days=90,
         host="0.0.0.0",
@@ -64,6 +74,12 @@ def test_the_full_example_sets_every_option():
     )
     assert conninfo_to_dict(s.database_url)["password"] == "example-password"
     assert conninfo_to_dict(s.database_url)["sslmode"] == "require"
+
+
+@pytest.mark.parametrize("name", ["bundled-db.toml", "external-db.toml"])
+def test_the_compose_smoke_test_configurations_load(name):
+    s = load(ROOT / "ci" / "smoke" / name, {})
+    assert s.dmd_url == "http://feed:8080/api/web" and s.host == "0.0.0.0"
 
 
 def test_the_path_comes_from_markets_config(tmp_path):
@@ -265,11 +281,21 @@ def test_an_openfigi_key_that_cannot_be_sent_as_a_header_is_refused_without_echo
         (DB + "[collector]\nrechecks_per_round = 101\n", "collector.rechecks_per_round"),
         (DB + "[collector]\nround_seconds = 10000000000\n", "collector.round_seconds"),
         (DB + "[retention]\ndays = 2147483648\n", "retention.days"),
+        (DB + '[collector]\ndmd_url = ""\n', "collector.dmd_url"),
+        (DB + '[collector]\ndmd_url = "feed.example.com/api"\n', "collector.dmd_url"),
+        (DB + '[collector]\ndmd_url = "ftp://feed.example.com/api"\n', "collector.dmd_url"),
+        (DB + '[collector]\ndmd_url = "https://user:hunter2@feed.example.com/api"\n', "collector.dmd_url"),
+        (DB + '[collector]\ndmd_url = "https://feed.example.com/api?token=hunter2"\n', "collector.dmd_url"),
     ],
 )
 def test_a_blank_unsafe_or_out_of_range_value_is_refused(tmp_path, text, key):
     with pytest.raises(SettingsError, match=key):
         load(write(tmp_path, text), {})
+
+
+def test_the_dmd_url_is_kept_without_a_trailing_slash(tmp_path):
+    text = DB + '[collector]\ndmd_url = "http://127.0.0.1:8080/api/web/"\n'
+    assert load(write(tmp_path, text), {}).dmd_url == "http://127.0.0.1:8080/api/web"
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "0.0.0.0", "10.0.0.5"])

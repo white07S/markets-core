@@ -1,6 +1,6 @@
 """The DMD site's API: the catalogue of files, and a file's bytes.
 
-The site's data comes from `https://dmd.lseg.com/api/web`:
+The site's data comes from its API (`https://dmd.lseg.com/api/web`, collector.dmd_url):
   GET /files                       every file of the last two days, per market title
   GET /download?fileName=<key>     a short-lived signed link to one file
 """
@@ -12,8 +12,6 @@ from dataclasses import dataclass
 import httpx
 
 from markets_core.feeds import Feed
-
-API = "https://dmd.lseg.com/api/web"
 
 
 class DownloadError(Exception):
@@ -43,12 +41,13 @@ def files(catalogue: Catalogue, feed: Feed) -> list[FileRef]:
 
 
 class Client:
-    def __init__(self, http: httpx.Client):
+    def __init__(self, http: httpx.Client, api: str):
         self.http = http
+        self.api = api
 
     def catalogue(self) -> Catalogue:
         """Every file the site lists now; asked afresh on each call (once per collector round)."""
-        body = self.http.get(f"{API}/files").raise_for_status().json()
+        body = self.http.get(f"{self.api}/files").raise_for_status().json()
         details = body["result"]["initialPayloadResponse"]["fileDetails"]
         return {title: [_ref(f) for f in refs] for title, refs in details.items()}
 
@@ -56,7 +55,7 @@ class Client:
         """The file's bytes exactly as published (an archive stays compressed). Raises
         DownloadError for a failed request, an empty body or one shorter than announced."""
         try:
-            link = self.http.get(f"{API}/download", params={"fileName": ref.key.replace("%3D", "=")})
+            link = self.http.get(f"{self.api}/download", params={"fileName": ref.key.replace("%3D", "=")})
             url = link.raise_for_status().json()["result"]["preSignedUrl"]
             response = self.http.get(url).raise_for_status()
         except httpx.HTTPError as e:
