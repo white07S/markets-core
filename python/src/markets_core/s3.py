@@ -47,16 +47,20 @@ class Bucket:
                 # The previous PUT may have succeeded before its response or the DB update was lost.
                 if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                     raise
-        return self.verify(key, digest, size, md5)
+                return self.verify(key, digest, size, md5, existing=True)
+        return self.verify(key, digest, size, md5, existing=False)
 
-    def verify(self, key: str, digest: str, size: int, md5: str) -> str:
+    def verify(self, key: str, digest: str, size: int, md5: str, *, existing: bool) -> str:
         """Return the verified SHA-256. Without the store's SHA-256, trust the ETag of a
         single-part PUT, which is the MD5 of its bytes; `md5` was computed from the same
-        local bytes as `digest`. Objects from before `x-amz-meta-sha256` have no metadata."""
+        local bytes as `digest`. Only an `existing` object, which may predate
+        `x-amz-meta-sha256`, may lack that metadata then."""
         head = self.client.head_object(Bucket=self.name, Key=key, ChecksumMode="ENABLED")
         if head.get("ContentLength") != size:
             raise OSError(f"{key}: S3 size missing or different")
-        if head.get("Metadata", {}).get("sha256", digest) != digest:
+        # Metadata names are case-insensitive, and botocore keeps the case the store returns.
+        stated = {value for name, value in head.get("Metadata", {}).items() if name.lower() == "sha256"}
+        if stated - {digest}:
             raise OSError(f"{key}: S3 metadata SHA-256 different")
         if "ChecksumSHA256" in head:
             try:
@@ -67,6 +71,8 @@ class Bucket:
                 raise OSError(f"{key}: S3 SHA-256 different")
         elif head.get("ETag", "").strip('"').lower() != md5:
             raise OSError(f"{key}: no S3 SHA-256 and the ETag is not the MD5")
+        elif not stated and not existing:
+            raise OSError(f"{key}: no S3 SHA-256 and no x-amz-meta-sha256 after a PUT")
         return digest
 
     def keys(self, day: str) -> set[str]:

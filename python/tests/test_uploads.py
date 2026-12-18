@@ -77,6 +77,18 @@ MD5 = hashlib.md5(CONTENT).hexdigest()
             {"ContentLength": len(CONTENT), "ChecksumSHA256": CHECKSUM, "Metadata": {"sha256": "0" * 64}},
             "metadata",
         ),
+        # Our PUT succeeded, so the metadata must be there; only older objects may lack it.
+        ({"ContentLength": len(CONTENT), "ETag": f'"{MD5}"'}, "no x-amz-meta-sha256"),
+        # Metadata names are case-insensitive; botocore keeps the case the store returns.
+        ({"ContentLength": len(CONTENT), "ETag": f'"{MD5}"', "Metadata": {"Sha256": "0" * 64}}, "metadata"),
+        (
+            {
+                "ContentLength": len(CONTENT),
+                "ETag": f'"{MD5}"',
+                "Metadata": {"sha256": SHA.hexdigest(), "SHA256": "0" * 64},
+            },
+            "metadata",
+        ),
     ],
 )
 def test_a_successful_put_is_insufficient_without_a_matching_head(bucket, tmp_path, head, error):
@@ -94,8 +106,9 @@ class FakeS3:
     """An S3-compatible store behind botocore's real request path. Without `checksums` it
     keeps no additional checksums and answers HEAD with only the length, ETag and metadata."""
 
-    def __init__(self, bucket, checksums):
+    def __init__(self, bucket, checksums, keeps_metadata=True):
         self.checksums = checksums
+        self.keeps_metadata = keeps_metadata
         self.objects = {}
         self.puts = []
         bucket.client.meta.events.register("before-send.s3", self.respond)
@@ -111,7 +124,7 @@ class FakeS3:
             if key in self.objects:
                 return AWSResponse(request.url, 412, {}, raw)
             sha256 = request.headers["x-amz-meta-sha256"].decode()
-            self.objects[key] = (body, {"sha256": sha256})
+            self.objects[key] = (body, {"sha256": sha256} if self.keeps_metadata else {})
             return AWSResponse(request.url, 200, {"etag": f'"{hashlib.md5(body).hexdigest()}"'}, raw)
         assert request.method == "HEAD"
         if key not in self.objects:
@@ -148,6 +161,24 @@ def test_an_object_from_before_the_metadata_verifies_by_size_and_etag(bucket, tm
     path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
     assert bucket.upload(KEY, path, digest, len(CONTENT)) == digest
     assert store.objects[KEY] == (CONTENT, {})
+
+
+def test_metadata_names_are_compared_without_case(bucket, tmp_path):
+    path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    head = {"ContentLength": len(CONTENT), "ETag": f'"{MD5}"', "Metadata": {"SHA256": digest}}
+    with Stubber(bucket.client) as stub:
+        stub.add_response("put_object", {})
+        stub.add_response("head_object", head)
+        assert bucket.upload(KEY, path, digest, len(CONTENT)) == digest
+
+
+def test_a_new_upload_the_store_kept_without_metadata_is_not_recorded(bucket, tmp_path):
+    store = FakeS3(bucket, checksums=False, keeps_metadata=False)
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    conn = database(uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None))
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY]
+    conn.execute.assert_not_called()
 
 
 @pytest.mark.parametrize("checksums", [True, False])

@@ -118,7 +118,7 @@ def check(conn: psycopg.Connection, root: Path, bucket: Bucket, day: date) -> li
                 problems.append(f"{key}: missing in S3")
             else:
                 remote.remove(key)
-                bucket.verify(key, row.sha256, row.bytes, local_md5(path, row.sha256))
+                bucket.verify(key, row.sha256, row.bytes, local_md5(path, row.sha256), existing=True)
         except (OSError, ValueError, BotoCoreError, ClientError) as error:
             problems.append(f"{row.feed}/{row.name} {row.sha256}: {error}")
     problems.extend(f"{key}: unmatched local file" for key in sorted(local))
