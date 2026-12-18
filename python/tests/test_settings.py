@@ -1,9 +1,10 @@
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
-from markets_core.feeds import FEEDS
-from markets_core.settings import SettingsError, load
+from markets_core.feeds import BY_ID, FEEDS
+from markets_core.settings import Settings, SettingsError, load
 
 
 def test_nothing_set_gives_the_neutral_defaults():
@@ -20,20 +21,34 @@ def test_every_variable_is_read(tmp_path):
     s = load(
         {
             "MARKETS_DATABASE_URL": "postgresql://reader@db.example.com/markets",
-            "MARKETS_ORIGINALS_DIR": "/srv/markets/originals",
+            "MARKETS_ORIGINALS_DIR": str(tmp_path / "originals"),
             "MARKETS_FEEDS": "lse-pre, lse-post",
             "MARKETS_USER_AGENT": "example-agent/1.0",
             "MARKETS_OPENFIGI_KEY": "test-key",
             "MARKETS_RETENTION_DAYS": "30",
             "MARKETS_HOST": "0.0.0.0",
             "MARKETS_PORT": "9000",
-            "MARKETS_WEB_DIR": "/srv/markets/web",
+            "MARKETS_WEB_DIR": str(tmp_path / "web"),
             "MARKETS_THEME_CSS": str(theme),
         }
     )
-    assert [f.id for f in s.feeds] == ["lse-pre", "lse-post"]
-    assert (s.retention_days, s.port, s.openfigi_key, s.theme_css) == (30, 9000, "test-key", theme)
-    assert s.originals_dir == Path("/srv/markets/originals")
+    assert s == Settings(
+        database_url="postgresql://reader@db.example.com/markets",
+        originals_dir=tmp_path / "originals",
+        feeds=(BY_ID["lse-pre"], BY_ID["lse-post"]),
+        user_agent="example-agent/1.0",
+        openfigi_key="test-key",
+        retention_days=30,
+        host="0.0.0.0",
+        port=9000,
+        web_dir=tmp_path / "web",
+        theme_css=theme,
+    )
+    # Every field of Settings is one of the variables above: a new field needs a line here.
+    assert {f.name for f in fields(Settings)} == {
+        "database_url", "originals_dir", "feeds", "user_agent", "openfigi_key",
+        "retention_days", "host", "port", "web_dir", "theme_css",
+    }  # fmt: skip
 
 
 @pytest.mark.parametrize(

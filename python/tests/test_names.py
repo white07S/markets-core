@@ -33,9 +33,11 @@ def test_lookup_names_known_isins_marks_unknown_ones_and_waits_out_a_limit(monke
             ],
         )
 
-    monkeypatch.setattr(names.time, "sleep", lambda _: None)
+    slept = []
+    monkeypatch.setattr(names.time, "sleep", slept.append)
     http = httpx.Client(transport=httpx.MockTransport(answer))
     rows = names.lookup(http, ["GB0000000001", "ZZ0000000002"], key="test-key")
+    assert slept == [1]  # the reset OpenFIGI announced (0 s), plus one
     assert rows[0][:5] == ("GB0000000001", "ok", "EXAMPLE PLC", "EXM", "LN")
     assert rows[1][:2] == ("ZZ0000000002", "unknown")
     assert len(calls) == 2 and calls[1].headers["X-OPENFIGI-APIKEY"] == "test-key"
