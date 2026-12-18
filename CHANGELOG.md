@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 - Reference data (`sql/reference_data.sql`): foreign keys and the "one at a time" constraints are
   checked at commit, so a transaction's rows may come in any order; a check forced to run alone
   before its rows exist fails, and a row written later re-runs the checks it affects. A
