@@ -254,29 +254,3 @@ CREATE TABLE IF NOT EXISTS serving.trades_day (
     close           float8,
     UNIQUE NULLS NOT DISTINCT (feed, day, isin, venue, currency)
 );
-
--- Retention of the rows and their summaries together, run by a TimescaleDB job that
--- markets-migrate adds for retention.days (config: {"days": N}). Whole UTC days older than N days
--- lose their quotes and trades and, in the same transaction, their day summaries and minute
--- counts; a minute's file state stays, as the files table does. So a file of such a day arriving
--- later is summarised on its own. The chunks must be whole UTC days (the schema's); any other
--- interval makes the job fail, dropping nothing, rather than leave summaries of dropped rows.
-CREATE OR REPLACE PROCEDURE serving.drop_old_days(job_id integer, config jsonb)
-LANGUAGE plpgsql AS $$
-DECLARE
-    cut    date        := (now() AT TIME ZONE 'UTC')::date - (config ->> 'days')::integer;
-    cut_at timestamptz := cut::timestamp AT TIME ZONE 'UTC';
-BEGIN
-    IF EXISTS (SELECT FROM timescaledb_information.dimensions
-               WHERE hypertable_schema = current_schema() AND hypertable_name IN ('quotes', 'trades')
-                 AND time_interval IS DISTINCT FROM INTERVAL '1 day') THEN
-        RAISE EXCEPTION 'quotes and trades must be chunked by one day to drop their summaries with them';
-    END IF;
-    PERFORM drop_chunks('quotes', older_than => cut_at);
-    PERFORM drop_chunks('trades', older_than => cut_at);
-    DELETE FROM serving.quotes_day WHERE day < cut;
-    DELETE FROM serving.trades_day WHERE day < cut;
-    DELETE FROM serving.feed_minute WHERE minute < cut_at AND file_lines IS NULL;
-    UPDATE serving.feed_minute SET events = 0 WHERE minute < cut_at AND events <> 0;
-END
-$$;

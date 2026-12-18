@@ -9,18 +9,19 @@ schema `serving`). This module is their only writer.
 
 A day is the UTC day of a row's time (a quote's `ts`, a trade's publication), not the file's.
 
-Each file adds its rows to them in the transaction that takes it in (`add`), so a file is in the
-summaries exactly when its rows are in the tables. `rebuild` recomputes one day from the rows;
-`markets-rebuild DAY...` runs it. Both run the same statements (a rebuild into emptied rows), so a
-summary built file by file equals one built at once, up to the order floats were added in. Ties in
-time are broken by file name and line, so open, close and the last quote do not depend on the order
-files arrive in. Retention (`apply_retention`) drops whole days of rows and their summaries in one
-transaction.
+Each file adds its rows to them in the transaction that takes it in (`publish`), so a file is in
+the summaries exactly when its rows are in the tables. `rebuild` recomputes one day from the rows;
+`markets-rebuild DAY...` runs it. Both run the same statements (a rebuild, in the procedure
+serving.rebuild_day, into emptied rows), so a summary built file by file equals one built at once,
+up to the order floats were added in. Ties in time are broken by file name and line, so open,
+close and the last quote do not depend on the order files arrive in. Retention (the job
+serving.drop_old_days, `apply_retention`) drops whole days of rows and sums every day before the
+cut-off again from the rows left, in one transaction.
 """
 
 import argparse
 import logging
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date
 from time import monotonic
 
 import psycopg
@@ -31,9 +32,11 @@ from markets_core.settings import load_or_exit
 
 log = logging.getLogger("markets_core.serving")
 
-# Advisory locks per UTC day, (LOCK, days since 2000-01-01): a file takes those of the days its rows
-# and its minute fall in, shared; a rebuild takes its day's alone. So a file committed during a
-# rebuild of its day is neither lost nor counted twice, and files of other days do not wait.
+# Advisory locks. Per UTC day, (LOCK, days since EPOCH): a file takes those of the days its rows and
+# its minute fall in, shared; a rebuild takes its day's alone. So a file committed during a rebuild
+# of its day is neither lost nor counted twice, and files of other days do not wait. And LOCK on
+# its own: every file takes it shared, the retention job alone, so no file lands while expired
+# days are dropped and summed again. Each is taken before the file's rows go into the hypertable.
 LOCK = 0x5345_5256  # "SERV"
 EPOCH = date(2000, 1, 1)
 
@@ -157,41 +160,93 @@ def _trades(source: str) -> str:
     )
 
 
-def add(cur: psycopg.Cursor, table: str, batch: str, feed: str, name: str) -> None:
-    """Adds one file to the summaries, inside the transaction that takes it in: its rows, already
-    copied into the temporary table `batch` (shaped like `table`, quotes or trades), and its minute.
-    Rows are locked table by table, each in key order, so concurrent files cannot deadlock."""
+def publish(cur: psycopg.Cursor, table: str, batch: str, feed: str, name: str) -> None:
+    """Moves one file's rows from the temporary table `batch` (shaped like `table`, quotes or
+    trades) into `table` and adds them and the file's minute to the summaries, inside the
+    transaction that takes the file in. The locks come first (see LOCK); then rows are locked
+    table by table, each in key order, so concurrent files cannot deadlock."""
     at = "ts" if table == "quotes" else "published"
+    cur.execute("SELECT pg_advisory_xact_lock_shared(%s)", [LOCK])
     days = cur.execute(
         f"SELECT DISTINCT ({at} AT TIME ZONE 'UTC')::date FROM {batch}"
         " UNION SELECT day FROM files WHERE feed = %s AND name = %s",
         [feed, name],
     ).fetchall()
     _lock(cur, [d for (d,) in days], shared=True)
+    cur.execute(f"INSERT INTO {table} SELECT * FROM {batch}")
     cur.execute(_minutes([_event_minutes(batch, at), _file_minutes("feed = %s AND name = %s")]), [feed, name])
     cur.execute(_quotes(batch) if table == "quotes" else _trades(batch))
+
+
+def _procedures() -> list[str]:
+    """serving.rebuild_day(day) and the retention job serving.drop_old_days, as SQL. They hold the
+    statements above, so a rebuild in Python, at an upgrade or by the retention job is the same."""
+    quotes = "(SELECT * FROM quotes WHERE ts >= day_start AND ts < day_end) AS src"
+    trades = "(SELECT * FROM trades WHERE published >= day_start AND published < day_end) AS src"
+    rebuild = [
+        f"PERFORM pg_advisory_xact_lock({LOCK}, the_day - DATE '{EPOCH}')",
+        "DELETE FROM serving.feed_minute WHERE minute >= day_start AND minute < day_end",
+        "DELETE FROM serving.quotes_day WHERE day = the_day",
+        "DELETE FROM serving.trades_day WHERE day = the_day",
+        _minutes(
+            [
+                _event_minutes(quotes, "ts"),
+                _event_minutes(trades, "published"),
+                _file_minutes("day = the_day"),
+            ]
+        ),
+        _quotes(quotes),
+        _trades(trades),
+    ]
+    body = ";\n    ".join(rebuild)
+    return [
+        f"""CREATE OR REPLACE PROCEDURE serving.rebuild_day(the_day date) LANGUAGE plpgsql AS $body$
+DECLARE
+    day_start timestamptz := the_day::timestamp AT TIME ZONE 'UTC';
+    day_end   timestamptz := (the_day + 1)::timestamp AT TIME ZONE 'UTC';
+BEGIN
+    {body};
+END
+$body$""",
+        # Whole UTC days older than config.days lose their rows (chunks wholly before the cut-off),
+        # and every day before the cut-off that still has summaries is summed again from the rows
+        # left: none for a dropped day, all of them for a day a longer chunk still holds. A minute's
+        # file state stays, as the files table does.
+        f"""CREATE OR REPLACE PROCEDURE serving.drop_old_days(job_id integer, config jsonb)
+LANGUAGE plpgsql AS $body$
+DECLARE
+    cut    date        := (now() AT TIME ZONE 'UTC')::date - (config ->> 'days')::integer;
+    cut_at timestamptz := cut::timestamp AT TIME ZONE 'UTC';
+    d      date;
+BEGIN
+    PERFORM pg_advisory_xact_lock({LOCK});
+    PERFORM drop_chunks('quotes', older_than => cut_at);
+    PERFORM drop_chunks('trades', older_than => cut_at);
+    FOR d IN
+        SELECT day FROM serving.quotes_day WHERE day < cut
+        UNION SELECT day FROM serving.trades_day WHERE day < cut
+        UNION SELECT (minute AT TIME ZONE 'UTC')::date FROM serving.feed_minute
+              WHERE minute < cut_at AND events > 0
+        ORDER BY 1
+    LOOP
+        CALL serving.rebuild_day(d);
+    END LOOP;
+END
+$body$""",
+    ]
+
+
+def install(conn: psycopg.Connection) -> None:
+    """Creates or replaces the procedures (`_procedures`); markets-migrate runs it."""
+    for statement in _procedures():
+        conn.execute(statement)
 
 
 def rebuild(conn: psycopg.Connection, day: date) -> None:
     """Recomputes one UTC day of every feed from the rows and the files held, in one transaction.
     Files of other days do not wait for it."""
-    start = datetime.combine(day, time(0), UTC)
-    p = {"start": start, "end": start + timedelta(days=1), "day": day}
-    quotes = "(SELECT * FROM quotes WHERE ts >= %(start)s AND ts < %(end)s) AS src"
-    trades = "(SELECT * FROM trades WHERE published >= %(start)s AND published < %(end)s) AS src"
     with conn.transaction():
-        _lock(conn, [day], shared=False)
-        conn.execute("DELETE FROM serving.feed_minute WHERE minute >= %(start)s AND minute < %(end)s", p)
-        conn.execute("DELETE FROM serving.quotes_day WHERE day = %(day)s", p)
-        conn.execute("DELETE FROM serving.trades_day WHERE day = %(day)s", p)
-        minutes = [
-            _event_minutes(quotes, "ts"),
-            _event_minutes(trades, "published"),
-            _file_minutes("day = %(day)s"),
-        ]
-        conn.execute(_minutes(minutes), p)
-        conn.execute(_quotes(quotes), p)
-        conn.execute(_trades(trades), p)
+        conn.execute("CALL serving.rebuild_day(%s)", [day])
 
 
 def rebuild_all(conn: psycopg.Connection) -> None:

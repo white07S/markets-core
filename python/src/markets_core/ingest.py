@@ -244,8 +244,7 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
         with cur.copy(f"COPY batch ({', '.join(columns)}) FROM STDIN") as copy:
             for row in parsed.rows:
                 copy.write_row(row)
-        cur.execute(f"INSERT INTO {table} SELECT * FROM batch")
-        serving.add(cur, table, "batch", feed.id, ref.name)
+        serving.publish(cur, table, "batch", feed.id, ref.name)
         isin = columns.index("isin")
         names.enqueue(conn, {row[isin] for row in parsed.rows})
     return parsed

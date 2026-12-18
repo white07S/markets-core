@@ -11,11 +11,13 @@ start; `markets-migrate` runs it.
    That can take a while on a large database, and is logged as it happens. The old aggregate's
    TimescaleDB jobs are paused just before it is dropped (a refresh still running would fail the
    drop), and scheduled again if the rebuild fails.
-4. **Serving summaries** (markets_core.serving): a database from before version 4 has rows but no
-   summaries of them; every day held is rebuilt from its rows, one transaction per day, logged.
+4. **Serving summaries** (markets_core.serving): their procedures are created or replaced.
 5. **Retention:** with retention.days set, rows (with their serving summaries) and per-minute
    aggregates older than that many days are dropped by TimescaleDB jobs; unset, any such job is
-   removed.
+   removed. An older version's retention policies on the rows are stopped first.
+6. **Summaries of a database from before version 4**, which has rows but no summaries of them:
+   every day held is rebuilt from its rows, one transaction per day, logged. After retention, so
+   no old policy drops rows already summed.
 """
 
 import hashlib
@@ -65,9 +67,11 @@ def migrate(conn: psycopg.Connection, retention_days: int | None, sql: Path = SQ
     apply_schema(conn, (sql / "schema.sql").read_text(encoding="utf-8"))
     for name in AGGREGATES:
         apply_aggregate(conn, name, (sql / "aggregates" / f"{name}.sql").read_text(encoding="utf-8"))
+    serving.install(conn)
+    # Retention first: TimescaleDB's policies of an older version drop rows without their summaries.
+    apply_retention(conn, retention_days)
     if found is None or found < SERVING_SINCE:
         serving.rebuild_all(conn)
-    apply_retention(conn, retention_days)
     conn.execute(
         "INSERT INTO schema_version (version) VALUES (%s)"
         " ON CONFLICT (only_row) DO UPDATE SET version = excluded.version, applied_at = now()",
@@ -229,6 +233,17 @@ def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
     """Replaces every retention job of RETAINED with one for `days`, or with none, in one
     transaction: a failure part way leaves the jobs as they were. The aggregates have TimescaleDB's
     retention policies; the rows are dropped with their summaries by serving's own job."""
+    # An older version's policies on the rows: stopped first, so none is still dropping rows.
+    pause_jobs(
+        conn,
+        [
+            job
+            for (job,) in conn.cursor(row_factory=tuple_row).execute(
+                "SELECT job_id FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'"
+                " AND hypertable_schema = current_schema() AND hypertable_name IN ('quotes', 'trades')"
+            )
+        ],
+    )
     with conn.transaction():
         for name in RETAINED:
             conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])

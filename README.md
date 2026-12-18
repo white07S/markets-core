@@ -159,7 +159,7 @@ use.
   coverage read these, not the rows or the per-minute aggregates; a shorter window reads the
   per-minute aggregates. `markets-rebuild 2026-01-05 [...]` recomputes days from the rows held
   and the files of the day being rebuilt wait while it runs. Retention drops a day's rows and its
-  summaries together; its coverage stays, as its files do.
+  summaries together (files wait while its job runs); its coverage stays, as its files do.
 - **Names instruments** from [OpenFIGI](https://www.openfigi.com/api), preferring the home market's
   listing, within OpenFIGI's rate limits; unknown ISINs are asked again after a week.
 - **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/coverage`, `…/instruments`, `…/candles`,
