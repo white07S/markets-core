@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { endAfter, lastMinuteOf, outcome, pageCount, sameView, shownIndex, windowEnd } from "./view";
+import { coverageNote, endAfter, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, shownIndex, windowEnd } from "./view";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -73,5 +73,51 @@ describe("outcome", () => {
   it("shows loading until there is data, then the data", () => {
     expect(outcome({ isError: false, error: null, data: undefined })).toEqual({ state: "loading" });
     expect(outcome({ isError: false, error: null, data: 1 })).toEqual({ state: "ready", data: 1 });
+  });
+});
+
+describe("gaps", () => {
+  const spans = gapSpans("2026-01-05", [
+    { from: "10:02:00", to: "10:03:00" },
+    { from: "10:06:00", to: "10:06:00" },
+  ]);
+
+  it("reads the API's gaps as minutes of the day, in UTC", () => {
+    expect(spans).toEqual([
+      { from: at("2026-01-05T10:02:00Z"), to: at("2026-01-05T10:03:00Z") },
+      { from: at("2026-01-05T10:06:00Z"), to: at("2026-01-05T10:06:00Z") },
+    ]);
+  });
+
+  it("shades each missing minute half a minute either side, so a single one shows", () => {
+    expect(gapAreas(spans, at("2026-01-05T10:00:00Z"), at("2026-01-05T10:10:00Z"))).toEqual([
+      { x1: at("2026-01-05T10:01:30Z"), x2: at("2026-01-05T10:03:30Z") },
+      { x1: at("2026-01-05T10:05:30Z"), x2: at("2026-01-05T10:06:30Z") },
+    ]);
+  });
+
+  it("cuts gaps to the chart's span and leaves out those outside it", () => {
+    expect(gapAreas(spans, at("2026-01-05T10:03:00Z"), at("2026-01-05T10:05:00Z"))).toEqual([
+      { x1: at("2026-01-05T10:03:00Z"), x2: at("2026-01-05T10:03:30Z") },
+    ]);
+    expect(gapAreas(spans, at("2026-01-05T11:00:00Z"), at("2026-01-05T12:00:00Z"))).toEqual([]);
+  });
+
+  it("knows which minutes had no file", () => {
+    expect(missingAt(spans, at("2026-01-05T10:03:00Z"))).toBe(true);
+    expect(missingAt(spans, at("2026-01-05T10:04:00Z"))).toBe(false);
+    expect(missingAt([], at("2026-01-05T10:03:00Z"))).toBe(false);
+  });
+});
+
+describe("coverageNote", () => {
+  it("says how many minutes are missing, and empty ones when there are any", () => {
+    expect(coverageNote({ expected: 600, empty: 0, missing: 3 })).toBe("3 minutes missing");
+    expect(coverageNote({ expected: 600, empty: 1, missing: 1 })).toBe("1 minute missing · 1 minute empty");
+    expect(coverageNote({ expected: 1440, empty: 0, missing: 1200 })).toBe("1,200 minutes missing");
+  });
+  it("says so when nothing is missing, and nothing for a day without files", () => {
+    expect(coverageNote({ expected: 600, empty: 2, missing: 0 })).toBe("no minutes missing · 2 minutes empty");
+    expect(coverageNote({ expected: 0, empty: 0, missing: 0 })).toBe("");
   });
 });
