@@ -16,6 +16,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import httpx
 import psycopg
@@ -425,8 +426,8 @@ def test_rebuilding_an_aggregate_keeps_the_jobs_of_a_namesake_in_another_schema(
 def test_stopping_jobs_leaves_another_databases_workers_alone(conn):
     """Job ids are per database, so a job in another database can run under the same
     application name ("<policy> [<id>]") as one stopped here."""
-    other_db = "markets_test_other"
-    conn.execute(f"DROP DATABASE IF EXISTS {other_db} WITH (FORCE)")
+    # A name of its own: never touch a database this test did not create.
+    other_db = f"markets_test_{uuid4().hex}"
     conn.execute(f"CREATE DATABASE {other_db}")
     conn.execute(SLOW_JOB)
     try:
@@ -458,7 +459,7 @@ def test_stopping_jobs_leaves_another_databases_workers_alone(conn):
             migrate.stop_jobs(conn, [here], timeout=5)
             assert count(conn, running, other_db, name) == 1
     finally:
-        conn.execute(f"DROP DATABASE IF EXISTS {other_db} WITH (FORCE)")
+        conn.execute(f"DROP DATABASE {other_db} WITH (FORCE)")
 
 
 def test_an_aggregate_from_an_earlier_schema_is_rebuilt_with_the_data_held(bare, caplog):
@@ -518,9 +519,19 @@ def test_rebuild_refuses_and_names_dependent_views(conn):
     assert not migrate.apply_aggregate(conn, "trades_1m", sql)
 
 
+def scheduled(conn, name: str) -> list[tuple[int, bool]]:
+    rows = conn.execute(
+        "SELECT job_id, scheduled FROM timescaledb_information.jobs WHERE hypertable_name = %s ORDER BY job_id",
+        [name],
+    )
+    return [(r["job_id"], r["scheduled"]) for r in rows]
+
+
 @pytest.mark.parametrize("failure", ["create", "policy", "refresh", "late_dependency", "record"])
 def test_failed_rebuild_keeps_the_original_and_its_hash(conn, store, failure):
     before = oid(conn, "trades_1m")
+    jobs = scheduled(conn, "trades_1m")
+    assert jobs and all(on for _, on in jobs)
     sql = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text()
     edited = sql.replace("AS high", "AS peak")
     if failure == "create":
@@ -542,6 +553,7 @@ def test_failed_rebuild_keeps_the_original_and_its_hash(conn, store, failure):
     if failure == "refresh":
         assert "division by zero" in str(error.value)
     assert oid(conn, "trades_1m") == before
+    assert scheduled(conn, "trades_1m") == jobs
     conn.execute("SELECT high FROM trades_1m")
     assert not migrate.apply_aggregate(conn, "trades_1m", sql)
     assert count(conn, "SELECT count(*) AS n FROM timescaledb_information.continuous_aggregates") == 2
@@ -554,9 +566,35 @@ def test_a_day_counts_its_files_the_aggregates_cover_only_once_they_are_refreshe
     store(conn, pre, PRE_FILE, PRE)
     day = lambda: queries.days(conn)["lse-pre"][0]
     assert (day()["files"], day()["aggregated"]) == (1, 0)
-    match = ingest.NAME.fullmatch(PRE_FILE)
-    collect.refresh(conn, [(pre, dmd.FileRef(PRE_FILE, "key", match[2], f"{match[3]}:{match[4]}"))])
+    collect.refresh_pending(conn)
     assert (day()["files"], day()["aggregated"]) == (1, 1)
+
+
+def aggregated(conn) -> dict[str, int]:
+    return {feed: days[0]["aggregated"] for feed, days in queries.days(conn).items()}
+
+
+def test_a_failed_refresh_leaves_its_files_pending_and_is_retried(conn, store):
+    """Quotes refreshed, trades failed: the quotes count as covered at once, the trades stay
+    pending (their totals may be the old ones) until a later round refreshes them."""
+    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
+    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+    conn.execute("ALTER MATERIALIZED VIEW trades_1m RENAME TO trades_1m_away")
+    try:
+        with pytest.raises(psycopg.Error):
+            collect.refresh_pending(conn)
+    finally:
+        conn.execute("ALTER MATERIALIZED VIEW trades_1m_away RENAME TO trades_1m")
+    assert aggregated(conn) == {"lse-pre": 1, "lse-post": 0}
+    collect.refresh_pending(conn)
+    assert aggregated(conn) == {"lse-pre": 1, "lse-post": 1}
+    assert count(conn, "SELECT sum(trades) AS n FROM trades_1m") > 0
+
+
+def test_rebuilding_one_aggregate_leaves_the_other_kinds_files_pending(conn, store):
+    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+    _rebuild(conn, "quotes_1m")
+    assert aggregated(conn) == {"lse-post": 0}
 
 
 def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn, store):
