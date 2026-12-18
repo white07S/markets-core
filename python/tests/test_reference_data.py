@@ -1,10 +1,12 @@
 """The reference-data schema (sql/reference_data.sql, schema `ref`) next to the main schema: applied
-twice after `markets-migrate`, then the worked rows and the SQL test file, whose assertions raise;
-then what one connection cannot test: two writers at once, and the isolation level. Needs
+twice after `markets-migrate`, then the worked rows, the warrant extension (with what it must not
+change) and the SQL test file, whose assertions raise; then what one connection cannot test: two
+writers at once, and the isolation level. Needs
 MARKETS_TEST_DATABASE_URL like test_database.py; unset, it is skipped. The SQL files also run on
 their own in CI's `sql` job.
 """
 
+import json
 import os
 import threading
 import time
@@ -61,16 +63,64 @@ def new_link(conn: psycopg.Connection, feed: str) -> None:
     )
 
 
+# What the existing rows answer, each row as text: the as-of reads on several days, at a fixed
+# moment of belief in the past and one after everything was recorded; every identifier; every
+# instrument's class; every decision as ref.why explains it.
+DAYS = ["2023-06-01", "2024-03-28", "2025-07-02", "2026-01-15", "2026-03-02", "2026-06-01"]
+BELIEFS = ["2025-01-01 00:00Z", "2100-01-01 00:00Z"]
+READS = {
+    "listings": "SELECT x::text FROM ref.listings_as_of(%s, %s) x",
+    "series": "SELECT x::text FROM ref.series_as_of(%s, %s) x",
+}
+TABLES = {
+    "identifiers": "SELECT (identifier_id, scheme, scope, value, object_kind,"
+    " coalesce(entity_id, instrument_id, listing_id), valid, known, resolution_id)::text FROM ref.identifier",
+    "instruments": "SELECT (instrument_id, class)::text FROM ref.instrument",
+    "decisions": "SELECT ref.why(resolution_id)::text FROM ref.resolution",
+}
+
+
+def snapshot(conn: psycopg.Connection) -> dict[str, set[str]]:
+    out = {name: {r[0] for r in conn.execute(sql)} for name, sql in TABLES.items()}
+    for name, sql in READS.items():
+        for day in DAYS:
+            for belief in BELIEFS:
+                out[f"{name} {day} {belief}"] = {r[0] for r in conn.execute(sql, [day, belief])}
+    return out
+
+
 @pytest.fixture(scope="module")
 def loaded():
-    """The main schema, the reference schema (twice) and the worked rows, committed."""
+    """The main schema, the reference schema (twice), the worked rows and the warrant extension,
+    committed; with what the as-of reads answered before and after the extension."""
     with connect(autocommit=True) as conn:
         conn.execute("SET client_min_messages = warning")
         conn.execute("DROP SCHEMA IF EXISTS ref CASCADE")
         migrate.migrate(conn, None)
         for name in ("reference_data.sql", "reference_data.sql", "reference_data_examples.sql"):
             run_file(conn, name)
-    return URL
+        before = snapshot(conn)
+        run_file(conn, "reference_data_warrant.sql")
+        after = snapshot(conn)
+    return before, after
+
+
+def test_adding_a_family_keeps_every_existing_id_and_answer(loaded):
+    """The warrant adds rows of its own (instrument 231, listing 421, entity 129, decisions
+    191-196) and changes nothing that was there: every earlier answer is still given."""
+    before, after = loaded
+    for name, rows in before.items():
+        assert rows <= after[name], f"{name}: lost {sorted(rows - after[name])}"
+    added = {name: after[name] - before[name] for name in after}
+    assert added["instruments"] == {"(231,warrant)"}
+    assert len(added["identifiers"]) == 4  # its LEI, ISIN, ticker and line id
+    assert {json.loads(w)["resolution_id"] for w in added["decisions"]} == set(range(191, 197))
+    new_lines = {
+        name: rows for name, rows in added.items() if name.startswith(("listings", "series")) and rows
+    }
+    # Its line, on the one day it was admitted, as now believed; no series is added.
+    assert set(new_lines) == {"listings 2026-06-01 2100-01-01 00:00Z"}
+    assert all(row.startswith("(421,231,") for row in new_lines["listings 2026-06-01 2100-01-01 00:00Z"])
 
 
 def test_the_sql_tests_pass_next_to_the_main_schema(loaded):
