@@ -1,3 +1,4 @@
+import json
 import tomllib
 import types
 import typing
@@ -31,9 +32,7 @@ def schema() -> dict[str, typing.Any]:
 
 def test_the_minimal_example_loads_with_the_defaults():
     s = load(EXAMPLES / "minimal.toml", SECRETS)
-    assert conninfo_to_dict(s.database_url) == {
-        "user": "markets", "host": "127.0.0.1", "port": "5432", "dbname": "markets", "password": "example-password",
-    }  # fmt: skip
+    assert s.database_url == "postgresql://markets@127.0.0.1:5432/markets"
     assert s.feeds == FEEDS and s.retention_days is None and s.openfigi_key == ""
     assert (s.round_seconds, s.concurrency) == (30, 4)
     assert (s.host, s.port, s.originals_dir) == ("127.0.0.1", 8000, EXAMPLES / "originals")
@@ -111,9 +110,9 @@ def test_a_bad_file_is_refused_naming_the_key(tmp_path, text, message):
 @pytest.mark.parametrize(
     "text, message",
     [
-        ('[database]\nurl = "postgresql://markets:hunter2@db.example.com/markets"\n', "database.url: holds a password"),
-        ('[database]\nurl = "host=db.example.com password=hunter2"\n', "database.url: holds a password"),
-        ('[database]\nurl = "postgresql:///m?password=hunter2"\n', "database.url: holds a password"),
+        ('[database]\nurl = "postgresql://markets:hunter2@db.example.com/markets"\n', "database.url: holds password, a secret"),
+        ('[database]\nurl = "host=db.example.com password=hunter2"\n', "database.url: holds password, a secret"),
+        ('[database]\nurl = "postgresql:///m?password=hunter2"\n', "database.url: holds password, a secret"),
         # a value where the name of a variable belongs
         ('[database]\nurl = "postgresql:///m"\n[names]\nopenfigi_key_env = "ab-12-cd"\n', "names.openfigi_key_env"),
         ('[database]\nurl = "postgresql:///m"\n[names]\nopenfigi_key = "ab12cd"\n', "names.openfigi_key: unknown"),
@@ -125,25 +124,13 @@ def test_a_secret_written_in_the_file_is_refused(tmp_path, text, message):
     assert "hunter2" not in str(e.value)
 
 
-@pytest.mark.parametrize(
-    "text, message",
-    [
-        ('[database]\nurl = "postgresql:///m"\npassword_env = "DB_PASSWORD"\n', "database.password_env"),
-        ('[database]\nurl = "postgresql:///m"\n[names]\nopenfigi_key_env = "FIGI_KEY"\n', "names.openfigi_key_env"),
-    ],
-)  # fmt: skip
-def test_a_named_secret_must_be_set(tmp_path, text, message):
-    with pytest.raises(SettingsError, match=f"{message}: the environment variable [A-Z_]+ is not set"):
-        load(write(tmp_path, text), {"DB_PASSWORD": "", "OTHER": "x"})
-
-
 def test_a_missing_file_is_refused_naming_the_path(tmp_path):
     with pytest.raises(SettingsError, match="nothing.toml: cannot read"):
         load(tmp_path / "nothing.toml", {})
 
 
-def readme_options() -> dict[str, list[str]]:
-    """The README's Configuration table, by option: [type, default, meaning]."""
+def readme_rows() -> list[list[str]]:
+    """The rows of the README's Configuration table, as written (Markdown inside cells kept)."""
     tokens = MarkdownIt("commonmark").enable("table").parse((ROOT / "README.md").read_text())
     tables: list[list[list[str]]] = []
     in_table = False
@@ -155,8 +142,8 @@ def readme_options() -> dict[str, list[str]]:
             tables[-1].append([])
         elif in_table and t.type == "inline":
             tables[-1][-1].append(t.content)
-    (table,) = [t for t in tables if t[0] == ["Option", "Type", "Default", "Meaning"]]
-    return {row[0].strip("`"): row[1:] for row in table[1:]}
+    (table,) = [t for t in tables if t[0][0] == "Option"]
+    return table
 
 
 def type_word(annotation) -> str:
@@ -172,11 +159,117 @@ def type_word(annotation) -> str:
     return {str: "string", int: "integer"}[annotation]
 
 
-def test_the_readme_lists_every_option_with_its_type_and_whether_it_is_required():
-    documented = readme_options()
-    assert set(documented) == set(schema())
+def type_text(f) -> str:
+    ge = next((m.ge for m in f.metadata if hasattr(m, "ge")), None)
+    le = next((m.le for m in f.metadata if hasattr(m, "le")), None)
+    bounds = f", {ge} to {le}" if le is not None else f", {ge} or more" if ge is not None else ""
+    return type_word(f.annotation) + bounds
+
+
+def expected_row(key: str, f) -> list[str]:
+    default = (
+        "required" if f.is_required() else "unset" if f.default is None else f"`{json.dumps(f.default)}`"
+    )
+    return [f"`{key}`", type_text(f), default, f.description, f"`{json.dumps(f.examples[0])}`"]
+
+
+def test_the_readme_table_is_the_schema_row_for_row():
+    """Type with its bounds, default, meaning and example, once per option, in the schema's order.
+    On a difference, the expected table is printed to paste into the README."""
+    expected = [["Option", "Type", "Default", "Meaning", "Example"]]
+    expected += [expected_row(key, f) for key, f in schema().items()]
+    table = "\n".join("| " + " | ".join(row) + " |" for row in expected)
+    assert readme_rows() == expected, table
+
+
+def test_the_full_example_uses_the_schema_examples():
+    with (EXAMPLES / "full.toml").open("rb") as f:
+        raw = tomllib.load(f)
     for key, f in schema().items():
-        kind, default, meaning = documented[key]
-        assert kind == type_word(f.annotation), key
-        assert (default == "required") == f.is_required(), key
-        assert meaning, key
+        section, name = key.split(".")
+        assert raw[section][name] == f.examples[0], key
+
+
+# Review of the first version: each case below was accepted before.
+
+DB = '[database]\nurl = "postgresql:///m"\n'
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "host=db.example.com sslpassword=hunter2",
+        "postgresql://db.example.com/m?oauth_client_secret=hunter2",
+        "host=db.example.com scram_client_key=hunter2",
+    ],
+)
+def test_every_secret_connection_option_is_refused_without_echoing_it(tmp_path, url):
+    with pytest.raises(SettingsError, match="database.url") as e:
+        load(write(tmp_path, f'[database]\nurl = "{url}"\n'), {})
+    assert "hunter2" not in str(e.value)
+
+
+@pytest.mark.parametrize("option", ["database.password_env", "names.openfigi_key_env"])
+def test_an_unset_secret_variable_is_reported_without_its_name(tmp_path, option):
+    # Someone pasted the secret itself where the variable's name belongs; it fits the pattern.
+    section, key = option.split(".")
+    text = f'[database]\nurl = "postgresql:///m"\n{key} = "Hunter2Secret"\n'
+    if section == "names":
+        text = DB + f'[names]\n{key} = "Hunter2Secret"\n'
+    with pytest.raises(SettingsError, match=option) as e:
+        load(write(tmp_path, text), {})
+    assert "Hunter2Secret" not in str(e.value)
+
+
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+@pytest.mark.parametrize(
+    "text, key",
+    [
+        (DB + "password_env = \"PW\"\n", "database.password_env"),
+        (DB + "[names]\nopenfigi_key_env = \"PW\"\n", "names.openfigi_key_env"),
+    ],
+)  # fmt: skip
+def test_a_blank_secret_is_refused(tmp_path, text, key, value):
+    with pytest.raises(SettingsError, match=f"{key}: the environment variable it names is not set"):
+        load(write(tmp_path, text), {"PW": value})
+
+
+@pytest.mark.parametrize("value", ["key-with-newline\n", "key with space", "kéy"])
+def test_an_openfigi_key_that_cannot_be_sent_as_a_header_is_refused_without_echoing_it(tmp_path, value):
+    with pytest.raises(SettingsError, match="names.openfigi_key_env") as e:
+        load(write(tmp_path, DB + '[names]\nopenfigi_key_env = "KEY"\n'), {"KEY": value})
+    assert value.strip() not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "text, key",
+    [
+        ('[database]\nurl = ""\n', "database.url"),
+        ('[database]\nurl = "   "\n', "database.url"),
+        (DB + '[collector]\nuser_agent = ""\n', "collector.user_agent"),
+        (DB + '[collector]\nuser_agent = "agent/1.0\\nX-Injected: 1"\n', "collector.user_agent"),
+        (DB + '[originals]\ndir = ""\n', "originals.dir"),
+        (DB + '[originals]\ndir = " "\n', "originals.dir"),
+        (DB + '[api]\nweb_dir = ""\n', "api.web_dir"),
+        (DB + '[api]\ntheme_css = ""\n', "api.theme_css"),
+        (DB + '[api]\nhost = ""\n', "api.host"),
+        (DB + '[api]\nhost = " "\n', "api.host"),
+        (DB + '[api]\nhost = "not an address"\n', "api.host"),
+        (DB + '[api]\nhost = "127.0.0.1 "\n', "api.host"),
+        (DB + "[collector]\nround_seconds = 10000000000\n", "collector.round_seconds"),
+        (DB + "[retention]\ndays = 2147483648\n", "retention.days"),
+    ],
+)
+def test_a_blank_unsafe_or_out_of_range_value_is_refused(tmp_path, text, key):
+    with pytest.raises(SettingsError, match=key):
+        load(write(tmp_path, text), {})
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "0.0.0.0", "10.0.0.5"])
+def test_an_ip_address_is_a_valid_host(tmp_path, host):
+    assert load(write(tmp_path, DB + f'[api]\nhost = "{host}"\n'), {}).host == host
+
+
+def test_the_settings_name_their_secrets_for_the_logs_to_hide():
+    assert load(EXAMPLES / "full.toml", SECRETS).secrets() == ["example-password", "example-key"]
+    assert load(EXAMPLES / "minimal.toml", {}).secrets() == []

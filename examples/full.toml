@@ -3,7 +3,8 @@
 # holds the value, and that variable must be set when a program starts.
 
 [database]
-# PostgreSQL with TimescaleDB, as a libpq URL or key=value string, without the password.
+# PostgreSQL with TimescaleDB, as a libpq URL or key=value string, without a password or
+# any other secret.
 url = "postgresql://markets@db.example.com:5432/markets?sslmode=require"
 # The environment variable that holds the password. Leave it out to use PGPASSWORD or ~/.pgpass.
 password_env = "MARKETS_DATABASE_PASSWORD"
@@ -11,11 +12,11 @@ password_env = "MARKETS_DATABASE_PASSWORD"
 [collector]
 # The feeds to collect and show; all eight when left out.
 feeds = ["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]
-# Seconds between two checks of the feeds' catalogues.
+# Seconds between two rounds (1 to 3600); each round asks the catalogue for new files.
 round_seconds = 60
 # Files downloaded at the same time (1 to 16).
 concurrency = 2
-# Sent to the feed and to OpenFIGI: name yourself and a way to reach you.
+# Sent to the feed and to OpenFIGI: name yourself and a way to reach you (one line).
 user_agent = "example-collector/1.0 (+https://example.com/contact)"
 
 [originals]
@@ -23,11 +24,12 @@ user_agent = "example-collector/1.0 (+https://example.com/contact)"
 dir = "/srv/markets/originals"
 
 [retention]
-# Drop rows and per-minute aggregates older than this many days; leave out to keep everything.
+# Drop rows and per-minute aggregates older than this many days (1 to 36500); leave out to
+# keep everything.
 days = 90
 
 [api]
-# The address and port the HTTP API and the explorer listen on.
+# The IP address and port the HTTP API and the explorer listen on; 0.0.0.0 is every interface.
 host = "0.0.0.0"
 port = 8080
 # The built explorer (`npm run build` in web/); web/dist of the checkout when left out.

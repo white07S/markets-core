@@ -38,8 +38,8 @@ database for it, then:
 
 ```sh
 git clone https://github.com/white07S/markets-core && cd markets-core
-cp examples/minimal.toml markets.toml        # then set database.url to your database
-export MARKETS_CONFIG=$PWD/markets.toml MARKETS_DATABASE_PASSWORD=secret
+cp examples/minimal.toml markets.toml   # then set database.url to your database
+export MARKETS_CONFIG=$PWD/markets.toml PGPASSWORD=secret   # or ~/.pgpass, or database.password_env
 
 # the explorer, built once into web/dist
 (cd web && npm ci && npm run build)
@@ -145,31 +145,33 @@ The full design, with its reasons and its open questions, is [docs/DESIGN.md](do
 
 One TOML file configures a deployment: `markets.toml` in the working directory, or the path in
 the environment variable `MARKETS_CONFIG`. Every program reads and checks it when it starts; an
-unknown key, a value of the wrong type or out of range, or a missing required option stops it
-with a message naming the key. Relative paths in the file are taken from the file's directory.
+unknown key, a value of the wrong type or out of range, an empty or blank string, or a missing
+required option stops it with a message naming the key. Relative paths in the file are taken
+from the file's directory.
 
 Secrets are never written in the file. An option ending in `_env` holds the *name* of an
 environment variable, and the program reads the secret from that variable, which must then be
-set. A database URL that holds a password is refused.
+set and not blank. A database URL holding a password or any other option libpq treats as secret
+is refused. Error messages and the programs' logs never show a secret's value.
 
 [`examples/minimal.toml`](examples/minimal.toml) has only what is required;
 [`examples/full.toml`](examples/full.toml) sets every option. Both are loaded by the tests.
 
-| Option | Type | Default | Meaning |
-|---|---|---|---|
-| `database.url` | string | required | PostgreSQL with TimescaleDB, as a libpq URL or `key=value` string, without the password |
-| `database.password_env` | string | unset: `PGPASSWORD` or `~/.pgpass`, as libpq does | the environment variable that holds the database password |
-| `collector.feeds` | list of strings | all eight | the feeds to collect and show: `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post` |
-| `collector.round_seconds` | integer | `30` | seconds between two checks of the feeds' catalogues (1 or more) |
-| `collector.concurrency` | integer | `4` | files downloaded at the same time (1 to 16) |
-| `collector.user_agent` | string | `markets-core/<version> (+https://github.com/white07S/markets-core)` | the User-Agent sent to the feed and to OpenFIGI; name yourself and a contact |
-| `originals.dir` | string | `originals` | where each file's original bytes are kept, as `<feed>/<date>/<name>` |
-| `retention.days` | integer | unset: keep everything | drop rows and per-minute aggregates older than this many days (1 or more), applied by `markets-migrate` |
-| `api.host` | string | `127.0.0.1` | the address the API listens on |
-| `api.port` | integer | `8000` | the port the API listens on (1 to 65535) |
-| `api.web_dir` | string | `web/dist` in the checkout | the built explorer (`npm run build` in `web/`) |
-| `api.theme_css` | string | unset | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding |
-| `names.openfigi_key_env` | string | unset: no key, slower lookups | the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups |
+| Option | Type | Default | Meaning | Example |
+|---|---|---|---|---|
+| `database.url` | string | required | PostgreSQL with TimescaleDB, as a libpq URL or `key=value` string, without a password or any other secret | `"postgresql://markets@db.example.com:5432/markets?sslmode=require"` |
+| `database.password_env` | string | unset | the environment variable that holds the database password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` | `"MARKETS_DATABASE_PASSWORD"` |
+| `collector.feeds` | list of strings | unset | the feeds to collect and show, from `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post`; unset, all of them | `["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]` |
+| `collector.round_seconds` | integer, 1 to 3600 | `30` | seconds between two rounds; each round asks the feed's catalogue for new files | `60` |
+| `collector.concurrency` | integer, 1 to 16 | `4` | files downloaded at the same time | `2` |
+| `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
+| `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |
+| `retention.days` | integer, 1 to 36500 | unset | drop rows and per-minute aggregates older than this many days, applied by `markets-migrate`; unset, keep everything | `90` |
+| `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
+| `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |
+| `api.web_dir` | string | unset | the built explorer (`npm run build` in `web/`); unset, `web/dist` in the checkout | `"/srv/markets/web"` |
+| `api.theme_css` | string | unset | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding | `"theme.css"` |
+| `names.openfigi_key_env` | string | unset | the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups; unset, no key | `"OPENFIGI_API_KEY"` |
 
 **The explorer's look** is the CSS variables in [`web/src/theme/default.css`](web/src/theme/default.css):
 fonts, colours (light and dark), corners and spacing. Replace that file before building, or set
