@@ -70,6 +70,36 @@ export function gapAreas(spans: readonly GapSpan[], first: number, last: number)
     .map((g) => ({ x1: Math.max(first, g.from - 30), x2: Math.min(last, g.to + 30) }));
 }
 
+/**
+ * The minutes a chart of the window covers, first and last (seconds since the epoch): the window
+ * (`start`/`end` "HH:MM", end exclusive; empty for the whole day) cut to the feed's session that
+ * day (`first`/`last` "HH:MM:SS"), so gaps at either edge of the window are inside it. Null when
+ * the session is not known or the window is outside it.
+ */
+export function sessionSpan(day: string, start: string, end: string, session: { first: string | null; last: string | null }): GapSpan | null {
+  if (!session.first || !session.last) return null;
+  const at = (time: string) => Date.parse(`${day}T${time}Z`) / 1000;
+  const from = Math.max(at(session.first), at(`${start || "00:00"}:00`));
+  const to = Math.min(at(session.last), end ? at("00:00:00") + minutes(end) * 60 - 60 : Infinity);
+  return from <= to ? { from, to } : null;
+}
+
+/**
+ * One point per minute from the earlier of the first point and the span's start to the later of
+ * the last point and the span's end, a minute without a point as 0. Points outside the span (a
+ * trade published in the minute after the session's last file) are kept.
+ */
+export function everyMinute(points: readonly { t: number; v: number }[], span: GapSpan | null) {
+  if (points.length === 0 && !span) return [];
+  const ts = points.map((p) => p.t);
+  const first = Math.min(...ts, span?.from ?? Infinity);
+  const last = Math.max(...ts, span?.to ?? -Infinity);
+  const byT = new Map(points.map((p) => [p.t, p.v]));
+  const out: { t: number; v: number }[] = [];
+  for (let t = first; t <= last; t += 60) out.push({ t, v: byT.get(t) ?? 0 });
+  return out;
+}
+
 /** Whether the minute starting at `t` had no file. */
 export const missingAt = (spans: readonly GapSpan[], t: number) => spans.some((g) => g.from <= t && t <= g.to);
 

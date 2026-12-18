@@ -25,7 +25,7 @@ import {
   type TradeRow,
 } from "./lib/api";
 import { clock, compact, count } from "./lib/format";
-import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome } from "./lib/view";
+import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome, sessionSpan } from "./lib/view";
 
 /** Everything you are looking at lives in the address, so a view can be shared or reloaded. */
 function useView() {
@@ -262,6 +262,10 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
   const glossary = useGlossary();
   const [typed, setTyped] = useState(view.q);
   const gaps = useMemo(() => gapSpans(day.day, coverage?.gaps ?? []), [day.day, coverage]);
+  const span = useMemo(
+    () => (coverage ? sessionSpan(day.day, view.start, view.end, coverage) : null),
+    [day.day, view.start, view.end, coverage],
+  );
 
   if (summary.isPending) return <Card><Empty>Loading {day.day}…</Empty></Card>;
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
@@ -278,6 +282,7 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
           title={feed.kind === "pre" ? "Quote updates per minute" : "Trades per minute"}
           points={summary.data.activity}
           gaps={gaps}
+          span={span}
           onPick={(from, to) => view.set({ from, to, page: null })}
         />
       </Card>
