@@ -1,7 +1,8 @@
 -- Worked rows for docs/REFERENCE_DATA.md, section "Worked examples". Load once into an empty
 -- `ref` schema, after sql/reference_data.sql. sql/tests/reference_data_test.sql reads them.
 --
--- Every company, identifier and venue here is invented. What was checked, on 2026-12-18:
+-- Every company, LEI, ISIN, CIK, FIGI, ticker and trading-line id here is invented, and so is
+-- every venue except XOFF (below), which is real. What was checked, on 2026-12-18:
 --   ISINs start QZ, an ISO 3166 user-assigned code that is never a country, so no numbering
 --   agency allocates it; check digits correct (ISO 6166). OpenFIGI's mapping API knows none.
 --   LEIs start ZZZZ; check digits correct (ISO 17442). GLEIF's API has no record for any of
@@ -155,7 +156,7 @@ INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_n
     (33, 'instrument', '{"isin":"QZ6629051828"}', 'rule', 'nna-isin-load', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'no instrument held this ISIN: new instrument; issuer by LEI', NULL, '2024-03-01 08:10Z', NULL),
     (34, 'instrument', '{"isin":"QZ27K0319550"}', 'rule', 'nna-isin-load', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'no instrument held this ISIN: new instrument; two issuers by LEI', NULL, '2024-09-20 08:10Z', NULL),
     (35, 'instrument', '{"isin":"QZ8301145068"}', 'rule', 'nna-isin-load', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'no instrument held this ISIN: new instrument; issuer by LEI', NULL, '2025-05-20 08:10Z', NULL),
-    (36, 'succession', '{"old_isin":"QZ6629051745","new_isin":"QZ6629051828"}', 'rule', 'nna-corporate-action', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'merger by amalgamation: new ISIN for the new company''s equity', NULL, '2024-04-03 08:10Z', NULL),
+    (36, 'succession', '{"old_isin":"QZ6629051745","new_isin":"QZ6629051828"}', 'rule', 'nna-corporate-action', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'merger by amalgamation: new ISIN for the new company''s equity; 202''s life ends', 32, '2024-04-03 08:10Z', NULL),
     (37, 'instrument', '{"isin":"QZ4417020139","source":"openfigi"}', 'rule', 'openfigi-isin-name', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'ISIN held by instrument 201: name and share-class FIGI attached', NULL, '2023-06-01 09:05Z', NULL),
     (38, 'instrument', '{"document":"harbour-lane-gb/loan-notes-2027.pdf"}', 'rule', 'offering-document-load', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'no ISIN: new instrument, never matched by name', NULL, '2024-02-05 11:10Z', NULL),
     (39, 'instrument', '{"document":"harbour-lane-ky/loan-notes-2027.pdf"}', 'rule', 'offering-document-load', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'no ISIN: new instrument, never matched by name', NULL, '2024-02-05 11:10Z', NULL),
@@ -180,10 +181,13 @@ INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_n
          NULL, 'held', 0.620, 'held: the proposal contradicts the feed''s currency, which only a rule can settle', 74, '2025-07-03 12:00Z', 'contradiction'),
     (76, 'series', '{"feed":"venue-b-trades","isin":"QZ8301145068","mic":"ZXBB","currency":"GBP","notation":"MONE"}', 'rule', 'feed-currency-convention', '1', NULL, NULL, NULL, NULL, NULL,
          'linked', NULL, 'venue B''s published convention: trades on its GBX lines are reported as GBP in pounds; so GBP on ZXBB is the GBX line', 75, '2025-07-10 15:00Z', NULL),
+    -- Venue B's published convention, recorded as a fact that rule 76 relies on.
+    (79, 'series', '{"feed":"venue-b-trades","field":"currency","reported":"GBP"}', 'rule', 'venue-notice-load', '1', NULL, NULL, NULL, NULL, NULL,
+         'linked', NULL, 'the venue''s notice: GBX lines are reported as GBP in pounds', NULL, '2025-07-10 14:45Z', NULL),
     -- The delisted line: a rule links the series on 2024-03-28, then bounds the link when the
     -- delisting is learned.
     (77, 'series', '{"feed":"venue-b-trades","isin":"QZ6629051745","mic":"ZXBB","currency":"GBX","notation":"MONE"}', 'rule', 'series-by-isin-mic-currency', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'exactly one listing of the ISIN''s instrument on ZXBB in GBX', NULL, '2024-03-28 09:48Z', NULL),
-    (78, 'series', '{"feed":"venue-b-trades","isin":"QZ6629051745","mic":"ZXBB","currency":"GBX","notation":"MONE"}', 'rule', 'series-by-isin-mic-currency', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'the listing ended on 2024-03-28: the link ends with it', 77, '2024-04-03 08:30Z', NULL),
+    (78, 'series', '{"feed":"venue-b-trades","isin":"QZ6629051745","mic":"ZXBB","currency":"GBX","notation":"MONE"}', 'rule', 'series-by-isin-mic-currency', '1', NULL, NULL, NULL, NULL, NULL, 'linked', NULL, 'the listing ended on 2024-03-28: the link ends with it, decided with the listing''s correction', 77, '2024-04-03 08:20Z', NULL),
     -- A model's link overridden by a person: ALDERMOOR CAPITAL LLC is not Aldermoor Capital Ltd.
     (27, 'identifier', '{"cik":"0099990004"}', 'model', NULL, NULL, 'example-matcher-2026-01', 'cik-lei-match v3',
          '72b103c2d06798589db3a14fe650a07932966c659683e9e835d40cbf4e9d300f',
@@ -213,6 +217,7 @@ INSERT INTO ref.resolution_evidence (resolution_id, source_record_id, role) VALU
     (75, 1084, 'input'), (75, 1066, 'support'), (75, 1067, 'support'),
     (76, 1084, 'input'), (76, 1068, 'support'), (76, 1066, 'support'), (76, 1067, 'support'),
     (77, 1085, 'input'), (77, 1063, 'support'), (78, 1085, 'input'), (78, 1064, 'support'),
+    (79, 1068, 'input'),
     (27, 1034, 'input'), (27, 1015, 'support'), (28, 1034, 'input'), (28, 1015, 'support');
 
 INSERT INTO ref.resolution_alternative (resolution_id, ordinal, candidate_kind, candidate_id, score, rejected_because) VALUES
@@ -369,6 +374,11 @@ INSERT INTO ref.identifier (scheme, scope, value, entity_id, instrument_id, list
     ('ticker', 'ZXBA', 'ZZCV', NULL, NULL, 405, '[2025-06-02,)', '[2025-05-20 08:20Z,)', 56),
     ('ticker', 'ZXBA', 'ZZCU', NULL, NULL, 406, '[2025-06-02,)', '[2025-05-20 08:20Z,)', 57);
 
+-- Feed conventions ------------------------------------------------------------------------------
+
+INSERT INTO ref.feed_convention (feed, field, reported, means, valid, known, resolution_id) VALUES
+    ('venue-b-trades', 'currency', 'GBP', 'GBX', '[2025-06-02,)', '[2025-07-10 14:45Z,)', 79);
+
 -- Series and what they resolve to -------------------------------------------------------------
 
 INSERT INTO ref.series (series_id, feed, isin, mic, currency, notation, first_seen_at) VALUES
@@ -386,8 +396,8 @@ INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, known,
     -- 504: nothing while held (rule, then model); the GBX line from the rule of 2025-07-10.
     (504, 204, 405,  '[2025-06-02,)', '[2025-07-10 15:00Z,)', 76),
     -- 505: open-ended while the line was believed open; bounded once its end was learned.
-    (505, 202, 403,  '[2015-03-02,)',           '[2024-03-28 09:48Z, 2024-04-03 08:30Z)', 77),
-    (505, 202, 403,  '[2015-03-02,2024-03-29)', '[2024-04-03 08:30Z,)', 78);
+    (505, 202, 403,  '[2015-03-02,)',           '[2024-03-28 09:48Z, 2024-04-03 08:20Z)', 77),
+    (505, 202, 403,  '[2015-03-02,2024-03-29)', '[2024-04-03 08:20Z,)', 78);
 
 DO $$
 BEGIN
