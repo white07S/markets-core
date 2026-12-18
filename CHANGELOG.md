@@ -23,12 +23,18 @@ no stable API: a minor version may change any public item, and the entry says ho
   notation; `docs/DESIGN.md` section 3 describes the change.
 
 - `markets-migrate` stops a continuous aggregate's TimescaleDB jobs before rebuilding it, so a
-  refresh still running no longer fails the rebuild with "tuple concurrently deleted".
+  refresh still running no longer fails the rebuild with "tuple concurrently deleted". Only that
+  aggregate's jobs, in this database, are touched.
+
+- `/api/feeds` gives each day an `aggregated` count: its files the per-minute aggregates cover
+  yet (column `files.aggregated_at`, set by the collector after its refresh and by an aggregate
+  rebuild; null for files taken in earlier). Run `markets-migrate` before restarting.
 
 - The explorer asks again for a day's summary, instruments, rows and candles when `/api/feeds`
-  reports another file count or session for it, so a backfilled day no longer shows its first
-  totals. While the new answer loads, the previous one stays visible; the coverage in the day's
-  header is marked "refreshing" instead of "checking coverage" each minute on the current day.
+  reports another file count, aggregated count or session for it, so a backfilled day no longer
+  shows its first totals, also when it was read between taking the file in and the refresh.
+  While the new answer loads, the previous one stays visible; the coverage in the day's header
+  is marked "refreshing" instead of "checking coverage" each minute on the current day.
 
 - The activity chart labels each minute of a short window once.
 

@@ -20,7 +20,7 @@ const FEEDS: Feed[] = [
     kind: "post",
     venue: "ACME",
     region: "XX",
-    days: [{ day: DAY, files: 10, rows: 100, first: "08:00:00", last: "08:09:00" }],
+    days: [{ day: DAY, files: 10, aggregated: 10, rows: 100, first: "08:00:00", last: "08:09:00" }],
   },
 ];
 const SUMMARY: Summary = { rows: 100, instruments: 1, first: null, last: null, activity: [], columns: [] };

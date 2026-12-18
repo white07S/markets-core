@@ -14,7 +14,7 @@ const FEEDS: Feed[] = [
     kind: "post",
     venue: "LSE",
     region: "UK",
-    days: [{ day: DAY, files: 488, rows: 1000, first: "08:00:00", last: "16:30:00" }],
+    days: [{ day: DAY, files: 488, aggregated: 488, rows: 1000, first: "08:00:00", last: "16:30:00" }],
   },
 ];
 const SUMMARY: Summary = {

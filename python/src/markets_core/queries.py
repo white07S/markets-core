@@ -35,14 +35,15 @@ def _offset(hhmm: str) -> timedelta:
 
 
 def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
-    """Per feed, the days taken in, with the minute files of each and their span."""
+    """Per feed, the days taken in, with the minute files of each, how many of those the per-minute
+    aggregates cover yet (`aggregated`), and their span."""
     out: dict[str, list[dict]] = {}
     for r in conn.execute(
-        "SELECT feed, day, count(*) AS files, sum(rows) AS rows, min(minute) AS first, max(minute) AS last"
-        " FROM files GROUP BY feed, day ORDER BY feed, day DESC"
+        "SELECT feed, day, count(*) AS files, count(aggregated_at) AS aggregated, sum(rows) AS rows,"
+        " min(minute) AS first, max(minute) AS last FROM files GROUP BY feed, day ORDER BY feed, day DESC"
     ):
         out.setdefault(r["feed"], []).append(
-            {"day": r["day"], "files": r["files"], "rows": r["rows"], "first": r["first"], "last": r["last"]}
+            {k: r[k] for k in ("day", "files", "aggregated", "rows", "first", "last")}
         )
     return out
 

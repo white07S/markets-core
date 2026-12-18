@@ -82,7 +82,7 @@ def take(settings: Settings, client: Client, feed: Feed, ref: FileRef) -> bool:
 
 def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
     """Brings the per-minute aggregates up to date for the minutes just taken in, so that the
-    explorer reads them and not the rows. (Trades are bucketed by publication, which can fall in
+    explorer reads them and not the rows, and marks the files as aggregated. (Trades are bucketed by publication, which can fall in
     the next minute after the file's; two minutes of margin cover it.)"""
     for kind, view in (("pre", "quotes_1m"), ("post", "trades_1m")):
         minutes = [f"{r.date}T{r.time}:00Z" for f, r in done if f.kind == kind]
@@ -92,6 +92,11 @@ def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
                 " %s::timestamptz + INTERVAL '2 minutes')",
                 [min(minutes), max(minutes)],
             )
+    # Only now are the files' rows in what the explorer reads (files.aggregated_at).
+    for feed, ref in done:
+        conn.execute(
+            "UPDATE files SET aggregated_at = now() WHERE feed = %s AND name = %s", [feed.id, ref.name]
+        )
 
 
 def files_loop(settings: Settings, stop: threading.Event) -> None:

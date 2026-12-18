@@ -28,6 +28,10 @@ ALTER TABLE files ADD COLUMN IF NOT EXISTS kept_at timestamptz;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS problems jsonb;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS uploaded_at timestamptz;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS remote_sha256 text;
+-- When the per-minute aggregates were last refreshed over the file's minutes (by the collector,
+-- after taking it in, or by a rebuild); null until then, and for files taken in before this column.
+-- /api/feeds counts these per day, so a reader can tell totals read before the refresh from after.
+ALTER TABLE files ADD COLUMN IF NOT EXISTS aggregated_at timestamptz;
 CREATE INDEX IF NOT EXISTS files_day ON files (feed, day);
 CREATE INDEX IF NOT EXISTS files_pending_upload ON files (feed, name)
     WHERE uploaded_at IS NULL AND sha256 IS NOT NULL;

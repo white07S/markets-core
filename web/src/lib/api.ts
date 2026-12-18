@@ -4,7 +4,8 @@ import { sameView } from "./view";
 
 export type Kind = "pre" | "post";
 
-export type Day = { day: string; files: number; rows: number; first: string | null; last: string | null };
+/** A day taken in: its minute files, how many of them the per-minute aggregates cover yet, its rows and session. */
+export type Day = { day: string; files: number; aggregated: number; rows: number; first: string | null; last: string | null };
 
 export type Feed = { id: string; title: string; kind: Kind; venue: string; region: string; days: Day[] };
 
@@ -70,12 +71,13 @@ export type Candle = { t: string; open: number; high: number; low: number; close
 export type Glossary = { flags: Record<string, string>; mics: Record<string, string>; notes: string[] };
 
 /**
- * What /feeds last reported a day held: its file count and its session. A backfill changes it,
- * and with it the key of every query about that day, so an answer read before the backfill is
- * never kept as the current one.
+ * What /feeds last reported a day held: its file count, how many of those the aggregates cover
+ * yet, and its session. A backfill changes it twice, once when the file is taken in and again
+ * when the aggregates are refreshed over it, and with it the key of every query about that day:
+ * totals read in between are not kept as the final ones.
  */
-export type Edition = readonly [files: number, first: string | null, last: string | null];
-export const edition = (day: Day): Edition => [day.files, day.first, day.last];
+export type Edition = readonly [files: number, aggregated: number, first: string | null, last: string | null];
+export const edition = (day: Day): Edition => [day.files, day.aggregated, day.first, day.last];
 
 /** One feed, one UTC day as /feeds reported it, and a window in it ("HH:MM", both optional: the whole day). */
 export type Scope = { feed: string; day: string; edition: Edition; start: string; end: string };
