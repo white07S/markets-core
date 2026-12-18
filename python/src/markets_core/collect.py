@@ -17,7 +17,7 @@ from psycopg.rows import tuple_row
 
 from markets_core import db, dmd, logs, names, uploads
 from markets_core.dmd import Client, DownloadError, FileRef, files
-from markets_core.feeds import Feed
+from markets_core.feeds import FEEDS, Feed
 from markets_core.ingest import land, store
 from markets_core.settings import Settings, load_or_exit
 
@@ -80,23 +80,46 @@ def take(settings: Settings, client: Client, feed: Feed, ref: FileRef) -> bool:
     return True
 
 
-def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
-    """Brings the per-minute aggregates up to date for the minutes just taken in, so that the
-    explorer reads them and not the rows, and marks the files as aggregated. (Trades are bucketed by publication, which can fall in
-    the next minute after the file's; two minutes of margin cover it.)"""
-    for kind, view in (("pre", "quotes_1m"), ("post", "trades_1m")):
-        minutes = [f"{r.date}T{r.time}:00Z" for f, r in done if f.kind == kind]
-        if minutes:
-            conn.execute(
-                f"CALL refresh_continuous_aggregate('{view}', %s::timestamptz,"
-                " %s::timestamptz + INTERVAL '2 minutes')",
-                [min(minutes), max(minutes)],
-            )
-    # Only now are the files' rows in what the explorer reads (files.aggregated_at).
-    for feed, ref in done:
-        conn.execute(
-            "UPDATE files SET aggregated_at = now() WHERE feed = %s AND name = %s", [feed.id, ref.name]
+# The per-minute aggregate each kind of feed is read through.
+AGGREGATE = {"pre": "quotes_1m", "post": "trades_1m"}
+
+
+def refresh_pending(conn: psycopg.Connection) -> None:
+    """Brings the per-minute aggregates up to date over every file they do not cover yet
+    (`files.aggregated_at` null), so that the explorer reads them and not the rows, and marks those
+    files covered. One aggregate at a time: a refresh that fails leaves its own files pending for
+    the next call, without holding back the other's. (Trades are bucketed by publication, which can
+    fall in the next minute after the file's; two minutes of margin cover it.)"""
+    cur = conn.cursor(row_factory=tuple_row)
+    for kind, view in AGGREGATE.items():
+        feeds = [f.id for f in FEEDS if f.kind == kind]
+        # The files are named, not re-selected when marked: one taken in meanwhile is not covered.
+        start, end, ids, names = cur.execute(
+            "SELECT min((day + coalesce(minute, time '00:00')) AT TIME ZONE 'UTC'),"
+            " max((day + coalesce(minute, time '23:59')) AT TIME ZONE 'UTC'), array_agg(feed), array_agg(name)"
+            " FROM files WHERE aggregated_at IS NULL AND feed = ANY(%s)",
+            [feeds],
+        ).fetchone()
+        if start is None:
+            continue
+        cur.execute(
+            f"CALL refresh_continuous_aggregate('{view}', %s::timestamptz, %s::timestamptz + INTERVAL '2 minutes')",
+            [start, end],
         )
+        cur.execute(
+            "UPDATE files f SET aggregated_at = now() FROM unnest(%s::text[], %s::text[]) AS p(feed, name)"
+            " WHERE f.feed = p.feed AND f.name = p.name",
+            [ids, names],
+        )
+
+
+def refresh_logged(conn: psycopg.Connection) -> None:
+    """`refresh_pending`, logged when it fails rather than stopping the round: the files stay
+    pending and the next call tries again."""
+    try:
+        refresh_pending(conn)
+    except psycopg.Error:
+        log.exception("refreshing the aggregates failed; will retry")
 
 
 def files_loop(settings: Settings, stop: threading.Event) -> None:
@@ -106,6 +129,7 @@ def files_loop(settings: Settings, stop: threading.Event) -> None:
         while not stop.is_set():
             try:
                 with db.connect(settings.database_url) as conn:
+                    refresh_logged(conn)  # also what an earlier round failed to refresh
                     todo, after = discover(conn, client, settings, datetime.now(UTC).date(), after)
                 for i in range(0, len(todo), ROUND):
                     batch = todo[i : i + ROUND]
@@ -122,7 +146,7 @@ def files_loop(settings: Settings, stop: threading.Event) -> None:
                             log.exception("%s %s failed; will retry when next scheduled", feed.id, ref.name)
                     if done:
                         with db.connect(settings.database_url) as conn:
-                            refresh(conn, done)
+                            refresh_logged(conn)
             except Exception:
                 log.exception("the round failed")
             stop.wait(settings.round_seconds)

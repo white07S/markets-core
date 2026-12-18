@@ -22,13 +22,16 @@ no stable API: a minor version may change any public item, and the entry says ho
   for trades, their `CANC` and `AMND` flags. The series key no longer includes the price
   notation; `docs/DESIGN.md` section 3 describes the change.
 
-- `markets-migrate` stops a continuous aggregate's TimescaleDB jobs before rebuilding it, so a
-  refresh still running no longer fails the rebuild with "tuple concurrently deleted". Only that
-  aggregate's jobs, in this database, are touched.
+- `markets-migrate` pauses a continuous aggregate's TimescaleDB jobs before swapping in its
+  rebuild, so a refresh still running no longer fails the swap with "tuple concurrently
+  deleted". Only that aggregate's jobs, in this database, are touched, and they are scheduled
+  again if the rebuild fails.
 
 - `/api/feeds` gives each day an `aggregated` count: its files the per-minute aggregates cover
-  yet (column `files.aggregated_at`, set by the collector after its refresh and by an aggregate
-  rebuild; null for files taken in earlier). Run `markets-migrate` before restarting.
+  yet (column `files.aggregated_at`, set by the collector once its refresh covers the file).
+  The collector refreshes every file not yet covered at the start of each round, so a refresh
+  that failed is retried; files taken in before this release are covered on the first round.
+  Run `markets-migrate` before restarting.
 
 - The explorer asks again for a day's summary, instruments, rows and candles when `/api/feeds`
   reports another file count, aggregated count or session for it, so a backfilled day no longer
