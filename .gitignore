@@ -12,3 +12,5 @@ node_modules/
 originals/
 # A local configuration (examples/ has the shared ones).
 markets.toml
+# Compose's environment file: it holds the stack's passwords.
+.env

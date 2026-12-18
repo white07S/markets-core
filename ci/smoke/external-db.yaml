@@ -1,0 +1,9 @@
+# Added by the smoke test's external-database run: the database is a service container on the
+# runner, reached through the host's gateway.
+services:
+  migrate:
+    extra_hosts: ["host.docker.internal:host-gateway"]
+  collector:
+    extra_hosts: ["host.docker.internal:host-gateway"]
+  api:
+    extra_hosts: ["host.docker.internal:host-gateway"]

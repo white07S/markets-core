@@ -1,0 +1,127 @@
+# The whole stack: `cp examples/compose.toml markets.toml && docker compose up`, then open
+# http://localhost:7100. The README's "Deployment" section has the details and the overrides
+# (a database or a bucket of your own).
+#
+# Environment (in the shell, or in a file `.env` beside this one):
+#   MARKETS_DATABASE_PASSWORD  the `db` password; set it before the first start, which fixes it
+#   MARKETS_IMAGE              the image to run; default: built here from the Dockerfile
+#   MARKETS_PORT               the explorer's port on the host; default 7100
+#   OPENFIGI_API_KEY           only if markets.toml sets names.openfigi_key_env to it
+#   S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET, S3_PORT   the profile `s3`
+
+x-markets: &markets
+  image: ${MARKETS_IMAGE:-markets-core:local}
+  build: .
+  restart: unless-stopped
+  environment:
+    PGPASSWORD: ${MARKETS_DATABASE_PASSWORD:-markets}
+    OPENFIGI_API_KEY: ${OPENFIGI_API_KEY:-}
+  volumes:
+    - ./markets.toml:/srv/markets/markets.toml:ro
+    - originals:/srv/markets/originals
+
+services:
+  db:
+    image: timescale/timescaledb:2.32.3-pg17@sha256:5e9d87b4a007faff6d15c1c9cef8dfecdb7a178a5dcc5cc01aac942504c97764
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: markets
+      POSTGRES_DB: markets
+      POSTGRES_PASSWORD: ${MARKETS_DATABASE_PASSWORD:-markets}
+      TIMESCALEDB_TELEMETRY: "off"
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U markets -d markets"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # Brings the schema forward, then exits; the programs start only once it has succeeded.
+  migrate:
+    <<: *markets
+    command: ["markets-migrate"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  collector:
+    <<: *markets
+    command: ["markets-collect"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # The HTTP API and the explorer, published on the host's loopback only.
+  api:
+    <<: *markets
+    command: ["markets-api"]
+    ports:
+      - "127.0.0.1:${MARKETS_PORT:-7100}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # An S3-compatible store, the Versity S3 Gateway keeping objects as plain files in its volume;
+  # only with `--profile s3`. Nothing in markets-core writes to it yet; it is there for the
+  # archive. Its S3 API is published on the host's loopback.
+  s3:
+    profiles: [s3]
+    image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    restart: unless-stopped
+    command: ["--port", ":7070", "posix", "/data"]
+    environment:
+      # The store's root identity; it refuses to start without one.
+      ROOT_ACCESS_KEY: ${S3_ACCESS_KEY_ID:-}
+      ROOT_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:-}
+    volumes:
+      - s3:/data
+    ports:
+      - "127.0.0.1:${S3_PORT:-7070}:7070"
+
+  # Creates the bucket once the store answers, then exits; an existing bucket is left as it is.
+  s3-bucket:
+    profiles: [s3]
+    image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+    restart: "no"
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      BUCKET: ${S3_BUCKET:-markets}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ -z "$$AWS_ACCESS_KEY_ID" ] || [ -z "$$AWS_SECRET_ACCESS_KEY" ]; then
+          echo "set S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY for the profile s3"; exit 1
+        fi
+        keys="$$AWS_ACCESS_KEY_ID:$$AWS_SECRET_ACCESS_KEY"
+        s3() {
+          curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 --user "$$keys" "$$@"
+        }
+        code=000
+        for _ in $$(seq 60); do
+          code=$$(s3 --head "http://s3:7070/$$BUCKET" || true)
+          [ "$$code" = 000 ] || [ "$$code" -ge 500 ] || break
+          sleep 2
+        done
+        if [ "$$code" = 200 ]; then echo "bucket $$BUCKET exists"; exit 0; fi
+        [ "$$code" = 404 ] || { echo "asking for bucket $$BUCKET: HTTP $$code"; exit 1; }
+        code=$$(s3 -X PUT "http://s3:7070/$$BUCKET" || true)
+        [ "$$code" = 200 ] || { echo "creating bucket $$BUCKET: HTTP $$code"; exit 1; }
+        echo "bucket $$BUCKET created"
+    depends_on:
+      - s3
+
+volumes:
+  db:
+  originals:
+  s3:

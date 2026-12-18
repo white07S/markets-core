@@ -10,8 +10,8 @@ optional S3-compatible store for the archive. You choose the feeds, the storage 
 retention in one configuration file; the data you collect stays yours.
 
 > **Status: working prototype.** A Python collector, an HTTP API and a web explorer
-> ([`python/`](python), [`web/`](web), [`sql/schema.sql`](sql/schema.sql)) record DMD feeds today;
-> they become the Docker Compose stack, and the Rust crates below then replace their parts
+> ([`python/`](python), [`web/`](web), [`sql/schema.sql`](sql/schema.sql)) record DMD feeds today
+> and run as the Docker Compose stack; the Rust crates below then replace their parts
 > release by release, behind the same configuration. The design is
 > [docs/DESIGN.md](docs/DESIGN.md). Until 1.0 there is no stable API.
 
@@ -30,6 +30,26 @@ interface. Check the terms of any data source you connect; this project ships no
 | [`market-py`](rust/crates/market-py/README.md) | Python bindings: `latest`, `bars`, `events`, `snapshot`, `replay`, returning Arrow. |
 
 ## Quick start
+
+You need [Docker](https://docs.docker.com/get-docker/) with Compose v2.24 or later.
+
+```sh
+git clone https://github.com/white07S/markets-core && cd markets-core
+cp examples/compose.toml markets.toml
+echo "MARKETS_DATABASE_PASSWORD=$(openssl rand -hex 16)" > .env   # before the first start
+docker compose up --detach
+```
+
+and open <http://localhost:7100>. That builds the image, starts TimescaleDB, applies the schema,
+then starts the collector and the API with the explorer. On first start the collector takes in
+the two days the source keeps, oldest first, so the explorer fills as it goes. Edit
+`markets.toml` to choose the feeds and the rest (see [Configuration](#configuration)), then
+`docker compose up --detach` again. `docker compose logs -f collector` shows what it takes in;
+`docker compose down` stops everything and keeps the data, `docker compose down --volumes`
+deletes it. [Deployment](#deployment) has the services, a database of your own and the S3
+store.
+
+### Without Docker
 
 You need [uv](https://docs.astral.sh/uv/), Node.js 22.22 or later, and a PostgreSQL server with
 the [TimescaleDB](https://docs.timescale.com/self-hosted/latest/install/) extension available
@@ -55,12 +75,12 @@ In a second shell, with the same two variables:
 cd markets-core/python && uv run markets-api
 ```
 
-and open <http://127.0.0.1:8000>. On first start the collector takes in the two days the source
-keeps, oldest first, so the explorer fills as it goes. Original files land in `originals/` beside
-`markets.toml` (`originals.dir`). To work on the explorer with reloading, run `npm run dev` in `web/`
-and open <http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
+and open <http://127.0.0.1:8000>. Original files land in `originals/` beside `markets.toml`
+(`originals.dir`). To work on the explorer with reloading, run `npm run dev` in `web/` and open
+<http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
 
-Run `uv run markets-sizes` in `python/` (add `--json` for scripts) for table and aggregate bytes,
+Run `uv run markets-sizes` in `python/` (add `--json` for scripts; in Compose,
+`docker compose exec api markets-sizes`) for table and aggregate bytes,
 daily chunks and compression. Before and after totals cover compressed chunks only. Daily
 averages use retained UTC days in the source hypertable, even if an aggregate refresh lags.
 `files` uses distinct file dates. Each event chunk must span one UTC day.
@@ -72,7 +92,8 @@ of logical row bytes with zero sampling error. Compression and indexes prevent u
 to predict disk savings. In JSON, `sample_rows` counts all rows measured. Empty sets have a
 null `raw_share_estimate` and `raw_share_sampling_error`.
 
-**Upgrading.** Run `markets-migrate` after pulling a newer version. It refuses a database whose
+**Upgrading.** Run `markets-migrate` after pulling a newer version (Compose runs it on every
+`up`). It refuses a database whose
 schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose
 definition (`sql/aggregates/`) changed, including those made by an earlier unversioned schema:
 it drops the aggregate, creates it again and refreshes it over all the rows held. That can take
@@ -186,6 +207,7 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `collector.rechecks_per_round` | integer, 1 to 100 | `8` | maximum number of claimed files to download again per catalogue round across all feeds | `4` |
 | `collector.concurrency` | integer, 1 to 16 | `4` | files downloaded at the same time | `2` |
 | `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
+| `collector.dmd_url` | string | `"https://dmd.lseg.com/api/web"` | the DMD site's API, where the collector asks for the catalogue (`/files`) and each file's download link (`/download`); change it only for a mirror or a test feed | `"http://feed.example.com:8080/api/web"` |
 | `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |
 | `retention.days` | integer, 1 to 36500 | unset | drop rows and per-minute aggregates older than this many days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
@@ -201,20 +223,71 @@ fonts, colours (light and dark), corners and spacing. Replace that file before b
 
 ## Deployment
 
-Nothing to deploy yet. The planned shape, one `compose.yaml` at the root of this repository:
+`compose.yaml` at the root of this repository runs the whole stack from one image:
 
 | Service | What it does | Optional |
 |---|---|---|
-| `db` | PostgreSQL with TimescaleDB, data in a named volume | yes: point `database.url` at your own server instead |
-| `migrate` | applies the schema, then exits; every other service waits for it | no |
-| `collector` | discovers, downloads, keeps and loads feed files | no |
-| `api` | the HTTP API, and the explorer's built web client at `/` | no |
-| `s3` | an S3-compatible store for originals and the archive | yes: profile `s3`, or use any S3 bucket |
+| `db` | PostgreSQL 17 with TimescaleDB, data in the volume `db` | yes: a database of your own (below) |
+| `migrate` | brings the schema forward, then exits; `collector` and `api` start only once it has succeeded | no |
+| `collector` | discovers, downloads, keeps and loads feed files; originals in the volume `originals` | no |
+| `api` | the HTTP API and the explorer, on `127.0.0.1:7100` of the host | no |
+| `s3`, `s3-bucket` | an S3-compatible store ([Versity S3 Gateway](https://github.com/versity/versitygw), objects as plain files in the volume `s3`) and a one-shot that creates its bucket; only with `--profile s3` | yes; nothing writes to it yet, it is there for the archive |
 
-One image, published to the GitHub Container Registry for every release tag, runs `migrate`,
-`collector` and `api` with different commands. Configuration is one file mounted into the
-containers; secrets come from environment variables it names. Without Docker, the same programs
-run under systemd against an existing PostgreSQL; an example unit file will be under `examples/`.
+`markets.toml` beside `compose.yaml` is mounted read-only into every program
+(`/srv/markets/markets.toml`); start from [`examples/compose.toml`](examples/compose.toml), which
+names the `db` service and listens on every interface inside the container. Keep `api.port` and
+`originals.dir` at their defaults: `compose.yaml` publishes port 8000 and mounts the volume at
+`originals/` beside the file. Secrets come from the environment, in the shell or a `.env` file
+beside `compose.yaml`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `MARKETS_DATABASE_PASSWORD` | the database password, given to the programs as `PGPASSWORD`; for `db`, set it before the first start, which fixes it | `markets` (the database is not published on the host) |
+| `MARKETS_PORT` | the explorer's port on the host | `7100` |
+| `MARKETS_IMAGE` | the image to run | `markets-core:local`, built from the `Dockerfile` |
+| `OPENFIGI_API_KEY` | passed to `collector` and `api`, for `names.openfigi_key_env = "OPENFIGI_API_KEY"` | empty |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | the store's root identity; required with `--profile s3` | none |
+| `S3_BUCKET`, `S3_PORT` | the bucket created on start, and the store's port on the host | `markets`, `7070` |
+
+**A released image** instead of building one: every release tag is published as
+`ghcr.io/white07s/markets-core:<tag>`, and the release notes give its digest.
+
+```sh
+echo "MARKETS_IMAGE=ghcr.io/white07s/markets-core:v0.2.0" >> .env
+docker compose pull && docker compose up --detach --no-build
+```
+
+**A database of your own** (with the TimescaleDB extension available): name it in `markets.toml`
+(`database.url`), put its password in `MARKETS_DATABASE_PASSWORD`, and leave the `db` service
+out with [`examples/compose.external-db.yaml`](examples/compose.external-db.yaml):
+
+```sh
+echo "COMPOSE_FILE=compose.yaml:examples/compose.external-db.yaml" >> .env
+docker compose up --detach
+```
+
+A database on the Docker host itself is `host.docker.internal`, with
+`extra_hosts: ["host.docker.internal:host-gateway"]` added to `migrate`, `collector` and `api` in
+an override of your own.
+
+**The S3 store** runs with `docker compose --profile s3 up --detach` (or `COMPOSE_PROFILES=s3`
+in `.env`) and `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` set; `s3-bucket` creates
+`S3_BUCKET` and leaves an existing one alone. A bucket elsewhere needs nothing from this file:
+leave the profile off.
+
+**Upgrading** is pulling a newer tag (or `git pull` and a rebuild) and `docker compose up
+--detach`: `migrate` brings the schema forward first, and refuses a database whose schema is
+newer than itself. Data lives in the volumes, never in the image.
+
+**The explorer's look:** put a stylesheet beside `markets.toml`, set
+`api.theme_css = "theme.css"`, and mount it at `/srv/markets/theme.css` (read-only) in
+`migrate`, `collector` and `api` in an override of your own: every program checks the whole
+configuration when it starts.
+
+The image runs as an unprivileged user (uid 10001) and holds the programs, the schema
+(`sql/`) and the built explorer; its command is `markets-api`, `markets-collect`,
+`markets-migrate` or `markets-sizes`. Without Docker, the same programs run under systemd
+against an existing PostgreSQL ([Without Docker](#without-docker)).
 
 ## Extending
 
