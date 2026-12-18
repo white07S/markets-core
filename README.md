@@ -214,14 +214,17 @@ The full design, with its reasons and its open questions, is [docs/DESIGN.md](do
 For a second copy, add the `[s3]` section from [the full example](examples/full.toml) to
 `markets.toml`. All five settings are required together. Omit the section for local storage
 only. Set both named environment variables, run `markets-migrate`, then start `markets-collect`.
-Use an existing bucket that supports conditional PUT, SHA-256 checksums and HEAD with checksum
-mode enabled. The collector needs permission to write and read objects. The check also needs
-permission to list the bucket.
+Use an existing bucket that supports conditional PUT (`If-None-Match: *`). The collector needs
+permission to write and read objects. The check also needs permission to list the bucket.
 
 The object key mirrors the local path under `originals/<feed>/<day>/`, including the
-`.<sha256>` suffix on changed files. The uploader checks each local digest, sends
-`x-amz-checksum-sha256` and compares the SHA-256 and length returned by HEAD before recording
-`uploaded_at` and `remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
+`.<sha256>` suffix on changed files. The uploader checks each local digest and sends
+`x-amz-checksum-sha256`, `Content-MD5` and the SHA-256 as `x-amz-meta-sha256`. HEAD must return
+the same length and, when present, the same `x-amz-meta-sha256`. A store that returns
+`x-amz-checksum-sha256` must return the same digest. Otherwise the `ETag` must equal the MD5 of the
+local bytes, as it does for a single-part PUT without encryption by a KMS key. This also
+verifies objects uploaded before the metadata was sent. Then it records `uploaded_at` and
+`remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
 that failed to load). It never replaces an existing object. Transient errors trigger retries
 with backoff. Unverified files stay pending across rounds and restarts, even after they leave
 the catalogue. Uploads cover all recorded feeds. Keep the bucket and local directory paired

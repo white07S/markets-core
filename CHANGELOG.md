@@ -12,6 +12,12 @@ no stable API: a minor version may change any public item, and the entry says ho
   records the rule or held model proposal, evidence and alternatives, and queues unresolved
   rows. A separate OpenFIGI adapter supplies names.
 
+- Uploads verify on S3-compatible stores that return no SHA-256 on HEAD: the PUT also sends
+  `Content-MD5` and `x-amz-meta-sha256`. Without the store's SHA-256, an object is verified by
+  its size, that metadata and an `ETag` equal to the MD5 of the local bytes. Objects already in
+  the bucket without the metadata are verified by size and `ETag` and recorded, not uploaded
+  again. A local file whose SHA-256 no longer matches the database is not uploaded.
+
 ## [0.2.0] - 2026-12-18
 
 - Reference data (`sql/reference_data.sql`): foreign keys and the "one at a time" constraints are

@@ -13,7 +13,7 @@ from psycopg import sql
 from psycopg.rows import class_row
 
 from markets_core import db, logs, originals
-from markets_core.s3 import Bucket
+from markets_core.s3 import Bucket, local_md5
 from markets_core.settings import Settings, load_or_exit
 
 log = logging.getLogger("markets_core.uploads")
@@ -110,7 +110,7 @@ def check(conn: psycopg.Connection, root: Path, bucket: Bucket, day: date) -> li
             )
     for row in rows:
         try:
-            _, key = row.local(root)
+            path, key = row.local(root)
             local.discard(key)
             if not row.uploaded or row.remote_sha256 != row.sha256:
                 problems.append(f"{key}: database upload missing or checksum differs")
@@ -118,7 +118,7 @@ def check(conn: psycopg.Connection, root: Path, bucket: Bucket, day: date) -> li
                 problems.append(f"{key}: missing in S3")
             else:
                 remote.remove(key)
-                bucket.verify(key, row.sha256, row.bytes)
+                bucket.verify(key, row.sha256, row.bytes, local_md5(path, row.sha256))
         except (OSError, ValueError, BotoCoreError, ClientError) as error:
             problems.append(f"{row.feed}/{row.name} {row.sha256}: {error}")
     problems.extend(f"{key}: unmatched local file" for key in sorted(local))

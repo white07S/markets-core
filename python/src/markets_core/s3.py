@@ -1,5 +1,6 @@
 """One immutable S3 object per file. Verify even a previously accepted PUT by HEAD."""
 
+import hashlib
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from pathlib import Path
@@ -29,6 +30,7 @@ class Bucket:
         )
 
     def upload(self, key: str, path: Path, digest: str, size: int) -> str:
+        md5 = local_md5(path, digest)
         with path.open("rb") as body:
             try:
                 self.client.put_object(
@@ -36,23 +38,36 @@ class Bucket:
                     Key=key,
                     Body=body,
                     ChecksumSHA256=b64encode(bytes.fromhex(digest)).decode(),
+                    # Every store checks Content-MD5, so bytes changed since hashing are refused.
+                    ContentMD5=b64encode(bytes.fromhex(md5)).decode(),
+                    Metadata={"sha256": digest},
                     IfNoneMatch="*",
                 )
             except ClientError as error:
                 # The previous PUT may have succeeded before its response or the DB update was lost.
                 if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                     raise
-        return self.verify(key, digest, size)
+        return self.verify(key, digest, size, md5)
 
-    def verify(self, key: str, digest: str, size: int) -> str:
+    def verify(self, key: str, digest: str, size: int, md5: str) -> str:
+        """Return the verified SHA-256. Without the store's SHA-256, trust the ETag of a
+        single-part PUT, which is the MD5 of its bytes; `md5` was computed from the same
+        local bytes as `digest`. Objects from before `x-amz-meta-sha256` have no metadata."""
         head = self.client.head_object(Bucket=self.name, Key=key, ChecksumMode="ENABLED")
-        try:
-            remote = b64decode(head.get("ChecksumSHA256", ""), validate=True).hex()
-        except Base64Error as error:
-            raise OSError(f"{key}: invalid S3 SHA-256 or size") from error
-        if remote != digest or head.get("ContentLength") != size:
-            raise OSError(f"{key}: S3 SHA-256 or size missing or different")
-        return remote
+        if head.get("ContentLength") != size:
+            raise OSError(f"{key}: S3 size missing or different")
+        if head.get("Metadata", {}).get("sha256", digest) != digest:
+            raise OSError(f"{key}: S3 metadata SHA-256 different")
+        if "ChecksumSHA256" in head:
+            try:
+                remote = b64decode(head["ChecksumSHA256"], validate=True).hex()
+            except Base64Error as error:
+                raise OSError(f"{key}: invalid S3 SHA-256") from error
+            if remote != digest:
+                raise OSError(f"{key}: S3 SHA-256 different")
+        elif head.get("ETag", "").strip('"').lower() != md5:
+            raise OSError(f"{key}: no S3 SHA-256 and the ETag is not the MD5")
+        return digest
 
     def keys(self, day: str) -> set[str]:
         """Include feeds no longer collected, without listing every day of their history."""
@@ -64,3 +79,15 @@ class Bucket:
                 for batch in pages.paginate(Bucket=self.name, Prefix=prefix):
                     keys.update(obj["Key"] for obj in batch.get("Contents", []))
         return keys
+
+
+def local_md5(path: Path, digest: str) -> str:
+    """Read the file once, refuse it unless its SHA-256 is `digest`, and return its MD5."""
+    sha256, md5 = hashlib.sha256(), hashlib.md5()
+    with path.open("rb") as file:
+        while chunk := file.read(1 << 20):
+            sha256.update(chunk)
+            md5.update(chunk)
+    if sha256.hexdigest() != digest:
+        raise OSError(f"{path}: local SHA-256 differs from database")
+    return md5.hexdigest()

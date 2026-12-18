@@ -42,6 +42,8 @@ def test_signed_put_rewinds_and_backs_off_before_verifying_head(bucket, tmp_path
             assert request.body.read() == CONTENT
             assert request.headers["If-None-Match"] == b"*"
             assert request.headers["x-amz-checksum-sha256"] == CHECKSUM.encode()
+            assert request.headers["Content-MD5"] == b64encode(hashlib.md5(CONTENT).digest())
+            assert request.headers["x-amz-meta-sha256"] == SHA.hexdigest().encode()
             return AWSResponse(request.url, 503 if len(calls) == 1 else 200, {}, raw)
         assert request.headers["x-amz-checksum-mode"] == b"ENABLED"
         headers = {"x-amz-checksum-sha256": CHECKSUM, "content-length": str(len(CONTENT))}
@@ -54,19 +56,130 @@ def test_signed_put_rewinds_and_backs_off_before_verifying_head(bucket, tmp_path
     assert path.read_bytes() == CONTENT
 
 
-@pytest.mark.parametrize("checksum, size", [(None, len(CONTENT)), ("wrong", len(CONTENT)), (CHECKSUM, 0)])
-def test_a_successful_put_is_insufficient_without_a_matching_head(bucket, tmp_path, checksum, size):
+MD5 = hashlib.md5(CONTENT).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "head, error",
+    [
+        ({"ContentLength": len(CONTENT)}, "ETag is not the MD5"),
+        ({"ContentLength": len(CONTENT), "ChecksumSHA256": "wrong"}, "invalid S3 SHA-256"),
+        (
+            {"ContentLength": len(CONTENT), "ChecksumSHA256": b64encode(bytes(32)).decode()},
+            "S3 SHA-256 different",
+        ),
+        ({"ContentLength": 0, "ChecksumSHA256": CHECKSUM}, "size"),
+        ({"ContentLength": 0, "ETag": f'"{MD5}"'}, "size"),
+        ({"ContentLength": len(CONTENT), "ETag": '"0123"'}, "ETag is not the MD5"),
+        ({"ContentLength": len(CONTENT), "ETag": f'"{MD5}-1"'}, "ETag is not the MD5"),
+        ({"ContentLength": len(CONTENT), "ETag": f'"{MD5}"', "Metadata": {"sha256": "0" * 64}}, "metadata"),
+        (
+            {"ContentLength": len(CONTENT), "ChecksumSHA256": CHECKSUM, "Metadata": {"sha256": "0" * 64}},
+            "metadata",
+        ),
+    ],
+)
+def test_a_successful_put_is_insufficient_without_a_matching_head(bucket, tmp_path, head, error):
     path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
-    head = {"ContentLength": size}
-    if checksum:
-        head["ChecksumSHA256"] = checksum
     with Stubber(bucket.client) as stub:
         stub.add_response("put_object", {})
         stub.add_response("head_object", head)
-        with pytest.raises(OSError, match="SHA-256 or size"):
+        with pytest.raises(OSError, match=error):
             bucket.upload(KEY, path, digest, len(CONTENT))
         stub.assert_no_pending_responses()
     assert path.read_bytes() == CONTENT
+
+
+class FakeS3:
+    """An S3-compatible store behind botocore's real request path. Without `checksums` it
+    keeps no additional checksums and answers HEAD with only the length, ETag and metadata."""
+
+    def __init__(self, bucket, checksums):
+        self.checksums = checksums
+        self.objects = {}
+        self.puts = []
+        bucket.client.meta.events.register("before-send.s3", self.respond)
+
+    def respond(self, request, **kwargs):
+        key = request.url.split("/example-originals/", 1)[1]
+        raw = Mock()
+        raw.stream.return_value = []
+        if request.method == "PUT":
+            self.puts.append(key)
+            body = request.body.read()
+            assert request.headers["Content-MD5"] == b64encode(hashlib.md5(body).digest())
+            if key in self.objects:
+                return AWSResponse(request.url, 412, {}, raw)
+            sha256 = request.headers["x-amz-meta-sha256"].decode()
+            self.objects[key] = (body, {"sha256": sha256})
+            return AWSResponse(request.url, 200, {"etag": f'"{hashlib.md5(body).hexdigest()}"'}, raw)
+        assert request.method == "HEAD"
+        if key not in self.objects:
+            return AWSResponse(request.url, 404, {}, raw)
+        body, metadata = self.objects[key]
+        headers = {"content-length": str(len(body)), "etag": f'"{hashlib.md5(body).hexdigest()}"'}
+        headers.update({f"x-amz-meta-{name}": value for name, value in metadata.items()})
+        if self.checksums:
+            headers["x-amz-checksum-sha256"] = b64encode(hashlib.sha256(body).digest()).decode()
+        return AWSResponse(request.url, 200, headers, raw)
+
+
+@pytest.mark.parametrize("checksums", [True, False])
+def test_a_verified_upload_is_recorded_once_and_never_sent_again(bucket, tmp_path, checksums):
+    store = FakeS3(bucket, checksums)
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    record = uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None)
+    conn = database(record)
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY]
+    assert store.objects[KEY] == (CONTENT, {"sha256": digest})
+    conn.execute.assert_called_once()
+    assert conn.execute.call_args.args[1] == (digest, "lse-pre", NAME, digest)
+    # A lost DB update leaves it pending: the next round must not replace it and must record it.
+    conn = database(record)
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY, KEY] and store.objects[KEY][0] == CONTENT
+    assert conn.execute.call_args.args[1] == (digest, "lse-pre", NAME, digest)
+
+
+def test_an_object_from_before_the_metadata_verifies_by_size_and_etag(bucket, tmp_path):
+    store = FakeS3(bucket, checksums=False)
+    store.objects[KEY] = (CONTENT, {})
+    path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    assert bucket.upload(KEY, path, digest, len(CONTENT)) == digest
+    assert store.objects[KEY] == (CONTENT, {})
+
+
+@pytest.mark.parametrize("checksums", [True, False])
+def test_a_different_object_under_the_key_is_refused_and_kept(bucket, tmp_path, checksums):
+    store = FakeS3(bucket, checksums)
+    other = b"0riginal\r\n"
+    store.objects[KEY] = (other, {})
+    path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    with pytest.raises(OSError, match="SHA-256 different|ETag is not the MD5"):
+        bucket.upload(KEY, path, digest, len(CONTENT))
+    assert store.objects[KEY] == (other, {})
+
+
+def test_local_bytes_that_no_longer_match_the_digest_are_never_sent(bucket, tmp_path):
+    store = FakeS3(bucket, checksums=False)
+    path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    path.write_bytes(CONTENT.upper())
+    with pytest.raises(OSError, match="local SHA-256"):
+        bucket.upload(KEY, path, digest, len(CONTENT))
+    assert store.puts == []
+
+
+def test_check_verifies_objects_without_a_store_checksum(tmp_path, bucket):
+    store = FakeS3(bucket, checksums=False)
+    store.objects[KEY] = (CONTENT, {})
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    record = uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), True, digest)
+    bucket.keys = lambda day: {KEY}
+    assert uploads.check(database(record), tmp_path, bucket, DAY) == []
+    store.objects[KEY] = (CONTENT.upper(), {})
+    (problem,) = uploads.check(database(record), tmp_path, bucket, DAY)
+    assert problem.endswith(f"{KEY}: no S3 SHA-256 and the ETag is not the MD5")
 
 
 def test_lists_all_pages_for_the_day_including_another_feed(bucket):
