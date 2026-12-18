@@ -6,6 +6,11 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- Coverage per feed and day: `GET /api/feeds/{feed}/coverage?day=YYYY-MM-DD` gives the minutes
+  expected (the feed's first to last file of the day), seen, confirmed empty and missing, and the
+  runs of missing minutes. The explorer shows the count in the day's header and hatches the gaps
+  on the activity chart.
+
 - `markets-sizes` reports storage by table, continuous aggregate and day, including chunk
   compression and the daily share of logical row bytes used by `raw`. Use `--json` for scripts.
 
