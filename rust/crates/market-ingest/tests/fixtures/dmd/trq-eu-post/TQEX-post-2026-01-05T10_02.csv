@@ -1,0 +1,5 @@
+Trading date and time;Instrument identification code;Price;Price currency;Price notation;Quantity;Venue of execution;Publication date and time;Venue of Publication;Transaction identification code;Flags;Trading systems
+2025-07-01T09:00:00.000000Z;ZZ0000000073;19.5;EUR;;7;TQEM;2026-01-05T10:02:00.000000100Z;TQEM;T-1001;RFPT,,,ALGO,,,;CLOB
+2026-01-05T10:01:59.999999Z;ZZ0000000040;20.25;EUR;MONE;100;TQEX;2026-01-05T10:02:00.000000200Z;TQEX;T-1002;,,,,,,;CLOB
+2026-01-05T10:01:58Z;;20.25;EUR;MONE;100;TQEX;2026-01-05T10:02:01Z;TQEX;T-1003;,,,,,,;CLOB
+2026-01-05T10:01:57Z;ZZ0000000040;;EUR;MONE;100;TQEA;2026-01-05T10:02:02Z;TQEA;T-1004;,,,,,,;CLOB

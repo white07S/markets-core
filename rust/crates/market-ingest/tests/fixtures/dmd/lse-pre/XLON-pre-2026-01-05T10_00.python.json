@@ -1,0 +1,84 @@
+{
+  "feed": "lse-pre",
+  "file": "XLON-pre-2026-01-05T10_00.csv",
+  "header": [
+    "distributionTime",
+    "instrumentId",
+    "sourceVenue",
+    "bidMarketSize",
+    "bidLimitPrice",
+    "bidYield",
+    "bidLimitSize",
+    "offerMarketSize",
+    "offerLimitPrice",
+    "offerYield",
+    "offerLimitSize",
+    "orderBookType",
+    "instrumentIdentificationCode"
+  ],
+  "rows": [
+    {
+      "line": 1,
+      "distributed": "2026-01-05T10:00:01.000000100Z",
+      "distributed_ns": 1767607201000000100,
+      "instrument": "ZZ0000000016",
+      "bid": "100.0",
+      "bid_size": "500.0",
+      "offer": "100.5",
+      "offer_size": "400.0"
+    },
+    {
+      "line": 2,
+      "distributed": "2026-01-05T10:00:02.000000200Z",
+      "distributed_ns": 1767607202000000200,
+      "instrument": "ZZ0000000024",
+      "bid": null,
+      "bid_size": null,
+      "offer": "20.25",
+      "offer_size": "300.0"
+    },
+    {
+      "line": 4,
+      "distributed": "2026-01-05T10:00:30.000000300Z",
+      "distributed_ns": 1767607230000000300,
+      "instrument": "ZZ0000000016",
+      "bid": "100.1",
+      "bid_size": "200.0",
+      "offer": null,
+      "offer_size": null
+    },
+    {
+      "line": 5,
+      "distributed": "2026-01-05T10:00:31.5Z",
+      "distributed_ns": 1767607231500000000,
+      "instrument": "ZZ0000000032",
+      "bid": null,
+      "bid_size": null,
+      "offer": "0.0123456789012",
+      "offer_size": "1000000.0"
+    },
+    {
+      "line": 7,
+      "distributed": "2026-01-05T10:00:59.999999999Z",
+      "distributed_ns": 1767607259999999999,
+      "instrument": "ZZ0000000016",
+      "bid": "99.99",
+      "bid_size": "0.0",
+      "offer": null,
+      "offer_size": null
+    },
+    {
+      "line": 8,
+      "distributed": "2026-01-05T10:01:00.000000400Z",
+      "distributed_ns": 1767607260000000400,
+      "instrument": "ZZ0000000040",
+      "bid": "1.0",
+      "bid_size": "1.0",
+      "offer": "2.0",
+      "offer_size": "2.0"
+    }
+  ],
+  "problems": {
+    "no ISIN: line skipped": 1
+  }
+}

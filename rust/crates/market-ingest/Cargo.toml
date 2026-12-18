@@ -10,6 +10,18 @@ repository.workspace = true
 
 [dependencies]
 market-core.workspace = true
+# One line of a file: semicolon-separated fields with CSV quoting, one reader for all lines.
+csv-core = "0.1.13"
+# RFC 3339 timestamps with nanoseconds, without the time zone database.
+jiff = { version = "1", default-features = false, features = ["std"] }
+# The DMD catalogue and download responses.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The query string of a DMD download request.
+form_urlencoded = "1.2"
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,93 @@
+{
+  "feed": "echo-uk-post",
+  "file": "ECHO-post-2026-01-05T10_03.csv",
+  "header": [
+    "distributionTime",
+    "sourceVenue",
+    "instrumentId",
+    "transactionIdentificationCode",
+    "mifidPrice",
+    "mifidQuantity",
+    "tradingDateAndTime",
+    "instrumentIdentificationCodeType",
+    "instrumentIdentificationCode",
+    "priceNotation",
+    "priceCurrency",
+    "notionalAmount",
+    "notionalCurrency",
+    "venueOfExecution",
+    "publicationDateAndTime",
+    "transactionToBeCleared",
+    "measurementUnit",
+    "quantityInMeasurementUnit",
+    "type",
+    "mifidFlags"
+  ],
+  "rows": [
+    {
+      "line": 1,
+      "published": "2026-01-05T10:03:00.000000100Z",
+      "published_ns": 1767607380000000100,
+      "executed": "2026-01-05T09:58:00.000000000Z",
+      "executed_ns": 1767607080000000000,
+      "instrument": "ZZ0000000065",
+      "price": "101.25",
+      "quantity": null,
+      "currency": "GBP",
+      "venue": "XOFF",
+      "transaction_id": "E-0001",
+      "flags": [],
+      "notation": "PERC"
+    },
+    {
+      "line": 2,
+      "published": "2026-01-05T10:03:01.000000100Z",
+      "published_ns": 1767607381000000100,
+      "executed": "2026-01-05T09:59:00.000000000Z",
+      "executed_ns": 1767607140000000000,
+      "instrument": "QZ1234567890",
+      "price": "7.5",
+      "quantity": "1.0",
+      "currency": "USD",
+      "venue": "XOFF",
+      "transaction_id": "E-0002",
+      "flags": [],
+      "notation": "MONE"
+    },
+    {
+      "line": 3,
+      "published": "2026-01-05T10:03:02.000000100Z",
+      "published_ns": 1767607382000000100,
+      "executed": "2026-01-05T10:02:59.000000000Z",
+      "executed_ns": 1767607379000000000,
+      "instrument": "ZZ0000000016",
+      "price": "20.1",
+      "quantity": "250.0",
+      "currency": "GBP",
+      "venue": "SINT",
+      "transaction_id": "E-0003",
+      "flags": [
+        "NPFT"
+      ],
+      "notation": "MONE"
+    },
+    {
+      "line": 4,
+      "published": "2026-01-05T10:03:03.000000100Z",
+      "published_ns": 1767607383000000100,
+      "executed": "2026-01-05T09:58:00.000000000Z",
+      "executed_ns": 1767607080000000000,
+      "instrument": "ZZ0000000065",
+      "price": "101.25",
+      "quantity": null,
+      "currency": "GBP",
+      "venue": "XOFF",
+      "transaction_id": "E-0001",
+      "flags": [
+        "AMND"
+      ],
+      "notation": "PERC"
+    }
+  ],
+  "problems": {}
+}

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2d476db943d3372dda7c1ae3e8dcd9acf636f63f3f4d1f44ee2531ef937a763f # shrinks to (feed, header, rows) = (Feed { id: FeedId("trq-uk-pre"), kind: PreTrade, key: VenueBook }, "distributionTime;instrumentId;sourceVenue;bidLimitPrice;bidLimitSize;offerLimitPrice;offerLimitSize;instrumentIdentificationCode", ["\u{2028}"]), crlf = false

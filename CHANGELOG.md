@@ -62,6 +62,15 @@ no stable API: a minor version may change any public item, and the entry says ho
   removed or moved no longer mislabels older lines. The explorer starts a new header row where
   the header changes.
 
+- `market-ingest` parses the three DMD layouts (pre-trade, UK post-trade, EU post-trade) into
+  `QuoteEvent`s and `TradeEvent`s, finding columns by each file's header, with every refused row
+  kept with its line and reason. `FeedAdapter` (discover, fetch, parse) is the interface a feed
+  implements; `Dmd` implements it over an `HttpGet` port. The parser keeps the Python parser's
+  rows and line numbers and is stricter where values are malformed; the crate's README lists the
+  differences. In `market-core`, `TradePrice::Missing` now holds a `MissingPrice`: the reason
+  if the row states one, and the notation and unit the row gives, so a report without a price
+  keeps its currency (which must agree with an instrument-keyed series).
+
 ## [0.1.0] - 2026-12-18
 
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,

@@ -1,0 +1,71 @@
+{
+  "feed": "trq-eu-post",
+  "file": "TQEX-post-2026-01-05T10_02.csv",
+  "header": [
+    "Trading date and time",
+    "Instrument identification code",
+    "Price",
+    "Price currency",
+    "Price notation",
+    "Quantity",
+    "Venue of execution",
+    "Publication date and time",
+    "Venue of Publication",
+    "Transaction identification code",
+    "Flags",
+    "Trading systems"
+  ],
+  "rows": [
+    {
+      "line": 1,
+      "published": "2026-01-05T10:02:00.000000100Z",
+      "published_ns": 1767607320000000100,
+      "executed": "2025-07-01T09:00:00.000000Z",
+      "executed_ns": 1751360400000000000,
+      "instrument": "ZZ0000000073",
+      "price": "19.5",
+      "quantity": "7.0",
+      "currency": "EUR",
+      "venue": "TQEM",
+      "transaction_id": "T-1001",
+      "flags": [
+        "ALGO",
+        "RFPT"
+      ],
+      "notation": null
+    },
+    {
+      "line": 2,
+      "published": "2026-01-05T10:02:00.000000200Z",
+      "published_ns": 1767607320000000200,
+      "executed": "2026-01-05T10:01:59.999999Z",
+      "executed_ns": 1767607319999999000,
+      "instrument": "ZZ0000000040",
+      "price": "20.25",
+      "quantity": "100.0",
+      "currency": "EUR",
+      "venue": "TQEX",
+      "transaction_id": "T-1002",
+      "flags": [],
+      "notation": "MONE"
+    },
+    {
+      "line": 4,
+      "published": "2026-01-05T10:02:02Z",
+      "published_ns": 1767607322000000000,
+      "executed": "2026-01-05T10:01:57Z",
+      "executed_ns": 1767607317000000000,
+      "instrument": "ZZ0000000040",
+      "price": null,
+      "quantity": "100.0",
+      "currency": "EUR",
+      "venue": "TQEA",
+      "transaction_id": "T-1004",
+      "flags": [],
+      "notation": "MONE"
+    }
+  ],
+  "problems": {
+    "no ISIN: line skipped": 1
+  }
+}

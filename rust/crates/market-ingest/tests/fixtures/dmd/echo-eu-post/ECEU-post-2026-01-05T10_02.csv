@@ -1,0 +1,5 @@
+Trading date and time;Instrument identification code;Price;Missing Price;Price currency;Price notation;Quantity;Venue of execution;Publication date and time;Venue of Publication;Transaction identification code;Flags;Trading systems
+2025-07-01T09:00:00.000000Z;ZZ0000000073;19.5;;EUR;MONE;7;XOFF;2026-01-05T10:02:00.000000100Z;ECEU;T-1001;,,,,,,;OTC
+2026-01-05T10:01:10.123456Z;ZZ0000000073;;PNDG;EUR;;1500;XOFF;2026-01-05T10:02:10.000000100Z;ECEU;T-1002;,,,,,,;OTC
+2026-01-05T10:01:20.5Z;ZZ0000000040;0.25;;EUR;YIEL;100000;SINT;2026-01-05T10:02:20Z;ECEU;T-1003;BENC,,,,,,;OTC
+2026-01-05T10:01:30Z;ZZ0000000040;;NOAP;EUR;;10;XOFF;2026-01-05T10:02:30Z;ECEU;T-1004;,,,,,,;OTC

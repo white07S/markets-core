@@ -1,0 +1,84 @@
+{
+  "feed": "echo-eu-post",
+  "file": "ECEU-post-2026-01-05T10_02.csv",
+  "header": [
+    "Trading date and time",
+    "Instrument identification code",
+    "Price",
+    "Missing Price",
+    "Price currency",
+    "Price notation",
+    "Quantity",
+    "Venue of execution",
+    "Publication date and time",
+    "Venue of Publication",
+    "Transaction identification code",
+    "Flags",
+    "Trading systems"
+  ],
+  "rows": [
+    {
+      "line": 1,
+      "published": "2026-01-05T10:02:00.000000100Z",
+      "published_ns": 1767607320000000100,
+      "executed": "2025-07-01T09:00:00.000000Z",
+      "executed_ns": 1751360400000000000,
+      "instrument": "ZZ0000000073",
+      "price": "19.5",
+      "quantity": "7.0",
+      "currency": "EUR",
+      "venue": "XOFF",
+      "transaction_id": "T-1001",
+      "flags": [],
+      "notation": "MONE"
+    },
+    {
+      "line": 2,
+      "published": "2026-01-05T10:02:10.000000100Z",
+      "published_ns": 1767607330000000100,
+      "executed": "2026-01-05T10:01:10.123456Z",
+      "executed_ns": 1767607270123456000,
+      "instrument": "ZZ0000000073",
+      "price": null,
+      "quantity": "1500.0",
+      "currency": "EUR",
+      "venue": "XOFF",
+      "transaction_id": "T-1002",
+      "flags": [],
+      "notation": null
+    },
+    {
+      "line": 3,
+      "published": "2026-01-05T10:02:20Z",
+      "published_ns": 1767607340000000000,
+      "executed": "2026-01-05T10:01:20.5Z",
+      "executed_ns": 1767607280500000000,
+      "instrument": "ZZ0000000040",
+      "price": "0.25",
+      "quantity": "100000.0",
+      "currency": "EUR",
+      "venue": "SINT",
+      "transaction_id": "T-1003",
+      "flags": [
+        "BENC"
+      ],
+      "notation": "YIEL"
+    },
+    {
+      "line": 4,
+      "published": "2026-01-05T10:02:30Z",
+      "published_ns": 1767607350000000000,
+      "executed": "2026-01-05T10:01:30Z",
+      "executed_ns": 1767607290000000000,
+      "instrument": "ZZ0000000040",
+      "price": null,
+      "quantity": "10.0",
+      "currency": "EUR",
+      "venue": "XOFF",
+      "transaction_id": "T-1004",
+      "flags": [],
+      "notation": null
+    }
+  ],
+  "problems": {}
+}
