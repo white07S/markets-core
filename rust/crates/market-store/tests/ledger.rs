@@ -605,7 +605,7 @@ fn refusals(admin: &mut Client, writer: &mut Client) -> Result {
     fields.price = TradePrice::Missing(MissingPrice {
         reason: None,
         notation: None,
-        unit: PriceUnit::NotReported,
+        unit: PriceUnit::Currency(Currency::parse("EUR")?),
     });
     let valid = e.events.clone();
     e.events[1] = Event::Trade(TradeEvent::new(fields).unwrap());
