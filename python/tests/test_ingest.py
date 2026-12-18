@@ -88,3 +88,15 @@ def test_an_empty_file_is_refused(text):
 def test_a_file_without_an_isin_column_is_refused():
     with pytest.raises(ValueError, match="no ISIN"):
         parse("distributionTime;price\n2026-01-05T10:00:00Z;1\n", BY_ID["lse-pre"], PRE_FILE)
+
+
+def test_a_malformed_size_is_counted_even_on_a_side_with_no_order():
+    text = (
+        "distributionTime;instrumentIdentificationCode;bidLimitPrice;bidLimitSize;offerLimitPrice;offerLimitSize\n"
+        "2026-01-05T10:00:00Z;ZZ0000000001;0;12x;10.5;100\n"
+        "2026-01-05T10:00:01Z;ZZ0000000001;10.0;100;;n/a\n"
+    )
+    parsed = parse(text, BY_ID["lse-pre"], PRE_FILE)
+    first, second = (row(QUOTE_COLUMNS, r) for r in parsed.rows)
+    assert first["bid_size"] is None and second["offer_size"] is None  # no order, no size
+    assert parsed.problems == {"bid_size: not a number": 1, "offer_size: not a number": 1}

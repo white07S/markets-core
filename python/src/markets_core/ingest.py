@@ -121,12 +121,15 @@ def parse(text: str, feed: Feed, file: str) -> Parsed:
             problems["no ISIN: line skipped"] += 1
             continue
         if feed.kind == "pre":
-            bid, offer = num("bid", get("bid")), num("offer", get("offer"))
+            # Every value is read, so a malformed one is counted even on a side with no order;
+            # a side without a price (0 or empty) then keeps no size.
+            bid, bid_size = num("bid", get("bid")), num("bid_size", get("bid_size"))
+            offer, offer_size = num("offer", get("offer")), num("offer_size", get("offer_size"))
             parsed.rows.append(
                 (
                     get("ts"), feed.id, isin,
-                    bid or None, num("bid_size", get("bid_size")) if bid else None,
-                    offer or None, num("offer_size", get("offer_size")) if offer else None,
+                    bid or None, bid_size if bid else None,
+                    offer or None, offer_size if offer else None,
                     file, number, raw,
                 )
             )  # fmt: skip
