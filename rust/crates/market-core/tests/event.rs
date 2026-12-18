@@ -10,9 +10,9 @@
 
 use market_core::{
     BookLevel, Currency, Decimal, DistributedAt, EventError, EventTime, FeedId, FileVersionId, FlagCode,
-    IdScheme, KeyFields, KeyPart, Lifecycle, LineNumber, MissingPriceReason, Notation, Price, PriceError,
-    PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, SeriesKeyRule, SourceRow, SourceSequence,
-    TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
+    IdScheme, KeyFields, KeyPart, Lifecycle, LineNumber, MissingPrice, MissingPriceReason, Notation, Price,
+    PriceError, PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, SeriesKeyRule, SourceRow,
+    SourceSequence, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
 use proptest::prelude::*;
 
@@ -21,6 +21,14 @@ fn source(file_version: i64, line: u32) -> SourceRow {
         file_version: FileVersionId::new(file_version).unwrap(),
         line: LineNumber::new(line).unwrap(),
     }
+}
+
+fn missing(reason: Option<MissingPriceReason>, currency: &str) -> TradePrice {
+    TradePrice::Missing(MissingPrice {
+        reason,
+        notation: Some(Notation::Percentage),
+        unit: PriceUnit::Currency(Currency::parse(currency).unwrap()),
+    })
 }
 
 fn trade(lifecycle: Lifecycle) -> TradeFields {
@@ -102,13 +110,19 @@ fn a_correction_names_its_transaction() {
 #[test]
 fn a_missing_price_keeps_its_reason() {
     let pending = TradeFields {
-        price: TradePrice::Missing(MissingPriceReason::from_code("PNDG").unwrap()),
+        price: missing(Some(MissingPriceReason::from_code("PNDG").unwrap()), "EUR"),
         ..trade(Lifecycle::New)
     };
     let event = TradeEvent::new(pending).unwrap();
     assert_eq!(
         event.fields().price,
-        TradePrice::Missing(MissingPriceReason::Pending)
+        missing(Some(MissingPriceReason::Pending), "EUR")
+    );
+    // Without a price, the report keeps its notation and currency.
+    assert_eq!(event.fields().price.notation(), Some(Notation::Percentage));
+    assert_eq!(
+        event.fields().price.unit(),
+        &PriceUnit::Currency(Currency::parse("EUR").unwrap())
     );
     assert!(MissingPriceReason::from_code("").is_err());
     assert_eq!(
@@ -247,11 +261,22 @@ fn a_trade_agrees_with_its_series_key() {
         ..trade(Lifecycle::New)
     };
     assert!(TradeEvent::new(agreeing).is_ok());
-    let pending = TradeFields {
-        price: TradePrice::Missing(MissingPriceReason::Pending),
-        ..trade(Lifecycle::New)
-    };
-    assert!(TradeEvent::new(pending).is_ok());
+    for reason in [Some(MissingPriceReason::Pending), None] {
+        let pending = TradeFields {
+            price: missing(reason, "EUR"),
+            ..trade(Lifecycle::New)
+        };
+        assert!(TradeEvent::new(pending).is_ok());
+        // Without a price the currency still has to agree with the key.
+        let other_currency = TradeFields {
+            price: missing(reason, "GBP"),
+            ..trade(Lifecycle::New)
+        };
+        assert_eq!(
+            TradeEvent::new(other_currency),
+            Err(EventError::KeyMismatch(KeyPart::Currency))
+        );
+    }
 }
 
 /// Review finding: the lifecycle and the correction flags cannot disagree.

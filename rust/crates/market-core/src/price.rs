@@ -171,11 +171,45 @@ impl MissingPriceReason {
     }
 }
 
-/// A trade report's price: present, or missing with its reason.
+/// A trade report without a price: why, if the row says, and what the row says about the price
+/// it does not give. The notation and currency of a report are kept whether or not it has a
+/// price, so a pending price loses neither.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MissingPrice {
+    /// The reason (`PNDG`, `NOAP`), or `None` when the price is blank and the row states none:
+    /// no reason is invented.
+    pub reason: Option<MissingPriceReason>,
+    /// The notation the row gives, if any.
+    pub notation: Option<Notation>,
+    /// The unit the row gives for its price.
+    pub unit: PriceUnit,
+}
+
+/// A trade report's price: present, or missing with what the row says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TradePrice {
     /// The reported price.
     Reported(Price),
-    /// No price, and why.
-    Missing(MissingPriceReason),
+    /// No price.
+    Missing(MissingPrice),
+}
+
+impl TradePrice {
+    /// The unit the row gives, with or without a price.
+    #[must_use]
+    pub const fn unit(&self) -> &PriceUnit {
+        match self {
+            Self::Reported(price) => &price.unit,
+            Self::Missing(missing) => &missing.unit,
+        }
+    }
+
+    /// The notation the row gives, with or without a price.
+    #[must_use]
+    pub const fn notation(&self) -> Option<Notation> {
+        match self {
+            Self::Reported(price) => price.notation,
+            Self::Missing(missing) => missing.notation,
+        }
+    }
 }

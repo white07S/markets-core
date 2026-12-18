@@ -276,10 +276,8 @@ impl TradeEvent {
             (None, Some(executed)) => executed.utc(),
             (None, None) => return Err(EventError::NoTime),
         };
-        let units = match &fields.price {
-            TradePrice::Reported(price) => Some(&price.unit),
-            TradePrice::Missing(_) => None,
-        };
+        // A report without a price still states its currency, which must agree with the key.
+        let units = Some(fields.price.unit());
         check_key(
             &fields.series,
             fields.instrument.as_ref(),

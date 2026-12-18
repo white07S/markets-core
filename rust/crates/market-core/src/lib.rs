@@ -27,7 +27,9 @@ pub use event::{
 pub use ids::{
     BatchId, EntityId, FeedId, FileVersionId, IdError, InstrumentId, ListingId, MAX_FEED_ID_LEN, SeriesId,
 };
-pub use price::{MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, Quantity, TradePrice};
+pub use price::{
+    MissingPrice, MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, Quantity, TradePrice,
+};
 pub use series::{KeyFields, KeyPart, SeriesKey, SeriesKeyError, SeriesKeyRule};
 pub use source::{FileVersion, FileVersionKey, LineNumber, Sha256, SourceError, SourceRow, SourceSequence};
 pub use time::{

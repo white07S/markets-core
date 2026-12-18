@@ -69,7 +69,7 @@ A minute with no file is unknown, not empty; that is for coverage, not for these
 | `Price` | Value, optional notation, unit. Any sign. |
 | `Quantity` | Units as reported, never negative. |
 | `Notional` | A notional as reported, with its currency or `None`; its meaning varies between rows, so it is never used to derive a price or quantity. |
-| `MissingPriceReason`, `TradePrice` | A trade's price, or why it has none (`PNDG` pending, `NOAP` not applicable). |
+| `MissingPriceReason`, `MissingPrice`, `TradePrice` | A trade's price, or `Missing` with the reason if the row gives one (`PNDG` pending, `NOAP` not applicable; `None` when the price is blank and no reason is stated, so none is invented) and the notation and unit the row gives, so a report without a price keeps its currency. `unit()` and `notation()` read them either way. |
 | `PriceError` | A negative quantity, or an unknown code. |
 
 Why not a decimal crate: `rust_decimal` rounds a sum or product that needs more than its
