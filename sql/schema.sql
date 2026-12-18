@@ -111,6 +111,37 @@ CREATE TABLE IF NOT EXISTS instruments (
     resolved_at   timestamptz NOT NULL DEFAULT now()
 );
 
+-- A completed row (NULL next_attempt) remembers first sight even if another file loads
+-- during a lookup. Only outstanding work occupies the due index.
+CREATE TABLE IF NOT EXISTS name_queue (
+    isin         text PRIMARY KEY,
+    next_attempt timestamptz DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS name_queue_due ON name_queue (next_attempt, isin)
+    WHERE next_attempt IS NOT NULL;
+
+-- Carry over existing names and retry dates without inventing evidence for past lookups.
+INSERT INTO name_queue (isin, next_attempt)
+SELECT isin, CASE WHEN status = 'unknown' THEN resolved_at + INTERVAL '7 days' END
+FROM instruments
+ON CONFLICT (isin) DO NOTHING;
+
+-- One source record per answer. A match also records the rule decision. An unknown
+-- answer has evidence but no decision (REFERENCE_DATA.md, section 9). The current
+-- instrument points to its latest answer by (isin, resolved_at).
+CREATE TABLE IF NOT EXISTS name_lookups (
+    isin         text NOT NULL,
+    retrieved_at timestamptz NOT NULL,
+    source       text NOT NULL DEFAULT 'openfigi',
+    evidence     jsonb NOT NULL,
+    method       text,
+    rule_name    text,
+    rule_version text,
+    PRIMARY KEY (isin, retrieved_at),
+    CHECK ((method IS NULL AND rule_name IS NULL AND rule_version IS NULL) OR
+           (method IS NOT NULL AND method = 'rule' AND rule_name IS NOT NULL AND rule_version IS NOT NULL))
+);
+
 -- The schema's version, one row: markets-migrate writes it and refuses to run against a newer one.
 CREATE TABLE IF NOT EXISTS schema_version (
     only_row   boolean PRIMARY KEY DEFAULT true CHECK (only_row),
