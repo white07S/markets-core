@@ -106,7 +106,11 @@ export const useSummary = (s: Scope) =>
     refetchInterval: live(s.day),
   });
 
-export const coverageKey = (feed: string, day: Day) => ["coverage", feed, day.day];
+/**
+ * A day's coverage is asked for again whenever /feeds reports another file count or session for
+ * it: the collector backfills past days, whose answers would otherwise never be refreshed.
+ */
+export const coverageKey = (feed: string, day: Day) => ["coverage", feed, day.day, day.files, day.first, day.last];
 
 export const useCoverage = (feed: string, day: Day) =>
   useQuery({
