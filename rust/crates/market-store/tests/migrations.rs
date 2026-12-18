@@ -30,6 +30,17 @@ fn timescaledb_migrations() -> Result {
         "SELECT count(*) = 1 AND min(version) = 2 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
+    // Force conversion without waiting for a background job. Exercise the
+    // same permission checks and drop path on the resulting columnstore chunk.
+    tx.batch_execute(
+        "DO $$
+         DECLARE chunk regclass;
+         BEGIN
+             SELECT public.show_chunks('market.quote_events') INTO STRICT chunk;
+             CALL public.convert_to_columnstore(chunk);
+         END $$;",
+    )?;
+    check(&mut tx, "SELECT bid::text = '1.2300' FROM market.quote_events")?;
     privileges(&mut tx)?;
     history(&mut tx)?;
     tx.rollback()?;
@@ -84,6 +95,15 @@ fn refused(tx: &mut Transaction<'_>, sql: &str, code: &SqlState) -> Result {
 }
 
 fn layout(tx: &mut Transaction<'_>) -> Result {
+    for sql in [
+        "SELECT 'NaN'::market.amount",
+        "SELECT '-Infinity'::market.amount",
+        "SELECT 1e-29::market.amount",
+        "SELECT 1e28::market.amount",
+        "SELECT -0.01::market.quantity",
+    ] {
+        refused(tx, sql, &SqlState::CHECK_VIOLATION)?;
+    }
     check(
         tx,
         "SELECT count(*) = 5 AND bool_and(compression_enabled)

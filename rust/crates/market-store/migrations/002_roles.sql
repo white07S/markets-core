@@ -7,8 +7,13 @@ CREATE ROLE markets_evict NOLOGIN;
 
 GRANT USAGE ON SCHEMA ref, ingestion, market, serving_v2
     TO markets_ingest, markets_read, markets_publish, markets_evict;
-GRANT SELECT ON ref.event_series TO markets_ingest, markets_read, markets_publish, markets_evict;
-GRANT SELECT ON ALL TABLES IN SCHEMA ingestion, market, serving_v2
+-- ref and ingestion can already exist. Grant access only to our relations there.
+GRANT SELECT ON ref.event_series, ingestion.file_versions, ingestion.replacements,
+    ingestion.batches, ingestion.heads, ingestion.seals, ingestion.affected_ranges,
+    ingestion.projection_work, ingestion.feed_coverage, ingestion.processing_errors,
+    ingestion.unresolved_identifiers, ingestion.source_rows
+    TO markets_ingest, markets_read, markets_publish, markets_evict;
+GRANT SELECT ON ALL TABLES IN SCHEMA market, serving_v2
     TO markets_ingest, markets_read, markets_publish, markets_evict;
 
 GRANT INSERT ON ref.event_series, ingestion.file_versions, ingestion.replacements,

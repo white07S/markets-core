@@ -6,8 +6,10 @@ RETURN timestamptz 'epoch' + (ns / 1000000000) * interval '1 second'
     + floor((ns % 1000000000)::numeric / 1000) * interval '1 microsecond';
 
 -- No numeric(p,s) coercion: PostgreSQL would round before checking the value.
+-- scale() is NULL for NaN and infinities, which would pass a plain CHECK.
 CREATE DOMAIN market.amount AS numeric CHECK (
-    scale(VALUE) <= 28 AND abs(VALUE) < power(10::numeric, 28 - scale(VALUE))
+    VALUE IS NULL OR (scale(VALUE) IS NOT NULL AND scale(VALUE) <= 28
+        AND abs(VALUE) < power(10::numeric, 28 - scale(VALUE)))
 );
 CREATE DOMAIN market.quantity AS market.amount CHECK (VALUE >= 0);
 CREATE DOMAIN market.source_sequence AS numeric CHECK (
