@@ -1,0 +1,30 @@
+/* Tailwind, then the theme, then the utilities that read the theme's variables. */
+@import "tailwindcss";
+@import "./theme/default.css";
+
+@theme inline {
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-data);
+
+  --color-page: var(--page);
+  --color-panel: var(--panel);
+  --color-subtle: var(--subtle);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-rule: var(--rule);
+  --color-accent: var(--accent);
+
+  --radius-small: var(--corner-small);
+  --radius-medium: var(--corner-medium);
+  --radius-large: var(--corner-large);
+  --radius-control: var(--corner-control);
+
+  --shadow-card: var(--shadow);
+}
+
+body {
+  background: var(--page);
+  color: var(--ink);
+  font-family: var(--font-ui);
+}

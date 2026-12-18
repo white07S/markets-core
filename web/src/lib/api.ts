@@ -1,0 +1,113 @@
+import { useQuery } from "@tanstack/react-query";
+
+export type Kind = "pre" | "post";
+
+export type Day = { day: string; files: number; rows: number; first: string | null; last: string | null };
+
+export type Feed = { id: string; title: string; kind: Kind; venue: string; region: string; days: Day[] };
+
+export type Summary = {
+  rows: number;
+  instruments: number;
+  first: string | null;
+  last: string | null;
+  quantity?: number;
+  by_currency?: { currency: string | null; trades: number; notional: number | null }[];
+  by_venue?: { venue: string | null; trades: number }[];
+  activity: { t: string; n: number }[];
+  columns: string[];
+};
+
+type Named = { isin: string; name: string | null; ticker: string | null; exch_code: string | null; security_type: string | null };
+
+export type QuoteRow = Named & {
+  updates: number;
+  bid: number | null;
+  bid_size: number | null;
+  offer: number | null;
+  offer_size: number | null;
+  spread_bps: number | null;
+  last: string;
+};
+
+export type TradeRow = Named & {
+  trades: number;
+  volume: number;
+  notional: number | null;
+  vwap: number | null;
+  first_price: number | null;
+  last_price: number | null;
+  low: number | null;
+  high: number | null;
+  currency: string | null;
+  venues: string | null;
+  change_pct: number | null;
+  last: string;
+};
+
+export type Page<T> = { total: number; items: T[] };
+export type Rows = { total: number; columns: string[]; rows: (string | null)[][] };
+export type Candle = { t: string; open: number; high: number; low: number; close: number; volume: number | null };
+export type Glossary = { flags: Record<string, string>; mics: Record<string, string>; notes: string[] };
+
+/** One feed, one UTC day, and a window in it ("HH:MM", both optional: the whole day). */
+export type Scope = { feed: string; day: string; start: string; end: string };
+
+async function get<T>(path: string): Promise<T> {
+  const response = await fetch(`/api${path}`);
+  if (!response.ok) throw new Error(`${response.status} ${(await response.text()).slice(0, 200)}`);
+  return response.json() as Promise<T>;
+}
+
+function params(s: Scope, more: Record<string, string | number | boolean | null | undefined> = {}) {
+  const p = new URLSearchParams({ day: s.day });
+  if (s.start) p.set("start", s.start);
+  if (s.end) p.set("end", s.end);
+  for (const [k, v] of Object.entries(more)) if (v !== null && v !== undefined && v !== "") p.set(k, String(v));
+  return p.toString();
+}
+
+// The data of a day still being taken in changes each minute; a past day's does not.
+const live = (day: string) => (day === new Date().toISOString().slice(0, 10) ? 60_000 : false);
+
+export const useFeeds = () => useQuery({ queryKey: ["feeds"], queryFn: () => get<Feed[]>("/feeds"), refetchInterval: 60_000 });
+
+export const useSummary = (s: Scope) =>
+  useQuery({
+    queryKey: ["summary", s],
+    queryFn: () => get<Summary>(`/feeds/${s.feed}/summary?${params(s)}`),
+    enabled: !!s.day,
+    refetchInterval: live(s.day),
+    placeholderData: (previous) => previous,
+  });
+
+export type InstrumentQuery = { q: string; sort: string; desc: boolean; page: number };
+export const PAGE = 100;
+
+export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) =>
+  useQuery({
+    queryKey: ["instruments", s, p],
+    queryFn: () =>
+      get<Page<T>>(`/feeds/${s.feed}/instruments?${params(s, { q: p.q, sort: p.sort, desc: p.desc, limit: PAGE, offset: p.page * PAGE })}`),
+    enabled: !!s.day,
+    refetchInterval: live(s.day),
+    placeholderData: (previous) => previous,
+  });
+
+export const useRows = (s: Scope, isin: string | null, page: number, size = 200) =>
+  useQuery({
+    queryKey: ["rows", s, isin, page, size],
+    queryFn: () => get<Rows>(`/feeds/${s.feed}/rows?${params(s, { isin, limit: size, offset: page * size })}`),
+    enabled: !!s.day,
+    placeholderData: (previous) => previous,
+  });
+
+export const useCandles = (s: Scope, isin: string | null, interval: string) =>
+  useQuery({
+    queryKey: ["candles", s, isin, interval],
+    queryFn: () => get<Candle[]>(`/feeds/${s.feed}/candles?${params(s, { isin, interval })}`),
+    enabled: !!s.day && !!isin,
+    refetchInterval: live(s.day),
+  });
+
+export const useGlossary = () => useQuery({ queryKey: ["glossary"], queryFn: () => get<Glossary>("/glossary"), staleTime: Infinity });

@@ -1,0 +1,170 @@
+import { X } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { Drawer } from "vaul";
+
+import { useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
+import { bps, compact, count, pct, price } from "../lib/format";
+import { CandleChart, INTERVALS } from "./CandleChart";
+import { RawTable } from "./Tables";
+import { Empty, Pager, Segmented, Stat } from "./ui";
+
+/**
+ * A detail opened from a row slides in from the right edge: Vaul, no backdrop,
+ * no shadow, a line on its left edge. The page behind stays usable.
+ */
+function Side({ open, onClose, title, sub, children }: { open: boolean; onClose: () => void; title: string; sub?: ReactNode; children: ReactNode }) {
+  return (
+    <Drawer.Root direction="right" open={open} onOpenChange={(next) => !next && onClose()} modal={false}>
+      <Drawer.Portal>
+        <Drawer.Content
+          className="fixed top-0 right-0 bottom-0 z-50 flex w-[min(820px,100vw)] flex-col border-l border-rule bg-panel outline-none"
+          aria-describedby={undefined}
+        >
+          <header className="flex items-start justify-between gap-4 border-b border-rule px-(--page-pad) py-4">
+            <div className="min-w-0">
+              <Drawer.Title className="truncate text-base font-semibold text-ink">{title}</Drawer.Title>
+              {sub && <div className="mt-0.5 text-xs text-muted">{sub}</div>}
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-control text-muted transition-[color,transform] duration-150 ease-out hover:bg-subtle hover:text-ink active:scale-[0.97]"
+            >
+              <X size={16} aria-hidden />
+            </button>
+          </header>
+          <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+        </Drawer.Content>
+      </Drawer.Portal>
+    </Drawer.Root>
+  );
+}
+
+export function InstrumentPanel({
+  feed,
+  scope,
+  isin,
+  row,
+  interval,
+  onInterval,
+  onClose,
+}: {
+  feed: Feed;
+  scope: Scope;
+  isin: string | null;
+  row: QuoteRow | TradeRow | undefined;
+  interval: string;
+  onInterval: (interval: string) => void;
+  onClose: () => void;
+}) {
+  const candles = useCandles(scope, isin, interval);
+  const [page, setPage] = useState(0);
+  const rows = useRows(scope, isin, page, 100);
+  const glossary = useGlossary();
+  const title = row?.name ?? isin ?? "";
+  const sub = [row?.name ? isin : null, row?.ticker, row?.security_type, feed.title].filter(Boolean).join(" · ");
+
+  return (
+    <Side open={!!isin} onClose={onClose} title={title} sub={sub}>
+      {row && (
+        <div className="grid grid-cols-2 gap-(--block-gap) border-b border-rule px-(--page-pad) py-4 sm:grid-cols-4">
+          {"updates" in row ? (
+            <>
+              <Stat label="Bid" value={price(row.bid)} sub={`${count(row.bid_size)} shown`} />
+              <Stat label="Offer" value={price(row.offer)} sub={`${count(row.offer_size)} shown`} />
+              <Stat label="Spread" value={`${bps(row.spread_bps)} bp`} />
+              <Stat label="Updates" value={count(row.updates)} />
+            </>
+          ) : (
+            <>
+              <Stat label="Trades" value={count(row.trades)} sub={row.venues ?? undefined} />
+              <Stat label="VWAP" value={price(row.vwap)} sub={row.currency ?? undefined} />
+              <Stat label="Last" value={price(row.last_price)} sub={pct(row.change_pct)} />
+              <Stat label="Notional" value={compact(row.notional)} sub={`${compact(row.volume)} quantity`} />
+            </>
+          )}
+        </div>
+      )}
+      <div className="border-b border-rule px-(--page-pad) py-4">
+        <div className="mb-3 flex items-center justify-between gap-3">
+          <span className="text-xs font-medium text-muted">
+            {feed.kind === "pre" ? "Mid of bid and offer" : "Trade price"} · UTC
+          </span>
+          <Segmented label="Candle interval" value={interval} options={INTERVALS.map((i) => ({ value: i.value, label: i.label }))} onChange={onInterval} />
+        </div>
+        {candles.isPending ? (
+          <Empty>Loading prices…</Empty>
+        ) : candles.isError ? (
+          <Empty>Could not load prices: {String(candles.error.message)}</Empty>
+        ) : (
+          <CandleChart candles={candles.data} interval={interval} />
+        )}
+      </div>
+      <div className="px-(--page-pad) pt-4 pb-2 text-xs font-medium text-muted">{feed.kind === "pre" ? "Quote updates" : "Trades"} as published</div>
+      {rows.data ? (
+        <>
+          <RawTable data={rows.data} glossary={glossary.data} />
+          <Pager page={page} total={rows.data.total} size={100} onPage={setPage} />
+        </>
+      ) : (
+        <Empty>Loading rows…</Empty>
+      )}
+    </Side>
+  );
+}
+
+export function GuidePanel({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const glossary = useGlossary();
+  const g = glossary.data;
+  return (
+    <Side open={open} onClose={onClose} title="Reading the data" sub="LSEG Delayed Market Data (DMD)">
+      <div className="space-y-6 px-(--page-pad) py-5 text-sm text-ink">
+        <section>
+          <h3 className="mb-2 text-base font-semibold">What these files are</h3>
+          <ul className="list-disc space-y-1.5 pl-5 text-muted">{g?.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+          <p className="mt-3 text-xs text-muted">
+            Source:{" "}
+            <a className="text-accent underline-offset-2 hover:underline" href="https://dmd.lseg.com/dmd" target="_blank" rel="noreferrer">
+              dmd.lseg.com
+            </a>{" "}
+            and its{" "}
+            <a
+              className="text-accent underline-offset-2 hover:underline"
+              href="https://dmd.lseg.com/assets/delayed-market-data-notes.pdf"
+              target="_blank"
+              rel="noreferrer"
+            >
+              notes on interpretation
+            </a>
+            .
+          </p>
+        </section>
+        <section>
+          <h3 className="mb-2 text-base font-semibold">Trade flags (MiFID II)</h3>
+          <p className="mb-3 text-xs text-muted">
+            Each trade carries a comma-separated list with a fixed place per flag. Codes not listed here are in LSEG's GTP specification.
+          </p>
+          <Definitions entries={g?.flags} />
+        </section>
+        <section>
+          <h3 className="mb-2 text-base font-semibold">Venue codes</h3>
+          <Definitions entries={g?.mics} />
+        </section>
+      </div>
+    </Side>
+  );
+}
+
+function Definitions({ entries }: { entries?: Record<string, string> }) {
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-xs">
+      {Object.entries(entries ?? {}).map(([code, meaning]) => (
+        <div key={code} className="contents">
+          <dt className="font-mono text-ink">{code}</dt>
+          <dd className="text-muted">{meaning}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
