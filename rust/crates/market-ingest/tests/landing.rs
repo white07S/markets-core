@@ -1,0 +1,195 @@
+//! The landing area: the layout and atomicity of `python/src/markets_core/originals.py`, checked
+//! on a temporary directory.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test helpers outside #[test] functions; a failed unwrap is a failed test"
+)]
+
+use std::fs;
+use std::path::Path;
+
+use market_core::{FeedId, FileName, Sha256};
+use market_ingest::{FileDate, Landing, LandingError};
+
+const NAME: &str = "XLON-pre-2026-01-05T10_00.csv";
+// SHA-256 of "abc", from FIPS 180-2.
+const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+fn feed() -> FeedId {
+    FeedId::parse("lse-pre").unwrap()
+}
+
+fn date() -> FileDate {
+    FileDate::parse("2026-01-05").unwrap()
+}
+
+fn name() -> FileName {
+    FileName::parse(NAME).unwrap()
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_file_lands_at_feed_date_name_with_its_digest_and_no_temporary_left() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path().join("originals"));
+    let kept = landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let folder = root.path().join("originals/lse-pre/2026-01-05");
+    assert_eq!(kept.path, folder.join(NAME));
+    assert_eq!(kept.sha256.to_string(), ABC);
+    assert_eq!(fs::read(&kept.path).unwrap(), b"abc");
+    assert_eq!(listing(&folder), [NAME]);
+    assert!(landing.contains(&feed(), date(), &name()).unwrap());
+}
+
+#[test]
+fn a_resent_identical_file_is_a_no_op_and_a_changed_one_lands_beside_it() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let first = landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    assert_eq!(landing.keep(&feed(), date(), &name(), b"abc").unwrap(), first);
+
+    let changed = landing.keep(&feed(), date(), &name(), b"abd").unwrap();
+    let folder = root.path().join("lse-pre/2026-01-05");
+    assert_eq!(changed.path, folder.join(format!("{NAME}.{}", changed.sha256)));
+    assert_eq!(
+        fs::read(&first.path).unwrap(),
+        b"abc",
+        "the first version is never replaced"
+    );
+    assert_eq!(landing.keep(&feed(), date(), &name(), b"abd").unwrap(), changed);
+    assert_eq!(listing(&folder).len(), 2);
+
+    assert_eq!(
+        landing.locate(&feed(), date(), &name(), first.sha256).unwrap(),
+        first.path
+    );
+    assert_eq!(
+        landing.locate(&feed(), date(), &name(), changed.sha256).unwrap(),
+        changed.path
+    );
+    let unknown = Sha256::from_bytes([7; 32]);
+    assert!(matches!(
+        landing.locate(&feed(), date(), &name(), unknown),
+        Err(LandingError::Mismatch(_))
+    ));
+}
+
+#[test]
+fn a_name_that_is_not_one_plain_component_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    for bad in ["../escape.csv", "a/b.csv", ".hidden", "a..b"] {
+        let name = FileName::parse(bad).unwrap();
+        assert!(
+            matches!(
+                landing.keep(&feed(), date(), &name, b"x"),
+                Err(LandingError::Unsafe(_))
+            ),
+            "{bad}"
+        );
+    }
+    assert!(
+        fs::read_dir(root.path()).unwrap().next().is_none(),
+        "nothing written"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_linked_outside_the_root_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("lse-pre")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join("lse-pre/2026-01-05")).unwrap();
+    let landing = Landing::new(root.path());
+    assert!(matches!(
+        landing.keep(&feed(), date(), &name(), b"abc"),
+        Err(LandingError::Unsafe(_))
+    ));
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_where_a_kept_file_should_be_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("lse-pre/2026-01-05");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(root.path().join("target"), b"abc").unwrap();
+    std::os::unix::fs::symlink(root.path().join("target"), folder.join(NAME)).unwrap();
+    let landing = Landing::new(root.path());
+    assert!(matches!(
+        landing.keep(&feed(), date(), &name(), b"abc"),
+        Err(LandingError::Mismatch(_))
+    ));
+}
+
+#[test]
+fn an_alternate_whose_bytes_do_not_match_its_name_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let changed = landing.keep(&feed(), date(), &name(), b"abd").unwrap();
+    fs::write(&changed.path, b"tampered").unwrap();
+    assert!(matches!(
+        landing.keep(&feed(), date(), &name(), b"abd"),
+        Err(LandingError::Mismatch(_))
+    ));
+}
+
+#[test]
+fn a_scan_finds_every_kept_version_and_skips_temporaries() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let first = landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let changed = landing.keep(&feed(), date(), &name(), b"abd").unwrap();
+    let other = FileName::parse("XLON-pre-2026-01-05T10_01.csv").unwrap();
+    landing.keep(&feed(), date(), &other, b"xyz").unwrap();
+    let folder = root.path().join("lse-pre/2026-01-05");
+    // The remains of a crash while writing, and a folder that is not a date.
+    fs::write(folder.join(format!(".{NAME}.1-0.part")), b"ab").unwrap();
+    fs::create_dir(root.path().join("lse-pre/not-a-date")).unwrap();
+
+    let scan = landing.scan(&feed()).unwrap();
+    let found: Vec<_> = scan
+        .found
+        .iter()
+        .map(|f| (f.name.as_str().to_owned(), f.path.clone(), f.expected))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (NAME.to_owned(), first.path.clone(), None),
+            (NAME.to_owned(), changed.path.clone(), Some(changed.sha256)),
+            (other.as_str().to_owned(), folder.join(other.as_str()), None),
+        ]
+    );
+    assert_eq!(scan.strays, [root.path().join("lse-pre/not-a-date")]);
+    for found in &scan.found {
+        let (bytes, digest) = Landing::read(found).unwrap();
+        assert_eq!(bytes, fs::read(&found.path).unwrap());
+        assert_eq!(found.expected.unwrap_or(digest), digest);
+    }
+
+    fs::write(&changed.path, b"tampered").unwrap();
+    let scan = landing.scan(&feed()).unwrap();
+    assert!(matches!(
+        Landing::read(&scan.found[1]),
+        Err(LandingError::Mismatch(_))
+    ));
+    assert!(
+        landing
+            .scan(&FeedId::parse("lse-post").unwrap())
+            .unwrap()
+            .found
+            .is_empty()
+    );
+}

@@ -11,6 +11,7 @@ use market_core::{FeedId, FileName, FileVersionId, IdError, SeriesKeyRule, UtcNa
 use serde::Deserialize;
 
 use crate::adapter::{FeedAdapter, Listing};
+use crate::landing::FileDate;
 use crate::layout::Kind;
 use crate::parse::{self, Feed, FileError, ParsedFile};
 
@@ -182,6 +183,8 @@ pub enum DmdError {
     Response(String),
     /// The catalogue lists a file name that is not a valid file name.
     Name(String),
+    /// The catalogue gives a file a date that is not `YYYY-MM-DD`.
+    Date(String),
     /// A download's body is empty.
     Empty(FileName),
 }
@@ -192,6 +195,7 @@ impl fmt::Display for DmdError {
             Self::Http(error) => write!(f, "request failed: {error}"),
             Self::Response(detail) => write!(f, "unexpected response: {detail}"),
             Self::Name(name) => write!(f, "invalid file name in the catalogue: {name:?}"),
+            Self::Date(date) => write!(f, "invalid file date in the catalogue: {date:?}"),
             Self::Empty(name) => write!(f, "{name}: empty body"),
         }
     }
@@ -222,6 +226,7 @@ struct CataloguePayload {
 struct CatalogueFile {
     file_name: String,
     file_key: String,
+    file_date: String,
 }
 
 #[derive(Deserialize)]
@@ -302,8 +307,11 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
         for file in files {
             let name =
                 FileName::parse(&file.file_name).map_err(|_| DmdError::Name(file.file_name.clone()))?;
+            let date =
+                FileDate::parse(&file.file_date).map_err(|_| DmdError::Date(file.file_date.clone()))?;
             let listing = Listing {
                 name,
+                date,
                 key: file.file_key,
             };
             if !listings.contains(&listing) {

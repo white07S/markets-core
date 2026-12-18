@@ -290,7 +290,7 @@ feed, a trade at the open can be an outcome of an open-time decision, never an i
 market-py ─▶ market-query ─▶ market-engine ─▶ market-core
                  │                 ▲
                  └─▶ market-store ─┘─▶ market-core
-market-ingest ─▶ market-core
+market-collector ─▶ market-ingest ─▶ market-core
 ```
 
 - `market-core` depends on no I/O, database client, clock or runtime. Time is an argument.

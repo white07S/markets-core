@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 use market_core::{FileName, FileVersionId};
 use market_ingest::{
-    Dmd, DmdError, FeedAdapter, FileError, HttpError, HttpGet, Listing, ParsedFile, dmd_feed, parse,
+    Dmd, DmdError, FeedAdapter, FileDate, FileError, HttpError, HttpGet, Listing, ParsedFile, dmd_feed, parse,
 };
 
 const API: &str = "https://dmd.example.com/api/web";
@@ -122,6 +122,7 @@ fn memory() -> Memory {
         files: vec![(
             Listing {
                 name: FileName::parse(PRE_FILE).unwrap(),
+                date: FileDate::parse("2026-01-05").unwrap(),
                 key: "a".to_owned(),
             },
             CSV.as_bytes().to_vec(),
@@ -172,6 +173,7 @@ fn the_in_memory_feed_keeps_the_contract() {
 fn a_failed_or_empty_download_is_an_error_without_the_signed_query() {
     let listing = Listing {
         name: FileName::parse(PRE_FILE).unwrap(),
+        date: FileDate::parse("2026-01-05").unwrap(),
         key: "k%3D1".to_owned(),
     };
     assert_eq!(
@@ -190,6 +192,7 @@ fn a_failed_or_empty_download_is_an_error_without_the_signed_query() {
 fn a_malformed_download_response_does_not_quote_the_signed_link() {
     let listing = Listing {
         name: FileName::parse(PRE_FILE).unwrap(),
+        date: FileDate::parse("2026-01-05").unwrap(),
         key: "k%3D1".to_owned(),
     };
     for body in [
@@ -218,6 +221,17 @@ fn a_catalogue_that_is_not_the_expected_json_is_an_error() {
     let http = Scripted::new(&[(&format!("{API}/files"), Ok(br#"{"result":{}}"#))]);
     let adapter = Dmd::new(API, &dmd_feed("lse-pre").unwrap(), http).unwrap();
     assert!(matches!(adapter.discover(), Err(DmdError::Response(_))));
+}
+
+#[test]
+fn a_catalogue_date_that_is_not_yyyy_mm_dd_is_an_error() {
+    let catalogue = format!(
+        r#"{{"result":{{"initialPayloadResponse":{{"fileDetails":{{"LSE Pre-Trade Documents":[
+            {{"fileName":"{PRE_FILE}","fileKey":"k","fileDate":"../2026-01-05"}}]}}}}}}}}"#
+    );
+    let http = Scripted::new(&[(&format!("{API}/files"), Ok(catalogue.as_bytes()))]);
+    let adapter = Dmd::new(API, &dmd_feed("lse-pre").unwrap(), http).unwrap();
+    assert!(matches!(adapter.discover(), Err(DmdError::Date(date)) if date == "../2026-01-05"));
 }
 
 #[test]

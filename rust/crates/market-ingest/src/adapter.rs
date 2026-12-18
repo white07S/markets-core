@@ -2,13 +2,17 @@
 
 use market_core::{FileName, FileVersionId};
 
+use crate::landing::FileDate;
 use crate::parse::{FileError, ParsedFile};
 
-/// A file a feed lists: its logical name, and the key the adapter fetches it by.
+/// A file a feed lists: its logical name, the day the feed files it under, and the key the
+/// adapter fetches it by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Listing {
     /// The file's logical name in its feed.
     pub name: FileName,
+    /// The day the feed files it under; the landing area keeps it in that day's folder.
+    pub date: FileDate,
     /// What the adapter needs to fetch it; opaque to everyone else.
     pub key: String,
 }

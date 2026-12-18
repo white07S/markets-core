@@ -18,6 +18,14 @@ no stable API: a minor version may change any public item, and the entry says ho
   local bytes. A new column `put_at` records the first PUT of each original. Only an object
   already in the bucket before that PUT may lack the metadata; it is verified by size and `ETag`
   and recorded, not uploaded again. Run `markets-migrate` before restarting the collector. A local file whose SHA-256 no longer matches the database is not uploaded.
+- `market-ingest` keeps original bytes in the landing area (the layout of the Python collector:
+  temporary file, SHA-256, fsync, hard link, directory fsync) and gains a scheduler: four
+  downloads and two parse workers by default, a queue bounded in files and bytes that makes
+  downloads wait, and recovery of every kept, uncommitted file after a restart, committed once
+  through a `Ledger` port. `Listing` now carries the catalogue's date. The new crate
+  `market-collector` reads the collector's options from `markets.toml` and holds the HTTP client
+  (time-outs, user agent, length check). New options: `collector.parse_workers`,
+  `collector.queue_files`, `collector.queue_mib`.
 
 ## [0.2.0] - 2026-12-18
 

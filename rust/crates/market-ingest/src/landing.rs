@@ -1,0 +1,479 @@
+//! The landing area: the original bytes of every file taken in, kept on disk before anything is
+//! parsed. The layout and the atomicity are those of `python/src/markets_core/originals.py`, so
+//! both collectors can share one directory.
+//!
+//! A file lands at `<root>/<feed>/<date>/<name>`. Its bytes are written to a temporary file in
+//! the same directory (`.<name>.<unique>.part`) and flushed to disk, then hard-linked to the
+//! final name, which fails if that name exists: a version, once there, is never replaced, even
+//! by a writer racing this one. The directory is then flushed, so the name survives a power
+//! loss. A resent identical file is a no-op; one whose bytes differ is kept beside the first as
+//! `<name>.<sha256>`.
+//!
+//! The three parts of the path come from the feed's catalogue, so each is checked: the feed id
+//! and the file name are one plain path component each, the date is `YYYY-MM-DD`, and the
+//! folder must lie under the root. A symbolic link where a kept file should be is refused.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use market_core::{FeedId, FileName, Sha256};
+use sha2::Digest;
+
+/// Why a file could not be kept, found or read back.
+#[derive(Debug)]
+pub enum LandingError {
+    /// A feed id, date or file name would not make a plain path under the root.
+    Unsafe(String),
+    /// A kept file's bytes do not match the digest its name or its record gives, or it is a
+    /// symbolic link.
+    Mismatch(PathBuf),
+    /// The file system refused an operation.
+    Io {
+        /// The path operated on.
+        path: PathBuf,
+        /// What the file system said.
+        error: io::Error,
+    },
+}
+
+impl fmt::Display for LandingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsafe(detail) => write!(f, "unsafe path: {detail}"),
+            Self::Mismatch(path) => write!(f, "{}: existing file does not match its digest", path.display()),
+            Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for LandingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { error, .. } => Some(error),
+            Self::Unsafe(_) | Self::Mismatch(_) => None,
+        }
+    }
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> LandingError + '_ {
+    move |error| LandingError::Io {
+        path: path.to_path_buf(),
+        error,
+    }
+}
+
+/// The day a feed files a file under (the catalogue's date), `YYYY-MM-DD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileDate(jiff::civil::Date);
+
+impl FileDate {
+    /// Reads `YYYY-MM-DD`, a real calendar date written with exactly those digits.
+    ///
+    /// # Errors
+    /// [`LandingError::Unsafe`] for any other text.
+    pub fn parse(text: &str) -> Result<Self, LandingError> {
+        let shape = "dddd-dd-dd";
+        let shaped = text.len() == shape.len()
+            && text.bytes().zip(shape.bytes()).all(|(b, s)| match s {
+                b'd' => b.is_ascii_digit(),
+                other => b == other,
+            });
+        let date = shaped
+            .then(|| text.parse::<jiff::civil::Date>().ok())
+            .flatten()
+            .filter(|date| date.to_string() == text);
+        date.map(Self)
+            .ok_or_else(|| LandingError::Unsafe(format!("date {text:?} is not YYYY-MM-DD")))
+    }
+}
+
+impl fmt::Display for FileDate {
+    /// `YYYY-MM-DD`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Where a version was kept, and its digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// The kept file: `<name>`, or `<name>.<sha256>` for a version that differs from the first.
+    pub path: PathBuf,
+    /// The SHA-256 of its bytes.
+    pub sha256: Sha256,
+}
+
+/// A file found in the landing area by [`Landing::scan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The day folder it is in.
+    pub date: FileDate,
+    /// The file's logical name (without the digest of an alternate version).
+    pub name: FileName,
+    /// Where it is.
+    pub path: PathBuf,
+    /// For an alternate version, the digest its name gives; [`Landing::read`] checks it.
+    pub expected: Option<Sha256>,
+}
+
+/// What [`Landing::scan`] found under one feed.
+#[derive(Debug, Default)]
+pub struct Scan {
+    /// The kept files, by date then name.
+    pub found: Vec<Found>,
+    /// Entries that are not a kept file of this layout (not a date folder, not a valid name, not
+    /// a regular file); left alone, and reported so they are not silently ignored.
+    pub strays: Vec<PathBuf>,
+}
+
+/// The landing area under one root directory.
+#[derive(Debug, Clone)]
+pub struct Landing {
+    root: PathBuf,
+}
+
+/// Makes temporary names unique within the process; the process id makes them unique between
+/// processes, and `create_new` catches anything else.
+static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+impl Landing {
+    /// The landing area at `root`, which is created on the first file kept.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// The root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Keeps `bytes` as the file `name` of `feed`, dated `date`, durably: when this returns, the
+    /// bytes and their name survive a crash or a power loss.
+    ///
+    /// # Errors
+    /// An unsafe path, a kept file that does not match its digest, or a file system failure. On
+    /// any error, no name is left pointing at partial bytes.
+    pub fn keep(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+        bytes: &[u8],
+    ) -> Result<Kept, LandingError> {
+        let digest = Sha256::from_bytes(sha2::Sha256::digest(bytes).into());
+        let folder = self.folder(feed, date, name, true)?;
+        let path = folder.join(name.as_str());
+        let alternate = folder.join(format!("{name}.{digest}"));
+        // A routine recheck should never write even a temporary copy. A previous attempt might
+        // have stopped between the link and the directory sync, hence the sync.
+        if regular_file(&path)? && sha256_of(&path)? == digest {
+            sync_dir(&folder)?;
+            return Ok(Kept { path, sha256: digest });
+        }
+        if exists(&alternate)? {
+            verify(&alternate, digest)?;
+            sync_dir(&folder)?;
+            return Ok(Kept {
+                path: alternate,
+                sha256: digest,
+            });
+        }
+        let (temporary, file) = temporary_file(&folder, name)?;
+        let linked = write_and_link(file, &temporary, bytes, &path, &alternate, digest);
+        let removed = fs::remove_file(&temporary).map_err(io_error(&temporary));
+        let kept = linked?;
+        removed?;
+        sync_dir(&folder)?;
+        Ok(Kept {
+            path: kept,
+            sha256: digest,
+        })
+    }
+
+    /// Whether a file named `name` of `feed`, dated `date`, is kept (in any version).
+    ///
+    /// # Errors
+    /// An unsafe path or a file system failure.
+    pub fn contains(&self, feed: &FeedId, date: FileDate, name: &FileName) -> Result<bool, LandingError> {
+        let folder = self.folder(feed, date, name, false)?;
+        exists(&folder.join(name.as_str()))
+    }
+
+    /// The kept file with this digest, whichever version landed first.
+    ///
+    /// # Errors
+    /// An unsafe path, no such file, or a file whose bytes do not match.
+    pub fn locate(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+        digest: Sha256,
+    ) -> Result<PathBuf, LandingError> {
+        let folder = self.folder(feed, date, name, false)?;
+        let alternate = folder.join(format!("{name}.{digest}"));
+        let path = if exists(&alternate)? {
+            alternate
+        } else {
+            folder.join(name.as_str())
+        };
+        verify(&path, digest)?;
+        Ok(path)
+    }
+
+    /// Every file kept for `feed`, for recovery after a restart. Temporary files (`.*`) are
+    /// skipped: they are either being written now or the remains of a crash, never a kept file.
+    ///
+    /// # Errors
+    /// An unsafe feed id or a file system failure.
+    pub fn scan(&self, feed: &FeedId) -> Result<Scan, LandingError> {
+        plain_component("feed", feed.as_str())?;
+        let base = self.root.join(feed.as_str());
+        let mut scan = Scan::default();
+        if !exists(&base)? {
+            return Ok(scan);
+        }
+        for day in sorted_entries(&base)? {
+            let date = day
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|text| FileDate::parse(text).ok());
+            match date {
+                Some(date) if fs::symlink_metadata(&day).map_err(io_error(&day))?.is_dir() => {
+                    self.scan_day(&day, date, &mut scan)?;
+                }
+                Some(_) | None => scan.strays.push(day),
+            }
+        }
+        Ok(scan)
+    }
+
+    fn scan_day(&self, day: &Path, date: FileDate, scan: &mut Scan) -> Result<(), LandingError> {
+        for path in sorted_entries(day)? {
+            let Some(file) = path.file_name().and_then(OsStr::to_str) else {
+                scan.strays.push(path);
+                continue;
+            };
+            if file.starts_with('.') {
+                continue;
+            }
+            if !regular_file(&path)? {
+                scan.strays.push(path);
+                continue;
+            }
+            // `<name>.<sha256>` is an alternate version only beside a first version `<name>`.
+            let alternate = file.rsplit_once('.').and_then(|(stem, hex)| {
+                let digest = Sha256::parse_hex(hex).ok()?;
+                day.join(stem).is_file().then_some((stem, digest))
+            });
+            let (name, expected) = match alternate {
+                Some((stem, digest)) => (stem, Some(digest)),
+                None => (file, None),
+            };
+            match FileName::parse(name) {
+                Ok(name) if plain_component("file name", name.as_str()).is_ok() => scan.found.push(Found {
+                    date,
+                    name,
+                    path,
+                    expected,
+                }),
+                Ok(_) | Err(_) => scan.strays.push(path),
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes of a found file and their digest, checked against the digest an alternate's
+    /// name gives.
+    ///
+    /// # Errors
+    /// A file system failure, or bytes that do not match.
+    pub fn read(found: &Found) -> Result<(Vec<u8>, Sha256), LandingError> {
+        if !regular_file(&found.path)? {
+            return Err(LandingError::Mismatch(found.path.clone()));
+        }
+        let bytes = fs::read(&found.path).map_err(io_error(&found.path))?;
+        let digest = Sha256::from_bytes(sha2::Sha256::digest(&bytes).into());
+        match found.expected {
+            Some(expected) if expected != digest => Err(LandingError::Mismatch(found.path.clone())),
+            Some(_) | None => Ok((bytes, digest)),
+        }
+    }
+
+    /// The folder of `<feed>/<date>`, checked to lie under the root; created if `create`.
+    fn folder(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+        create: bool,
+    ) -> Result<PathBuf, LandingError> {
+        plain_component("feed", feed.as_str())?;
+        plain_component("file name", name.as_str())?;
+        let folder = self.root.join(feed.as_str()).join(date.to_string());
+        if create {
+            fs::create_dir_all(&folder).map_err(io_error(&folder))?;
+        } else if !exists(&folder)? {
+            return Ok(folder);
+        }
+        // A symbolic link on the way (the feed or date folder) must not lead outside the root.
+        let base = self.root.canonicalize().map_err(io_error(&self.root))?;
+        let resolved = folder.canonicalize().map_err(io_error(&folder))?;
+        if !resolved.starts_with(&base) {
+            return Err(LandingError::Unsafe(format!(
+                "{feed}/{date}/{name} would land outside {}",
+                base.display()
+            )));
+        }
+        Ok(folder)
+    }
+}
+
+/// A feed id or a file name: one plain path component, as `originals.py` requires.
+fn plain_component(label: &str, part: &str) -> Result<(), LandingError> {
+    let mut chars = part.chars();
+    let first = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if first && rest && !part.contains("..") {
+        Ok(())
+    } else {
+        Err(LandingError::Unsafe(format!(
+            "{label} {part:?} is not a plain file name"
+        )))
+    }
+}
+
+fn write_and_link(
+    mut file: File,
+    temporary: &Path,
+    bytes: &[u8],
+    path: &Path,
+    alternate: &Path,
+    digest: Sha256,
+) -> Result<PathBuf, LandingError> {
+    file.write_all(bytes).map_err(io_error(temporary))?;
+    file.sync_all().map_err(io_error(temporary))?;
+    drop(file);
+    if link(temporary, path)? || sha256_of(path)? == digest {
+        return Ok(path.to_path_buf());
+    }
+    if !link(temporary, alternate)? {
+        verify(alternate, digest)?;
+    }
+    Ok(alternate.to_path_buf())
+}
+
+fn temporary_file(folder: &Path, name: &FileName) -> Result<(PathBuf, File), LandingError> {
+    loop {
+        let n = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(format!(".{name}.{}-{n}.part", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(&path)(error)),
+        }
+    }
+}
+
+/// Gives `source` the name `target` unless that name exists. True if it did.
+fn link(source: &Path, target: &Path) -> Result<bool, LandingError> {
+    match fs::hard_link(source, target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(io_error(target)(error)),
+    }
+}
+
+/// Whether anything (a symbolic link included) has this name.
+fn exists(path: &Path) -> Result<bool, LandingError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(path)(error)),
+    }
+}
+
+/// Whether `path` is a regular file; false if absent, a [`LandingError::Mismatch`] if it is
+/// anything else (a symbolic link, a folder): nothing else may stand where a kept file does.
+fn regular_file(path: &Path) -> Result<bool, LandingError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(LandingError::Mismatch(path.to_path_buf())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(path)(error)),
+    }
+}
+
+fn verify(path: &Path, digest: Sha256) -> Result<(), LandingError> {
+    if regular_file(path)? && sha256_of(path)? == digest {
+        Ok(())
+    } else {
+        Err(LandingError::Mismatch(path.to_path_buf()))
+    }
+}
+
+fn sha256_of(path: &Path) -> Result<Sha256, LandingError> {
+    let mut file = File::open(path).map_err(io_error(path))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut block = vec![0_u8; 1 << 20];
+    loop {
+        let read = file.read(&mut block).map_err(io_error(path))?;
+        let Some(chunk) = block.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            break;
+        };
+        hasher.update(chunk);
+    }
+    Ok(Sha256::from_bytes(hasher.finalize().into()))
+}
+
+fn sync_dir(folder: &Path) -> Result<(), LandingError> {
+    File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io_error(folder))
+}
+
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, LandingError> {
+    let mut paths = fs::read_dir(dir)
+        .map_err(io_error(dir))?
+        .map(|entry| entry.map(|entry| entry.path()).map_err(io_error(dir)))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileDate, plain_component};
+
+    #[test]
+    fn dates_are_exactly_yyyy_mm_dd() {
+        assert_eq!(FileDate::parse("2026-01-05").unwrap().to_string(), "2026-01-05");
+        for bad in [
+            "2026-1-05",
+            "2026-02-30",
+            "26-01-05",
+            "2026-01-05T00",
+            "+2026-01-05",
+            "２０26-01-05",
+            "",
+        ] {
+            assert!(FileDate::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn components_are_plain() {
+        for good in ["lse-pre", "XLON-pre-2026-01-05T10_01.csv", "a.b_c-d"] {
+            assert!(plain_component("x", good).is_ok(), "{good}");
+        }
+        for bad in ["", ".hidden", "a/b", "..", "a..b", "-a", "a b", "a\\b", "é"] {
+            assert!(plain_component("x", bad).is_err(), "{bad}");
+        }
+    }
+}

@@ -157,6 +157,29 @@ class Collector(_Section):
     concurrency: int = Field(
         default=4, ge=1, le=16, description="files downloaded at the same time", examples=[2]
     )
+    parse_workers: int = Field(
+        default=2,
+        ge=1,
+        le=16,
+        description="files parsed and committed at the same time by the Rust collector",
+        examples=[1],
+    )
+    queue_files: int = Field(
+        default=64,
+        ge=1,
+        le=10000,
+        description="files the Rust collector holds between download and commit, at most; when "
+        "full, downloads wait",
+        examples=[32],
+    )
+    queue_mib: int = Field(
+        default=256,
+        ge=1,
+        le=65536,
+        description="MiB of file bytes the Rust collector holds between download and commit, at "
+        "most (one larger file passes alone); when full, downloads wait",
+        examples=[128],
+    )
     user_agent: HeaderValue | None = Field(
         default=None,
         description="the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; "

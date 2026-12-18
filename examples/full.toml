@@ -20,6 +20,12 @@ recheck_days = 1
 rechecks_per_round = 4
 # Files downloaded at the same time (1 to 16).
 concurrency = 2
+# Files parsed and committed at the same time by the Rust collector (1 to 16).
+parse_workers = 1
+# Files (1 to 10000) and MiB (1 to 65536) the Rust collector holds between download and commit;
+# when either is reached, downloads wait.
+queue_files = 32
+queue_mib = 128
 # Sent to the feed and to OpenFIGI: name yourself and a way to reach you (one line).
 user_agent = "example-collector/1.0 (+https://example.com/contact)"
 # The DMD site's API, asked for the catalogue and the download links: a mirror or a test feed.

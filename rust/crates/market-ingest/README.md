@@ -9,13 +9,60 @@ and explained.
 |---|---|
 | `FeedAdapter`, `Listing` | A feed: `discover` the files it lists, `fetch` one's bytes as published, `parse` a kept version of them. The contract every implementation keeps is written on the trait: each file listed once; a fetch returns the whole file or an error; parsing is a function of name, version and bytes, and accounts for every line. |
 | `Dmd`, `DmdFeed`, `FEEDS`, `dmd_feed`, `MinuteFile` | LSEG Delayed Market Data: its eight feeds with the series key each declares, its minute-file names (`XLON-pre-2026-01-05T10_00.csv`), and its API (`<api>/files`, `<api>/download?fileName=<key>`). |
-| `HttpGet`, `HttpError`, `DmdError` | The HTTP port the DMD adapter fetches through. Its implementation (with time-outs, a user agent and the length check) belongs to the program that runs the adapter; an error never holds a URL's query string, which for a signed link is a credential. |
+| `HttpGet`, `HttpError`, `DmdError` | The HTTP port the DMD adapter fetches through. Its implementation (with time-outs, a user agent and the length check) is `market_collector::Http`; an error never holds a URL's query string, which for a signed link is a credential. |
+| `Landing`, `FileDate`, `Kept`, `Found`, `Scan`, `LandingError` | The landing area: the original bytes of each file, kept durably before anything parses them, in the layout of `python/src/markets_core/originals.py` (below). |
+| `Scheduler`, `Source`, `Limits`, `Ledger`, `Opened`, `Outcome`, `Commit`, `Clock`, `Report`, `Failure`, `Stage`, `QueueUsage` | Discover, download, land, parse and commit, with bounded concurrency and back-pressure, and recovery from the landing area after a restart (below). `Ledger` is the port the batch ledger implements; `Clock` gives the received time. |
 | `parse`, `Feed`, `Kind` | One file version's bytes into events: the columns are found by the file's own header, so a reordered or renamed column is followed per file version. |
 | `ParsedFile`, `Event`, `Rejection`, `RowError` | The header as delivered, the events in line order, and the refused rows with their line and reason; `rejection_counts` counts them per kind. Every non-empty data line is exactly one event or one rejection. |
 | `FileError`, `HeaderError`, `Column` | Why a whole file is refused (not UTF-8, no header, a missing or repeated column, a name that is not a minute file of the feed's kind); such a file is quarantined, no row of it used. |
 
-The landing of the bytes (temporary file, SHA-256, fsync, rename), scheduling and the HTTP
-client itself come with the landing and scheduler work; they use this crate's `FeedAdapter`.
+## The landing area
+
+A file lands at `<root>/<feed>/<date>/<name>`, where the date is the one the feed's catalogue
+gives it. The bytes go to a temporary file in that folder (`.<name>.<unique>.part`), are flushed
+to disk, then hard-linked to the final name, which fails if the name exists; then the folder is
+flushed. A version, once there, is never replaced. A resent identical file changes nothing; one
+whose bytes differ lands beside the first as `<name>.<sha256>`. The feed id and the name must
+each be one plain path component (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`), the date `YYYY-MM-DD`,
+the folder must resolve under the root, and a symbolic link where a kept file should be is
+refused. The Python collector writes the same layout, so both can share `originals.dir`.
+
+## The scheduler
+
+```text
+discover ─▶ download ×downloads ─▶ keep bytes ─▶ queue (files, bytes) ─▶ parse ×parse_workers ─▶ Ledger
+                                       │                                         ▲
+                                       └──────────── recovery at start ──────────┘
+```
+
+- **Nothing is lost.** A file enters the queue only once its bytes are kept, so a crash loses the
+  queue and nothing else. `Scheduler::run` first queues every kept file of its feeds again, then
+  starts downloading; the ledger says which are committed. A feed's catalogue forgetting a file
+  does not matter once it is kept.
+- **Nothing is committed twice.** A version is identified by (feed, name, SHA-256), the same key
+  on every attempt. The `Ledger` registers each key once, commits each version at most once, and
+  answers `Opened::Committed` for one already committed; after an error, whose outcome may be
+  unknown, the scheduler asks again with the same key, never assumes.
+- **Bounds.** `downloads` files are fetched at once (default 4), `parse_workers` files parsed and
+  committed at once (default 2), and the queue holds at most `queue_files` files and
+  `queue_bytes` bytes (64 and 256 MiB), counting the files being parsed. When it is full the
+  downloads wait, and a round ends only when its downloads have queued their files: a slow
+  database slows downloading instead of filling memory. A single file larger than the byte bound
+  passes alone.
+- **Retries.** A failed discovery or download is tried again at the next round (the file is not
+  kept yet); a ledger failure queues the kept file again, from the landing area, at the start of
+  the next round. Every failure is in the `Report`.
+- **Threads.** Downloads and parse workers are scoped threads, joined before `run` returns; there
+  is no async runtime. Time comes from the `Clock` port; the system clock lives in
+  `market-collector`.
+
+Recovery reads every kept file of the configured feeds once at start, and the ledger skips the
+committed ones; its cost grows with the landing area until the archive evicts originals. While
+the ledger is down, each round reads the waiting files back and offers them again.
+
+Not yet here: rechecking committed files for corrections (the Python collector's
+`recheck_days`), a share of the queue for backfills, and refusing new work before the disk
+fills.
 
 ## The three layouts
 
@@ -76,6 +123,12 @@ by `python/tests/test_ingest_parity.py`). This parser is stricter, and says so p
 
 - `tests/parity.rs`: parity with the Python parser on every fixture.
 - `tests/parse.rs`: each refusal and each reading rule above.
+- `tests/landing.rs`: the layout, resends and changed versions, unsafe names and links, and the
+  scan recovery reads.
+- `tests/scheduler.rs`: an in-memory feed, a scripted ledger and a fixed clock. A crash before
+  the ledger was reached, between registering and committing, and after a commit whose reply
+  was lost each recover every file exactly once, even after the feed forgot them; the queue's
+  bounds hold while the ledger stalls, with the downloads waiting.
 - `tests/adapter.rs`: the `FeedAdapter` contract, run against the DMD adapter over a scripted
   HTTP fake and against an in-memory feed; the download asks for the unescaped key.
 - `tests/fuzz.rs`: proptest, 512 cases per property in `cargo test` (raise with

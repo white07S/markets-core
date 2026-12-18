@@ -1,0 +1,497 @@
+//! The scheduler against an in-memory feed, a scripted ledger and a fixed clock, on a temporary
+//! landing area. A "crash" is the end of a run whose ledger failed: the queue and the retry list
+//! are dropped with the scheduler, and only the landing area and the ledger's records remain,
+//! which is all a killed process leaves. No test sleeps or touches the network.
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test helpers outside #[test] functions; a failed unwrap or index is a failed test, and counts are small"
+)]
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::{Condvar, Mutex};
+
+use market_core::{FileName, FileVersionId, FileVersionKey, ReceivedAt, UtcNanos};
+use market_ingest::{
+    Clock, Commit, FeedAdapter, FileDate, FileError, Landing, Ledger, Limits, Listing, Opened, Outcome,
+    ParsedFile, Report, Scheduler, Source, Stage, dmd_feed, parse,
+};
+
+const NOW: i64 = 1_767_608_000_000_000_000;
+
+/// A minute file of the `lse-pre` feed with one quote, all files the same length.
+fn file(minute: u32) -> (Listing, Vec<u8>) {
+    let name = format!("XLON-pre-2026-01-05T10_{minute:02}.csv");
+    let csv = format!(
+        "distributionTime;sourceVenue;instrumentId;instrumentIdentificationCode;bidLimitPrice;bidLimitSize;offerLimitPrice;offerLimitSize\n\
+         2026-01-05T10:{minute:02}:01Z;1;101;ZZ0000000016;10;5;11;5\n"
+    );
+    let listing = Listing {
+        name: FileName::parse(&name).unwrap(),
+        date: FileDate::parse("2026-01-05").unwrap(),
+        key: name,
+    };
+    (listing, csv.into_bytes())
+}
+
+/// A feed held in memory. Its catalogue can be emptied (files expire upstream); it counts
+/// fetches and can be waited on until a number of them happened.
+struct Feed {
+    files: Mutex<Vec<(Listing, Vec<u8>)>>,
+    fetches: Mutex<usize>,
+    fetched: Condvar,
+    feed: market_ingest::Feed,
+}
+
+impl Feed {
+    fn new(minutes: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            files: Mutex::new(minutes.into_iter().map(file).collect()),
+            fetches: Mutex::new(0),
+            fetched: Condvar::new(),
+            feed: dmd_feed("lse-pre").unwrap().feed().unwrap(),
+        }
+    }
+
+    fn fetches(&self) -> usize {
+        *self.fetches.lock().unwrap()
+    }
+
+    fn wait_for_fetches(&self, n: usize) {
+        let mut fetches = self.fetches.lock().unwrap();
+        while *fetches < n {
+            fetches = self.fetched.wait(fetches).unwrap();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not listed")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+impl FeedAdapter for &Feed {
+    type Error = Gone;
+
+    fn discover(&self) -> Result<Vec<Listing>, Gone> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(l, _)| l.clone())
+            .collect())
+    }
+
+    fn fetch(&self, listing: &Listing) -> Result<Vec<u8>, Gone> {
+        *self.fetches.lock().unwrap() += 1;
+        self.fetched.notify_all();
+        let files = self.files.lock().unwrap();
+        files
+            .iter()
+            .find(|(l, _)| l == listing)
+            .map(|(_, b)| b.clone())
+            .ok_or(Gone)
+    }
+
+    fn parse(&self, _name: &FileName, version: FileVersionId, bytes: &[u8]) -> Result<ParsedFile, FileError> {
+        parse(&self.feed, version, bytes)
+    }
+}
+
+/// How the ledger misbehaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The database is unreachable.
+    Down,
+    /// `open` works, `commit` fails without applying.
+    CommitFails,
+    /// `commit` applies, then the reply is lost.
+    ReplyLost,
+}
+
+#[derive(Default)]
+struct Records {
+    versions: BTreeMap<FileVersionKey, (FileVersionId, ReceivedAt)>,
+    /// Applied commits per version; more than one would be a duplicate.
+    applied: BTreeMap<FileVersionId, (usize, usize)>,
+    commits_in_progress: usize,
+}
+
+/// A ledger keeping the trait's contract in memory, with scripted faults and an optional gate
+/// that holds every commit until opened (a slow database).
+struct FakeLedger {
+    records: Mutex<Records>,
+    fault: Mutex<Fault>,
+    gate: Mutex<bool>,
+    gate_changed: Condvar,
+}
+
+#[derive(Debug)]
+struct Unreachable;
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("database unreachable")
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+impl FakeLedger {
+    fn new(fault: Fault) -> Self {
+        Self {
+            records: Mutex::new(Records::default()),
+            fault: Mutex::new(fault),
+            gate: Mutex::new(true),
+            gate_changed: Condvar::new(),
+        }
+    }
+
+    fn set_fault(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = fault;
+    }
+
+    fn set_gate(&self, open: bool) {
+        *self.gate.lock().unwrap() = open;
+        self.gate_changed.notify_all();
+    }
+
+    /// The committed versions: key → (events committed, times applied).
+    fn committed(&self) -> BTreeMap<String, (usize, usize)> {
+        let records = self.records.lock().unwrap();
+        records
+            .versions
+            .iter()
+            .filter_map(|(key, (id, _))| {
+                records
+                    .applied
+                    .get(id)
+                    .map(|a| (key.name.as_str().to_owned(), *a))
+            })
+            .collect()
+    }
+
+    fn received(&self) -> Vec<ReceivedAt> {
+        self.records
+            .lock()
+            .unwrap()
+            .versions
+            .values()
+            .map(|(_, r)| *r)
+            .collect()
+    }
+}
+
+impl Ledger for FakeLedger {
+    type Error = Unreachable;
+
+    fn open(&self, key: &FileVersionKey, received: ReceivedAt) -> Result<Opened, Unreachable> {
+        if *self.fault.lock().unwrap() == Fault::Down {
+            return Err(Unreachable);
+        }
+        let mut records = self.records.lock().unwrap();
+        let next = FileVersionId::new(i64::try_from(records.versions.len()).unwrap() + 1).unwrap();
+        let (id, _) = *records.versions.entry(key.clone()).or_insert((next, received));
+        Ok(if records.applied.contains_key(&id) {
+            Opened::Committed
+        } else {
+            Opened::Pending(id)
+        })
+    }
+
+    fn commit(&self, version: FileVersionId, outcome: Outcome<'_>) -> Result<Commit, Unreachable> {
+        let mut gate = self.gate.lock().unwrap();
+        self.records.lock().unwrap().commits_in_progress += 1;
+        while !*gate {
+            gate = self.gate_changed.wait(gate).unwrap();
+        }
+        drop(gate);
+        let fault = *self.fault.lock().unwrap();
+        let mut records = self.records.lock().unwrap();
+        records.commits_in_progress -= 1;
+        if matches!(fault, Fault::Down | Fault::CommitFails) {
+            return Err(Unreachable);
+        }
+        let events = match outcome {
+            Outcome::Parsed(file) => file.events.len(),
+            Outcome::Refused(_) => 0,
+        };
+        let applied = records.applied.entry(version).or_insert((events, 0));
+        applied.1 += 1;
+        let result = if applied.1 == 1 {
+            Commit::Applied
+        } else {
+            Commit::AlreadyCommitted
+        };
+        // A real ledger never applies twice; count it, so a test sees a duplicate if one came.
+        if fault == Fault::ReplyLost {
+            return Err(Unreachable);
+        }
+        Ok(result)
+    }
+}
+
+struct Fixed(UtcNanos);
+
+impl Clock for Fixed {
+    fn now(&self) -> UtcNanos {
+        self.0
+    }
+}
+
+fn clock() -> Fixed {
+    Fixed(UtcNanos::from_nanos(NOW))
+}
+
+fn limits(downloads: usize, workers: usize, files: usize, bytes: u64) -> Limits {
+    Limits {
+        downloads: NonZeroUsize::new(downloads).unwrap(),
+        parse_workers: NonZeroUsize::new(workers).unwrap(),
+        queue_files: NonZeroUsize::new(files).unwrap(),
+        queue_bytes: NonZeroU64::new(bytes).unwrap(),
+    }
+}
+
+fn run(feed: &Feed, landing: &Landing, ledger: &FakeLedger, rounds: u64) -> Report {
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, landing, ledger, &clock, Limits::default());
+    scheduler.run(|report| report.rounds < rounds)
+}
+
+fn names(minutes: impl IntoIterator<Item = u32>) -> Vec<String> {
+    minutes
+        .into_iter()
+        .map(|m| file(m).0.name.as_str().to_owned())
+        .collect()
+}
+
+fn assert_each_committed_once(ledger: &FakeLedger, minutes: impl IntoIterator<Item = u32> + Clone) {
+    let committed = ledger.committed();
+    assert_eq!(committed.keys().cloned().collect::<Vec<_>>(), names(minutes));
+    for (name, (events, applied)) in committed {
+        assert_eq!((events, applied), (1, 1), "{name}");
+    }
+}
+
+#[test]
+fn every_listed_file_is_landed_parsed_and_committed_once_at_the_clocks_time() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..6);
+    let ledger = FakeLedger::new(Fault::None);
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!((report.landed, report.committed, report.recovered), (6, 6, 0));
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_each_committed_once(&ledger, 0..6);
+    assert!(ledger.received().iter().all(|r| r.utc().nanos() == NOW));
+
+    // The next run finds everything kept and committed: no download, no second commit.
+    let fetches = feed.fetches();
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!(
+        (report.recovered, report.already_committed, report.committed),
+        (6, 6, 0)
+    );
+    assert_eq!(feed.fetches(), fetches, "a kept file is not downloaded again");
+    assert_each_committed_once(&ledger, 0..6);
+}
+
+#[test]
+fn a_crash_between_landing_and_parsing_loses_nothing_after_the_feed_forgot_the_files() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..6);
+    let ledger = FakeLedger::new(Fault::Down);
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!((report.landed, report.committed), (6, 0));
+    assert!(report.failures.iter().all(|f| f.stage == Stage::Ledger));
+    assert!(ledger.committed().is_empty());
+
+    // The process is gone; the catalogue no longer lists the files; the database is back.
+    feed.files.lock().unwrap().clear();
+    ledger.set_fault(Fault::None);
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!((report.recovered, report.committed), (6, 6));
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_each_committed_once(&ledger, 0..6);
+    // A recovered file's received time is when it was kept, not the restart's clock.
+    assert!(ledger.received().iter().all(|r| r.utc().nanos() != NOW));
+}
+
+#[test]
+fn a_crash_between_registering_and_committing_commits_the_same_versions_once() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..4);
+    let ledger = FakeLedger::new(Fault::CommitFails);
+    run(&feed, &landing, &ledger, 1);
+    assert!(ledger.committed().is_empty());
+    let registered = ledger.records.lock().unwrap().versions.clone();
+    assert_eq!(registered.len(), 4);
+
+    ledger.set_fault(Fault::None);
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!(report.committed, 4);
+    assert_each_committed_once(&ledger, 0..4);
+    assert_eq!(
+        ledger.records.lock().unwrap().versions,
+        registered,
+        "same ids, same received times"
+    );
+}
+
+#[test]
+fn a_commit_whose_reply_was_lost_is_not_committed_again() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..4);
+    let ledger = FakeLedger::new(Fault::ReplyLost);
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!((report.landed, report.committed), (4, 0));
+    assert_eq!(
+        ledger.committed().len(),
+        4,
+        "applied, though the replies were lost"
+    );
+
+    ledger.set_fault(Fault::None);
+    let report = run(&feed, &landing, &ledger, 1);
+    assert_eq!(
+        (report.recovered, report.already_committed, report.committed),
+        (4, 4, 0)
+    );
+    assert_each_committed_once(&ledger, 0..4);
+}
+
+#[test]
+fn a_ledger_failure_is_retried_from_the_landing_area_at_the_next_round() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..3);
+    let ledger = FakeLedger::new(Fault::Down);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits(1, 1, 64, 1 << 20));
+    let mut failures = Vec::new();
+    // Rounds follow each other without a pause; the database comes back once each file failed.
+    let report = scheduler.run(|report| {
+        failures.extend(report.failures.iter().map(|f| f.stage));
+        if failures.len() >= 3 {
+            ledger.set_fault(Fault::None);
+        }
+        report.committed < 3
+    });
+    assert!(
+        failures.len() >= 3 && failures.iter().all(|&stage| stage == Stage::Ledger),
+        "{failures:?}"
+    );
+    assert_eq!((report.landed, report.committed), (3, 3));
+    assert_eq!(feed.fetches(), 3, "the retry reads the kept bytes, not the feed");
+    assert_each_committed_once(&ledger, 0..3);
+    assert!(ledger.received().iter().all(|r| r.utc().nanos() == NOW));
+}
+
+#[test]
+fn a_file_the_parser_refuses_is_committed_as_quarantined() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let (mut listing, bytes) = file(1);
+    let name = "XLON-post-2026-01-05T10_01.csv";
+    listing.name = FileName::parse(name).unwrap();
+    feed.files.lock().unwrap().push((listing, bytes));
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: market_ingest::Dmd::new(
+            "https://dmd.example.com/api/web",
+            &dmd_feed("lse-pre").unwrap(),
+            Unused,
+        )
+        .unwrap(),
+    }];
+    // The DMD adapter refuses a post-trade name in a pre-trade feed; land them first through
+    // the in-memory feed, then let recovery hand them to the DMD adapter's parser.
+    let ledger = FakeLedger::new(Fault::Down);
+    run(&feed, &landing, &ledger, 1);
+    ledger.set_fault(Fault::None);
+    let clock = clock();
+    let report = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default()).run(|_| false);
+    assert_eq!((report.committed, report.quarantined), (1, 1));
+    let committed = ledger.committed();
+    assert_eq!(committed[name], (0, 1));
+}
+
+/// An HTTP port for a DMD adapter that must not be asked anything.
+struct Unused;
+
+impl market_ingest::HttpGet for Unused {
+    fn get(&self, _url: &str) -> Result<Vec<u8>, market_ingest::HttpError> {
+        Err(market_ingest::HttpError("offline".to_owned()))
+    }
+}
+
+#[test]
+fn the_queue_bounds_hold_under_a_slow_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..40);
+    let size = u64::try_from(file(0).1.len()).unwrap();
+    let ledger = FakeLedger::new(Fault::None);
+    ledger.set_gate(false);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    // Room for five files by bytes (two of them in the stalled commits), eight by count.
+    let limits = limits(4, 2, 8, 5 * size);
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits);
+    // Opens the gate however the test ends, so a failed assertion fails instead of hanging.
+    struct Opens<'a>(&'a FakeLedger);
+    impl Drop for Opens<'_> {
+        fn drop(&mut self) {
+            self.0.set_gate(true);
+        }
+    }
+    let report = std::thread::scope(|scope| {
+        let _opens = Opens(&ledger);
+        let running = scope.spawn(|| scheduler.run(|_| false));
+        // Five files held (two in the stalled commits) and four downloads waiting to queue
+        // theirs: nine fetches, and no more until a commit finishes.
+        feed.wait_for_fetches(9);
+        while scheduler.queue_usage().waits < 4 {
+            assert!(feed.fetches() <= 9, "downloads went on while the commits stalled");
+            std::thread::yield_now();
+        }
+        let usage = scheduler.queue_usage();
+        assert_eq!((usage.files, usage.bytes), (5, 5 * size));
+        assert_eq!(feed.fetches(), 9);
+        assert_eq!(ledger.committed().len(), 0);
+        ledger.set_gate(true);
+        running.join().unwrap()
+    });
+    assert_eq!((report.landed, report.committed), (40, 40));
+    assert!(report.queue.peak_bytes <= 5 * size, "{report:?}");
+    assert!(report.queue.peak_files <= 5, "{report:?}");
+    assert_eq!((report.queue.files, report.queue.bytes), (0, 0));
+    assert_eq!(ledger.records.lock().unwrap().commits_in_progress, 0);
+    assert_each_committed_once(&ledger, 0..40);
+}

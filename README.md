@@ -24,6 +24,7 @@ interface. Check the terms of any data source you connect; this project ships no
 |---|---|
 | [`market-core`](rust/crates/market-core/README.md) | Identities, clocks, exact prices and quantities, units, quote and trade events. No I/O. |
 | [`market-ingest`](rust/crates/market-ingest/README.md) | Feed adapters: discovery, download, durable landing of the original bytes, parsing and validation. |
+| [`market-collector`](rust/crates/market-collector/README.md) | The collector's composition root: `markets.toml`, the HTTP client and the clock, wired to the scheduler. |
 | [`market-store`](rust/crates/market-store/README.md) | PostgreSQL with TimescaleDB: schema, bulk COPY, the batch ledger, the serving tables. |
 | [`market-engine`](rust/crates/market-engine/README.md) | Quote state, trade lifecycles and corrections, incremental bars and summaries, replay. |
 | [`market-query`](rust/crates/market-query/README.md) | One request model (series, range, basis, knowledge cutoff, version) routed across the recent store and the archive. |
@@ -264,6 +265,9 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `collector.recheck_days` | integer, 1 to 7 | `2` | UTC days including today in which to recheck claimed files for corrections | `1` |
 | `collector.rechecks_per_round` | integer, 1 to 100 | `8` | maximum number of claimed files to download again per catalogue round across all feeds | `4` |
 | `collector.concurrency` | integer, 1 to 16 | `4` | files downloaded at the same time | `2` |
+| `collector.parse_workers` | integer, 1 to 16 | `2` | files parsed and committed at the same time by the Rust collector | `1` |
+| `collector.queue_files` | integer, 1 to 10000 | `64` | files the Rust collector holds between download and commit, at most; when full, downloads wait | `32` |
+| `collector.queue_mib` | integer, 1 to 65536 | `256` | MiB of file bytes the Rust collector holds between download and commit, at most (one larger file passes alone); when full, downloads wait | `128` |
 | `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
 | `collector.dmd_url` | string | `"https://dmd.lseg.com/api/web"` | the DMD site's API, where the collector asks for the catalogue (`/files`) and each file's download link (`/download`); change it only for a mirror or a test feed | `"http://feed.example.com:8080/api/web"` |
 | `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |
