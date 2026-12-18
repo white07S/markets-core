@@ -1,5 +1,5 @@
 import { BookOpen, Search, X } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 
 import { ActivityChart } from "./components/ActivityChart";
@@ -14,7 +14,9 @@ import {
   useGlossary,
   useInstruments,
   useRows,
+  useCoverage,
   useSummary,
+  type Coverage,
   type Day,
   type Feed,
   type QuoteRow,
@@ -23,7 +25,7 @@ import {
   type TradeRow,
 } from "./lib/api";
 import { clock, compact, count } from "./lib/format";
-import { endAfter, lastMinuteOf, outcome } from "./lib/view";
+import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome } from "./lib/view";
 
 /** Everything you are looking at lives in the address, so a view can be shared or reloaded. */
 function useView() {
@@ -151,6 +153,7 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const day = feed.days.find((d) => d.day === view.day) ?? feed.days[0];
   const scope: Scope = { feed: feed.id, day: day.day, start: view.start, end: view.end };
   const group = market(feed);
+  const coverage = useCoverage(feed.id, day.day).data;
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-(--block-gap)">
@@ -172,14 +175,14 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
           onChange={(d) => view.set({ day: d, page: null, isin: null, ccy: null })}
         />
       </div>
-      <WindowBar day={day} view={view} />
-      <FileView feed={feed} scope={scope} day={day} view={view} />
+      <WindowBar day={day} coverage={coverage} view={view} />
+      <FileView feed={feed} scope={scope} day={day} coverage={coverage} view={view} />
     </div>
   );
 }
 
 /** The window of the day: the whole day unless narrowed, by presets, two times, or a drag on the chart. */
-function WindowBar({ day, view }: { day: Day; view: View }) {
+function WindowBar({ day, coverage, view }: { day: Day; coverage: Coverage | undefined; view: View }) {
   const whole = !view.start && !view.end;
   const first = day.first?.slice(0, 5) ?? "00:00";
   const last = day.last?.slice(0, 5) ?? "23:59";
@@ -234,12 +237,21 @@ function WindowBar({ day, view }: { day: Day; view: View }) {
       </div>
       <span className="ml-auto text-xs text-muted">
         {count(day.files)} minute files taken in · {first}–{last} UTC
+        {coverage && coverage.expected > 0 && (
+          <span
+            title={`Of the ${count(coverage.expected)} minutes from the first file to the last: ${count(coverage.seen)} with rows, ${count(coverage.empty)} with an empty file, ${count(coverage.missing)} with no file.`}
+            className={coverage.missing > 0 ? "font-medium text-ink" : undefined}
+          >
+            {" · "}
+            {coverageNote(coverage)}
+          </span>
+        )}
       </span>
     </div>
   );
 }
 
-function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: Day; view: View }) {
+function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Scope; day: Day; coverage: Coverage | undefined; view: View }) {
   const summary = useSummary(scope);
   const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
   const instruments = useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page });
@@ -249,6 +261,7 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
   const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
   const glossary = useGlossary();
   const [typed, setTyped] = useState(view.q);
+  const gaps = useMemo(() => gapSpans(day.day, coverage?.gaps ?? []), [day.day, coverage]);
 
   if (summary.isPending) return <Card><Empty>Loading {day.day}…</Empty></Card>;
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
@@ -264,6 +277,7 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
         <ActivityChart
           title={feed.kind === "pre" ? "Quote updates per minute" : "Trades per minute"}
           points={summary.data.activity}
+          gaps={gaps}
           onPick={(from, to) => view.set({ from, to, page: null })}
         />
       </Card>

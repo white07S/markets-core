@@ -52,6 +52,37 @@ export const lastMinuteOf = (end: string) => clock(Math.max(0, minutes(end) - 1)
 /** The API's exclusive end for a window through the minute `through`: "23:59" gives "24:00". */
 export const endAfter = (through: string) => clock(Math.min(24 * 60, minutes(through) + 1));
 
+/** A gap as seconds since the epoch: its first and last missing minute. */
+export type GapSpan = { from: number; to: number };
+
+/** The API's gaps of one day ("HH:MM:SS" UTC) as minutes since the epoch. */
+export const gapSpans = (day: string, gaps: readonly { from: string; to: string }[]): GapSpan[] =>
+  gaps.map((g) => ({ from: Date.parse(`${day}T${g.from}Z`) / 1000, to: Date.parse(`${day}T${g.to}Z`) / 1000 }));
+
+/**
+ * The areas a chart shades for gaps, in its x units (seconds): each missing minute's point plus
+ * half a minute either side, so that a single missing minute is visible too, cut to the chart's
+ * span [first, last]. Gaps wholly outside the span are left out.
+ */
+export function gapAreas(spans: readonly GapSpan[], first: number, last: number) {
+  return spans
+    .filter((g) => g.to >= first && g.from <= last)
+    .map((g) => ({ x1: Math.max(first, g.from - 30), x2: Math.min(last, g.to + 30) }));
+}
+
+/** Whether the minute starting at `t` had no file. */
+export const missingAt = (spans: readonly GapSpan[], t: number) => spans.some((g) => g.from <= t && t <= g.to);
+
+const minutesOf = (n: number) => `${n.toLocaleString("en-GB")} ${n === 1 ? "minute" : "minutes"}`;
+
+/** The day's coverage in words, for its header: "3 minutes missing · 1 minute empty". */
+export function coverageNote(c: { expected: number; empty: number; missing: number }) {
+  if (c.expected === 0) return "";
+  const parts = [c.missing === 0 ? "no minutes missing" : `${minutesOf(c.missing)} missing`];
+  if (c.empty > 0) parts.push(`${minutesOf(c.empty)} empty`);
+  return parts.join(" · ");
+}
+
 /** What to show for a query: its error first, even over an earlier result, then its data. */
 export type Outcome<T> = { state: "error"; message: string } | { state: "loading" } | { state: "ready"; data: T };
 

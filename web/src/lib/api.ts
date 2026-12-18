@@ -8,6 +8,23 @@ export type Day = { day: string; files: number; rows: number; first: string | nu
 
 export type Feed = { id: string; title: string; kind: Kind; venue: string; region: string; days: Day[] };
 
+/** Runs of missing minutes, "HH:MM:SS" UTC, both ends included. */
+export type Gap = { from: string; to: string };
+
+/**
+ * How complete a feed's day is: the minutes expected (its first file to its last), those with a
+ * file holding rows (seen), with a file holding none (empty), and with no file (missing).
+ */
+export type Coverage = {
+  first: string | null;
+  last: string | null;
+  expected: number;
+  seen: number;
+  empty: number;
+  missing: number;
+  gaps: Gap[];
+};
+
 export type Summary = {
   rows: number;
   instruments: number;
@@ -87,6 +104,14 @@ export const useSummary = (s: Scope) =>
     queryFn: () => get<Summary>(`/feeds/${s.feed}/summary?${params(s)}`),
     enabled: !!s.day,
     refetchInterval: live(s.day),
+  });
+
+export const useCoverage = (feed: string, day: string) =>
+  useQuery({
+    queryKey: ["coverage", feed, day],
+    queryFn: () => get<Coverage>(`/feeds/${feed}/coverage?day=${day}`),
+    enabled: !!day,
+    refetchInterval: live(day),
   });
 
 export type InstrumentQuery = { q: string; sort: string; desc: boolean; page: number };
