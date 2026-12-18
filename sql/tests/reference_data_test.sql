@@ -84,6 +84,62 @@ RETURNS text LANGUAGE sql AS $$
                   p_series, p_instrument, coalesce(p_listing::text, 'NULL'), p_valid, p_decision)
 $$;
 
+-- No backdating: a belief starts and ends no earlier than the transaction that records it -------
+-- (before this transaction declares its backfill, below)
+
+DO $$
+DECLARE yesterday timestamptz := now() - interval '1 day'; d bigint;
+BEGIN
+    INSERT INTO ref.legal_entity (entity_id) VALUES (9500);
+    -- A decision dated yesterday, with a fact known from then: an as-of query for this morning
+    -- would change its answer after the fact. Refused, written in either order.
+    ASSERT pg_temp.fails_with(ARRAY[
+        format($q$WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                              VALUES (9501, 'entity', '{}', 'rule', 'r', '1', 'linked', %L) RETURNING resolution_id)
+                  INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r$q$, yesterday),
+        $q$INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9500, 'x', 9501)$q$], 'RD011');
+    -- A new fact citing a decision made long ago (28, in 2024) is a belief backdated too.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9500, 'x', 28)$q$, 'RD011');
+    -- Closing a fact at a moment before this transaction, by a decision dated then.
+    ASSERT pg_temp.fails_with(ARRAY[
+        format($q$WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, decided_by, outcome, supersedes, decided_at)
+                              VALUES (9502, 'identifier', '{}', 'manual', 'tester@example.org', 'linked', 28, %L) RETURNING resolution_id)
+                  INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1034 FROM r$q$, yesterday),
+        format($q$UPDATE ref.entity_detail SET known = tstzrange(lower(known), %L) WHERE entity_id = 112 AND upper_inf(known)$q$, yesterday)],
+        'RD011');
+    -- Dated now (the transaction's start, or later): accepted.
+    d := pg_temp.decide('rule', 'linked', 1083);
+    INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9500, 'x', d);
+END $$;
+
+-- A declared backfill: this transaction may date its own decisions in the past from here on,
+-- which the tests below do. It is recorded, and ref.why names it for every decision it covers.
+-- Declared after the backdated rows it covers: the check runs at commit.
+DO $$
+DECLARE w jsonb;
+BEGIN
+    SET CONSTRAINTS ALL DEFERRED;
+    INSERT INTO ref.legal_entity (entity_id) VALUES (9510);
+    WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+               VALUES (9511, 'entity', '{}', 'rule', 'r', '1', 'linked', '2025-07-01 00:00Z') RETURNING resolution_id)
+    INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r;
+    INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9510, 'x', 9511);
+    INSERT INTO ref.backfill (backfill_id, reason, declared_by) VALUES (9001, 'the tests: decisions dated in the past', 'sql/tests');
+    SET CONSTRAINTS ALL IMMEDIATE;
+    ASSERT (SELECT known FROM ref.entity_detail WHERE entity_id = 9510) = tstzrange('2025-07-01 00:00Z', NULL);
+    w := ref.why(9511);
+    ASSERT (w->'backfill'->>'backfill_id')::bigint = 9001, format('why names the backfill: %s', w);
+    ASSERT ref.why(28)->'backfill'->>'declared_by' = 'sql/reference_data_examples.sql',
+        'a decision of another transaction is part of that transaction''s backfill, not this one''s';
+    -- A backfill covers only the decisions its own transaction records: a new fact citing an
+    -- older decision is still refused, and so is a second backfill in one transaction.
+    ASSERT pg_temp.fails_with(ARRAY[$q$INSERT INTO ref.legal_entity (entity_id) VALUES (9512)$q$,
+                                     $q$INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9512, 'y', 28)$q$], 'RD011');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.backfill (reason, declared_by) VALUES ('again', 'sql/tests')$q$, '23505');
+    -- A backfill is history: never changed or removed.
+    ASSERT pg_temp.fails_with($q$DELETE FROM ref.backfill WHERE backfill_id = 9001$q$, 'RD001');
+END $$;
+
 -- 1. One share class on two venues: one instrument, two listings -----------------------------
 
 DO $$
@@ -866,7 +922,7 @@ END $$;
 -- Review finding 4: a ticker's scope is its operating MIC over its whole range, one per listing ------
 
 DO $$
-DECLARE d bigint := pg_temp.decide('rule', 'linked', 1004, 4); rule_id bigint := pg_temp.decide('rule');
+DECLARE rule_id bigint := pg_temp.decide('rule');
 BEGIN
     -- Under the segment MIC ZXBB, or an unrelated operating MIC (a range when 406 had no ticker).
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
@@ -880,15 +936,14 @@ BEGIN
                                 VALUES ('ticker', 'ZXBA', 'ZZCX', 405, '[2025-06-02,)', 56)$q$, '23P01');
     ASSERT (SELECT count(*) = count(DISTINCT listing_id) FROM ref.listings_as_of('2025-07-01', now()));
 
-    -- Re-review blocker: segment ZXBB moves from operator ZXBA to ZXAA on 2025-01-01.
-    UPDATE ref.venue_detail SET known = tstzrange(lower(known), now()) WHERE venue_id = 304 AND upper_inf(known);
+    -- Re-review blocker: segment ZXBC sits under operator ZXBA until 2025-01-01, then under ZXAA.
+    INSERT INTO ref.venue (venue_id, mic, mic_type) VALUES (398, 'ZXBC', 'SGMT');
     INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id) VALUES
-        (304, 'SGMT', 303, 'Example Exchange B - Main Board', '[2008-05-12,2025-01-01)', d),
-        (304, 'SGMT', 301, 'Example Exchange A - Board B',    '[2025-01-01,)', d);
-    INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id) VALUES (4901, 204, 304, 'EUR', rule_id);
+        (398, 'SGMT', 303, 'Example Exchange B - Board C', '[2008-05-12,2025-01-01)', rule_id),
+        (398, 'SGMT', 301, 'Example Exchange A - Board C', '[2025-01-01,)', rule_id);
+    INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id) VALUES (4901, 204, 398, 'EUR', rule_id);
     INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (4901, '[2024-01-01,)', rule_id);
-    -- A ticker scoped ZXBA from 2024 on overlaps the ZXBA years but is not covered by them. (The
-    -- scope is judged as known when the ticker's decision was made: now, after the move.)
+    -- A ticker scoped ZXBA from 2024 on overlaps the ZXBA years but is not covered by them.
     ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
                                        VALUES ('ticker', 'ZXBA', 'ZZCE', 4901, '[2024-01-01,)', %s)$q$, rule_id), 'RD007');
     INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
@@ -1073,5 +1128,165 @@ BEGIN
     PERFORM pg_temp.series('QZ4417020139', NULL, NULL, 'MONE', 'venue-a-quotes');
     ASSERT pg_temp.fails_with($q$SELECT pg_temp.series('QZ4417020139', NULL, NULL, 'MONE', 'venue-a-quotes')$q$, '23505');
 END $$;
+
+-- Foreign keys and overlap constraints are checked at commit too: any order within a transaction ---
+
+DO $$
+DECLARE d bigint := pg_temp.decide('rule', 'linked', 1012, 12);
+BEGIN
+    SET CONSTRAINTS ALL DEFERRED;
+    -- A fact before its anchor and before its decision (so it gives `known`).
+    INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id)
+    VALUES (9600, 'Late Anchor plc', tstzrange(now(), NULL), 9601);
+    INSERT INTO ref.legal_entity (entity_id) VALUES (9600);
+    WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+               VALUES (9601, 'entity', '{}', 'rule', 'r', '1', 'linked', now()) RETURNING resolution_id)
+    INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1012 FROM r;
+    -- A corrected row before the closing of the row it replaces.
+    INSERT INTO ref.entity_detail (entity_id, legal_name, jurisdiction, entity_status, resolution_id)
+    VALUES (102, 'Example Exchange A N.V.', 'NL', 'inactive', d);
+    UPDATE ref.entity_detail SET known = tstzrange(lower(known), now()) WHERE entity_id = 102 AND resolution_id = 12;
+    SET CONSTRAINTS ALL IMMEDIATE;   -- every pending check, foreign keys and overlaps included, runs and passes
+    ASSERT (SELECT legal_name FROM ref.entity_detail WHERE entity_id = 9600 AND known @> now()) = 'Late Anchor plc';
+    ASSERT (SELECT entity_status FROM ref.entity_detail WHERE entity_id = 102 AND known @> now()) = 'inactive';
+    -- Deferred, not dropped: a reference still missing, or an overlap still there, at the end.
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id) VALUES (9602, 'x', tstzrange(%L, NULL), %s)$q$, now(), d),
+        'SET CONSTRAINTS ALL IMMEDIATE'], '23503');
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (103, 'x', %s)$q$, d),
+        'SET CONSTRAINTS ALL IMMEDIATE'], '23P01');
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
+-- Correcting a venue's details revalidates the tickers and series links on its lines -------------
+
+DO $$
+DECLARE rule_id bigint := pg_temp.decide('rule'); s bigint; move bigint; t timestamptz;
+        moved text[]; tickers text[]; link text[];
+BEGIN
+    -- Segment ZXBD under operating MIC ZXBA, a line of 204 on it with a ticker scoped ZXBA, and a
+    -- series keyed by ZXBA linked to the line.
+    INSERT INTO ref.venue (venue_id, mic, mic_type) VALUES (397, 'ZXBD', 'SGMT');
+    INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id)
+    VALUES (397, 'SGMT', 303, 'Example Exchange B - Board D', '[2008-05-12,)', rule_id);
+    INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id) VALUES (4971, 204, 397, 'EUR', rule_id);
+    INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (4971, '[2024-01-01,)', rule_id);
+    INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
+    VALUES ('ticker', 'ZXBA', 'ZZCD', 4971, '[2024-01-01,)', rule_id);
+    s := pg_temp.series('QZ8301145068', 'ZXBA', 'EUR', 'MONE', 'test-feed-venue');
+    EXECUTE pg_temp.link(s, 204, 4971, '[2024-01-01,)', rule_id);
+
+    -- Later, the segment moves to operator ZXAA from 2025-01-01.
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
+               VALUES ('venue', '{"mic":"ZXBD"}', 'rule', 'iso10383-load', '1', 'linked', rule_id, clock_timestamp())
+               RETURNING resolution_id, decided_at),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1004 FROM r)
+    SELECT resolution_id, decided_at INTO move, t FROM r;
+    moved := ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$UPDATE ref.venue_detail SET known = tstzrange(lower(known), %L) WHERE venue_id = 397 AND upper_inf(known)$q$, t),
+        format($q$INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id) VALUES
+                    (397, 'SGMT', 303, 'Example Exchange B - Board D', '[2008-05-12,2025-01-01)', %1$s),
+                    (397, 'SGMT', 301, 'Example Exchange A - Board D', '[2025-01-01,)', %1$s)$q$, move)];
+    tickers := ARRAY[
+        format($q$UPDATE ref.identifier SET known = tstzrange(lower(known), %L) WHERE listing_id = 4971 AND upper_inf(known)$q$, t),
+        format($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id) VALUES
+                    ('ticker', 'ZXBA', 'ZZCD', 4971, '[2024-01-01,2025-01-01)', %1$s),
+                    ('ticker', 'ZXAA', 'ZZCD', 4971, '[2025-01-01,)', %1$s)$q$, move)];
+    link := ARRAY[
+        format($q$UPDATE ref.series_link SET known = tstzrange(lower(known), %L) WHERE series_id = %s AND upper_inf(known)$q$, t, s),
+        pg_temp.link(s, 204, 4971, '[2024-01-01,2025-01-01)', move)];
+    -- Moved without re-deciding the ticker: refused, as is the ticker re-decided but not the link.
+    ASSERT pg_temp.fails_with(moved || 'SET CONSTRAINTS ALL IMMEDIATE'::text, 'RD007');
+    SET CONSTRAINTS ALL IMMEDIATE;
+    ASSERT pg_temp.fails_with(moved || tickers || 'SET CONSTRAINTS ALL IMMEDIATE'::text, 'RD006');
+    SET CONSTRAINTS ALL IMMEDIATE;
+    -- With both re-decided in the same transaction, the correction stands.
+    ASSERT NOT pg_temp.fails_with(moved || tickers || link || 'SET CONSTRAINTS ALL IMMEDIATE'::text, 'none');
+    ASSERT (SELECT object_id FROM ref.identifier_holder('ticker', 'ZZCD', '2025-06-01', clock_timestamp(), 'ZXAA')) = 4971;
+    ASSERT (SELECT object_id FROM ref.identifier_holder('ticker', 'ZZCD', '2025-06-01', now(), 'ZXBA')) = 4971,
+        'what was believed before the move';
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.series_as_of('2025-06-01', clock_timestamp()) WHERE series_id = s);
+END $$;
+
+-- Withdrawing a feed convention revalidates the links that rely on it ------------------------------
+
+DO $$
+DECLARE conv bigint := pg_temp.decide('rule', 'linked', 1068); rule_id bigint := pg_temp.decide('rule');
+        gbp bigint := pg_temp.series('QZ8301145068', 'ZXBB', 'GBP', 'MONE', 'test-feed-conv');
+        t timestamptz; w bigint; unlink bigint;
+BEGIN
+    -- A feed that reports GBX lines as GBP, and a GBP series linked to the GBX line under that.
+    INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+    VALUES ('test-feed-conv', 'currency', 'GBP', 'GBX', '[2025-06-02,)', conv);
+    EXECUTE pg_temp.link(gbp, 204, 405, '[2025-06-02,)', rule_id);
+    -- Later, the convention is withdrawn (w), and the link with it (unlink), at one moment t.
+    t := clock_timestamp();
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
+               VALUES ('series', '{}', 'rule', 'venue-notice-load', '1', 'linked', conv, t),
+                      ('series', '{}', 'rule', 'feed-currency-convention', '1', 'rejected', rule_id, t)
+               RETURNING resolution_id, outcome),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1068 FROM r)
+    SELECT max(resolution_id) FILTER (WHERE outcome = 'linked'), max(resolution_id) FILTER (WHERE outcome = 'rejected')
+      INTO w, unlink FROM r;
+    -- Closed without closing the link: refused. Narrowed to 2025 without it: refused too.
+    ASSERT pg_temp.fails_with(format($q$UPDATE ref.feed_convention SET known = tstzrange(lower(known), %L) WHERE resolution_id = %s$q$, t, conv), 'RD005');
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$UPDATE ref.feed_convention SET known = tstzrange(lower(known), %L) WHERE resolution_id = %s$q$, t, conv),
+        format($q$INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+                   VALUES ('test-feed-conv', 'currency', 'GBP', 'GBX', '[2025-06-02,2026-01-01)', %s)$q$, w),
+        'SET CONSTRAINTS ALL IMMEDIATE'], 'RD005');
+    SET CONSTRAINTS ALL IMMEDIATE;
+    -- Withdrawn with the link closed at the same moment: the series is unresolved from then on.
+    SET CONSTRAINTS ALL DEFERRED;
+    UPDATE ref.feed_convention SET known = tstzrange(lower(known), t) WHERE resolution_id = conv;
+    UPDATE ref.series_link SET known = tstzrange(lower(known), t) WHERE series_id = gbp AND upper_inf(known);
+    SET CONSTRAINTS ALL IMMEDIATE;
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.series_as_of('2025-07-02', clock_timestamp()) WHERE series_id = gbp);
+    ASSERT (SELECT listing_id FROM ref.series_as_of('2025-07-02', now()) WHERE series_id = gbp) = 405;
+    -- What a notation means for a class (ref.notation_class) is never withdrawn under a link.
+    ASSERT pg_temp.fails_with($q$DELETE FROM ref.notation_class WHERE notation = 'MONE' AND class = 'share_class'$q$, 'RD001');
+END $$;
+
+-- The writer role: what a loader does, and nothing that would switch a guard off -----------------
+
+DO $$
+BEGIN
+    ASSERT (SELECT NOT rolsuper AND NOT rolcanlogin FROM pg_roles WHERE rolname = 'ref_writer');
+    ASSERT ref.writer_role_unsafe() IS NULL;
+    -- A writer that owned a table could disable its triggers: the schema file would refuse it.
+    ALTER TABLE ref.backfill OWNER TO ref_writer;
+    ASSERT ref.writer_role_unsafe() = 'owns a table in ref', ref.writer_role_unsafe();
+    ALTER TABLE ref.backfill OWNER TO CURRENT_USER;
+END $$;
+
+SET LOCAL ROLE ref_writer;
+DO $$
+DECLARE d bigint;
+BEGIN
+    -- A correction, as a loader writes it: a decision with evidence, a fact closed, its replacement.
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
+               VALUES ('entity', '{}', 'rule', 'gleif-level1-load', '1', 'linked', 13, clock_timestamp()) RETURNING resolution_id),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1013 FROM r)
+    SELECT resolution_id INTO d FROM r;
+    UPDATE ref.entity_detail SET known = tstzrange(lower(known), (SELECT decided_at FROM ref.resolution WHERE resolution_id = d))
+     WHERE entity_id = 103 AND upper_inf(known);
+    INSERT INTO ref.entity_detail (entity_id, legal_name, jurisdiction, entity_status, resolution_id)
+    VALUES (103, 'Example Exchange B plc', 'GB', 'inactive', d);
+    ASSERT (SELECT entity_status FROM ref.entity_detail WHERE entity_id = 103 AND known @> clock_timestamp()) = 'inactive';
+    -- What it may not do.
+    ASSERT pg_temp.fails_with('ALTER TABLE ref.series_link DISABLE TRIGGER ALL', '42501');
+    ASSERT pg_temp.fails_with('SET session_replication_role = replica', '42501');
+    ASSERT pg_temp.fails_with($q$CREATE OR REPLACE FUNCTION ref.check_fact_time() RETURNS trigger LANGUAGE plpgsql
+                                 AS 'BEGIN RETURN NULL; END'$q$, '42501');
+    ASSERT pg_temp.fails_with('CREATE TABLE ref.scratch (a int)', '42501');
+    ASSERT pg_temp.fails_with('DROP TABLE ref.series_link', '42501');
+    ASSERT pg_temp.fails_with('UPDATE ref.series_link SET listing_id = 402 WHERE series_id = 501', '42501');
+    ASSERT pg_temp.fails_with('DELETE FROM ref.series_link WHERE series_id = 501', '42501');
+    ASSERT pg_temp.fails_with('TRUNCATE ref.series_link', '42501');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.notation_class (notation, class) VALUES ('PERC', 'share_class')$q$, '42501');
+    ASSERT pg_temp.fails_with($q$UPDATE ref.resolution SET reason = 'x' WHERE resolution_id = 76$q$, '42501');
+END $$;
+RESET ROLE;
 
 ROLLBACK;

@@ -183,6 +183,73 @@ def test_a_listing_correction_waits_for_a_concurrent_link_and_then_refuses_it(lo
         b.close()
 
 
+def test_a_venue_correction_waits_for_a_concurrent_ticker_and_then_refuses_it(loaded):
+    """Segment ZXBE sits under operating MIC ZXBA, with one line. A gives the line a ticker scoped
+    ZXBA and holds its transaction open. B moves the segment to ZXAA from 2025-01-01 and commits.
+    Without the lock B would check the lines against a state without A's ticker and both would
+    commit, leaving the ticker outside its operating MIC; with it, B's check waits for A, sees
+    the ticker, and fails."""
+    with connect() as setup:
+        d, _ = decide(setup, 1004, [])
+        setup.execute("INSERT INTO ref.venue (venue_id, mic, mic_type) VALUES (396, 'ZXBE', 'SGMT')")
+        setup.execute(
+            "INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id)"
+            " VALUES (396, 'SGMT', 303, 'Example Exchange B - Board E', '[2008-05-12,)', %s)",
+            [d],
+        )
+        setup.execute(
+            "INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id)"
+            " VALUES (4961, 204, 396, 'EUR', %s)",
+            [d],
+        )
+        setup.execute(
+            "INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (4961, '[2024-01-01,)', %s)",
+            [d],
+        )
+        setup.commit()
+    a = connect()
+    b = connect()
+    outcome: dict = {}
+
+    def move_segment() -> None:
+        try:
+            move, t = decide(b, 1004, [], supersedes=d)
+            b.execute(
+                "UPDATE ref.venue_detail SET known = tstzrange(lower(known), %s) WHERE venue_id = 396", [t]
+            )
+            b.execute(
+                "INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id) VALUES"
+                " (396, 'SGMT', 303, 'Example Exchange B - Board E', '[2008-05-12,2025-01-01)', %(m)s),"
+                " (396, 'SGMT', 301, 'Example Exchange A - Board E', '[2025-01-01,)', %(m)s)",
+                {"m": move},
+            )
+            b.commit()  # the deferred checks run here
+            outcome["committed"] = True
+        except psycopg.Error as e:
+            outcome["sqlstate"] = e.sqlstate
+            b.rollback()
+
+    try:
+        a.execute("SET CONSTRAINTS ALL IMMEDIATE")  # A's checks, and its locks, at each statement
+        rid, _ = decide(a, 1004, [])
+        a.execute(
+            "INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)"
+            " VALUES ('ticker', 'ZXBA', 'ZZCQ', 4961, '[2024-01-01,)', %s)",
+            [rid],
+        )
+        writer = threading.Thread(target=move_segment)
+        writer.start()
+        time.sleep(2)
+        assert writer.is_alive(), f"B did not wait for A: {outcome}"
+        a.commit()
+        writer.join(timeout=30)
+        assert not writer.is_alive()
+        assert outcome == {"sqlstate": "RD007"}, outcome
+    finally:
+        a.close()
+        b.close()
+
+
 def test_writes_under_repeatable_read_are_refused(loaded):
     with connect() as conn:
         conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ

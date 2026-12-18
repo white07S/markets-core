@@ -114,11 +114,17 @@ Conventions used by every table:
   unbounded or excluded start is refused, and so is an included end. A closed range ends at the
   `decided_at` of a decision that supersedes the row's own: nothing stops being believed without
   a decision that says so.
-- The guards below are checked when the transaction commits, on the rows as they then stand,
-  whether they were written in several statements, in one multi-row insert or in a
-  data-modifying CTE ([section 7](#7-the-resolution-record)). Foreign keys and the "one at a
-  time" constraints are still checked per statement: a row comes after the rows it references
-  (a decision before its facts), and a closing before the row that replaces it.
+- No backdating: a fact's `known` starts, and a closing ends it, no earlier than the start of
+  the transaction that writes it (RD011), so what an as-of query answered about a past moment
+  does not change later. A transaction that rebuilds a past belief declares a backfill
+  ([`backfill`](#provenance)); its own decisions may then be dated earlier.
+- The guards below, the foreign keys and the "one at a time" constraints are checked when the
+  transaction commits, on the rows as they then stand, whether they were written in several
+  statements, in one multi-row insert or in a data-modifying CTE
+  ([section 7](#7-the-resolution-record)). Rows may come in any order: a fact before its
+  decision (it then gives `known`, which the database cannot yet take from the decision), a
+  corrected row before the closing of the row it replaces. `SET CONSTRAINTS ALL IMMEDIATE`
+  checks at the end of each statement instead. Primary and unique keys stay per statement.
 - Writers use READ COMMITTED (the default) or SERIALIZABLE. REPEATABLE READ is refused (RD009):
   a check that waited for a concurrent writer would still read its old snapshot
   ([section 7](#7-the-resolution-record), "Concurrent writers").
@@ -152,6 +158,18 @@ retrieved_at)`: retrieving the same record later is a new row.
 
 **`resolution`**, **`resolution_evidence`**, **`resolution_alternative`**: see
 [section 7](#7-the-resolution-record).
+
+**`backfill`**: a declared backfill, one row in the transaction that rebuilds a past belief (a
+first load of history, the worked examples). That transaction's decisions may be dated before it
+began, and the facts they write and close are known from those dates. Facts citing a decision
+of another transaction never are. `ref.why` names the backfill of each decision it covers.
+Append-only; one per transaction.
+
+| Column | Type | Null | Meaning |
+|---|---|---|---|
+| `reason` | text | no | why the past is rebuilt |
+| `declared_by` | text | no | who or what declared it: a loader, a file |
+| `recorded_at`, `recorded_xact` | timestamptz, xid8 | no | set by the database: when, and in which transaction |
 
 ### Legal entities
 
@@ -324,8 +342,10 @@ Uniqueness, enforced by the database:
   is exactly ten digits;
 - a ticker's or trading-line id's scope is the operating MIC of the listing's venue over the
   identifier's whole `valid` range: the MIC itself for a listing on an operating MIC, else the
-  segment's operating MIC, whose periods (as known when the identifier is decided) must cover
-  the range, not merely overlap it.
+  segment's operating MIC, whose periods must cover the range, not merely overlap it, at every
+  moment the identifier is believed. So a correction of the segment's details (a move to
+  another operator) must re-decide the tickers and trading-line ids it moves, in the same
+  transaction.
 
 ### Series
 
@@ -353,20 +373,24 @@ series' key, as known when the link is decided, over its whole `valid` range:
   the links over it in the same transaction;
 - an off-venue MIC (`XOFF`, `XXXX`) has no listing; any other MIC has one;
 - the listing is on the series' MIC, or on a segment that sat under that operating MIC on
-  every day of the link's range;
+  every day of the link's range, at every moment the link is believed: a correction of the
+  segment's details must re-decide the links it moves, in the same transaction;
 - at every moment the database's belief changed, the links it then held to a listing lie within
   the periods it then held for that listing. So a link is bounded by the listing's period, and a
   correction of the period must re-decide the links over it in the same transaction;
 - a currency that differs from the line's, or a notation that does not fit the instrument's
   class (`notation_class`), is accepted only from a rule, and only under a recorded
-  `feed_convention` that says what the feed's value means ([section 8](#8-from-a-feed-row-to-a-listing-and-a-series));
+  `feed_convention` that says what the feed's value means ([section 8](#8-from-a-feed-row-to-a-listing-and-a-series)),
+  held over the link's whole range at every moment the link is believed: withdrawing or
+  narrowing the convention must re-decide the links that rely on it, in the same transaction;
 - the link's decision names, as its basis, the decisions of every fact the link relies on: the
   ISIN's assignments, the listing, its periods, and the convention it applies (RD008). That is
   what makes a link derived from a model's decision visible as one.
 
 **`notation_class`**: which price notations fit which instrument class: `MONE` for share
 classes, fund units, debt, option series and futures contracts; `PERC`, `YIEL` and `BAPO` for
-debt. A futures product and an index trade nowhere and have none.
+debt. A futures product and an index trade nowhere and have none. Append-only, so a link
+accepted under a row never loses it.
 
 **`feed_convention`**: what a feed's field means where it differs from the reference data, as
 a dated fact with its own decision and evidence (a venue's notice, a feed's specification).
@@ -430,7 +454,7 @@ Four times, kept apart:
 | effective | `valid` on every fact | when it was true in the world: a listing's first and last trading day, a name's effective date |
 | observed | `source_record.retrieved_at` | when a source told us |
 | decided | `resolution.decided_at` | when the link was decided |
-| recorded | `known` on every fact | when this database started, and stopped, believing it; its start is the decision's `decided_at` |
+| recorded | `known` on every fact | when this database started, and stopped, believing it; its start is the decision's `decided_at`, never before the transaction that wrote it outside a [backfill](#provenance) |
 
 Identifier assignments and relationships carry their source record and retrieval date through
 their decision: fact → `resolution_id` → `resolution_evidence` → `source_record`.
@@ -457,10 +481,22 @@ WHERE valid @> date '2024-06-01' AND known @> timestamptz '2024-01-01';
    closing it at any other moment, is refused;
 3. insert the corrected rows citing the new resolution; their `known` starts at `t`.
 
-The old rows, and the decision that wrote them, stay. When a listing's period is corrected,
-the series links over it are re-decided in the same transaction, at the same moment, so that no
-link reaches past the period at any time of belief ([example](#10-worked-examples): series 505,
-re-decided by decision 78 when decision 54 ended its line).
+The steps may come in any order: everything is checked at commit. `t` is no earlier than the
+transaction's start (outside a backfill), so a correction changes the belief from now on and
+never what an earlier as-of query answered.
+
+The old rows, and the decision that wrote them, stay. A correction re-decides, in the same
+transaction and at the same moment, the rows that relied on what it changes, so that nothing is
+believed at any time against what was then believed about it
+([example](#10-worked-examples): series 505, re-decided by decision 78 when decision 54 ended
+its line):
+
+| Corrected | Re-decided with it |
+|---|---|
+| a listing's period | the series links to that listing |
+| an ISIN's assignment | the series links of that ISIN |
+| a segment's details (its operating MIC) | the tickers and trading-line ids on its lines, and the series links to its lines keyed by another MIC |
+| a feed convention | the series links that apply it |
 
 ## 6. Tickers, names, delistings and successors
 
@@ -529,13 +565,14 @@ it derives from beside it in `why`. A rule fed by a model is never reported as a
 
 The rules every resolver follows. The database enforces each one marked *(enforced)*; the
 error codes are listed at the top of `sql/reference_data.sql`. Two triggers run before an
-insert, and only set values: a decision's `recorded_at` (the clock time it was written, so a
-decision made during a long transaction is not later than its recording) and `recorded_xact`,
-and a fact's `known` when it is left out. Every check is a constraint trigger, `DEFERRABLE
-INITIALLY DEFERRED`: it runs at commit, or at the end of each statement under `SET CONSTRAINTS
-ALL IMMEDIATE`, on the rows as they then stand. A forward reference, a cycle in `supersedes`, or
-a decision written in the same statement as the rows that cite it is judged on the final state,
-not on what a row could see when it was inserted.
+insert, and only set values: a decision's or a backfill's `recorded_at` (the clock time it was
+written, so a decision made during a long transaction is not later than its recording) and
+`recorded_xact`, and a fact's `known` when it is left out. Every check is a constraint trigger,
+`DEFERRABLE INITIALLY DEFERRED`, and so is every foreign key and "one at a time" constraint: it
+runs at commit, or at the end of each statement under `SET CONSTRAINTS ALL IMMEDIATE`, on the
+rows as they then stand. A forward reference, a cycle in `supersedes`, or a decision written in
+the same statement as the rows that cite it, or after them, is judged on the final state, not on
+what a row could see when it was inserted.
 
 1. **History is append-only** *(enforced)*. A decision, its evidence, its alternatives, its raw
    model output and the source records it cites are never updated or deleted, and nothing is
@@ -577,19 +614,48 @@ not on what a row could see when it was inserted.
    ([test 6](../sql/tests/reference_data_test.sql)).
 9. **A manual override** is a `manual` decision that supersedes the one it overrides, with its
    own evidence.
+10. **The past is not rewritten unseen** *(enforced)*. A fact's `known` starts, and a closing
+    ends it, no earlier than the start of the transaction that writes it (RD011). A reader who
+    asked what was believed at a moment gets the same answer later. Rebuilding a past belief
+    (a first load of history) needs a declared backfill, a `backfill` row in the same
+    transaction; it covers only the decisions that transaction records, and `ref.why` names it.
+    What remains is the writing transaction itself: a reader asking, while it is open, about a
+    moment after it began sees its rows only once it commits.
 
-The guards hold for every writer that cannot disable triggers. Run loaders and services as a
-role that owns nothing in `ref`; the owner or a superuser can still bypass them.
+**The writer role.** The guards are triggers, and the owner of a table or of a function in
+`ref`, or a superuser, can switch them off: disable a trigger, replace a trigger function, or
+set `session_replication_role`. Loaders and services therefore log in as a role that is none of
+these and is a member of `ref_writer`:
+
+```sql
+CREATE ROLE loader LOGIN;      -- a name of your choosing; its password as your deployment sets it
+GRANT ref_writer TO loader;
+```
+
+`ref_writer` reads everything in `ref`; inserts sources, source records, decisions with their
+evidence, alternatives and basis, backfills, anchors, series and facts; and closes a fact, by an
+update of `known` alone. It cannot update or delete anything else, truncate, add to the
+vocabularies (classes, notations, terms, roles, identifier schemes: the schema's owner extends
+those, as in [section 11](#adding-a-family)), create anything in `ref`, or alter what is there.
+Applying `sql/reference_data.sql` creates the role when it is missing (which needs `CREATEROLE`),
+resets its privileges to exactly these, and refuses to finish when the role is a superuser, may
+set `session_replication_role`, or owns (itself or through a role it belongs to) the schema, a
+table or a function in it (`ref.writer_role_unsafe`). The owner applies the schema and extends
+the vocabularies; nothing else needs it.
 
 **Concurrent writers.** The checks over one listing's links and periods, and over one ISIN's
 assignments and links, take a transaction-scoped advisory lock on that listing or ISIN before
-they read, and so does the check over one instrument's relationships of one kind. The terms
+they read, and so does the check over one instrument's relationships of one kind. The checks
+over one venue's details and the tickers, trading-line ids and series links on its lines lock
+that venue, and those over one feed's conventions for one reported value and the links that
+apply them lock that convention. The terms
 check (RD010) reads an instrument's class, which never changes, and a `terms_class` row, which
 is never withdrawn, so it needs no lock. A second writer's check waits until the first transaction ends, then reads what it
 committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a new
 link to it cannot both pass against each other's old state. Under SERIALIZABLE, PostgreSQL's
 own conflict detection applies as well. REPEATABLE READ is refused, because after the wait it
-would still read the snapshot from before it. The Python suite tests this with two connections.
+would still read the snapshot from before it. The Python suite tests this with two connections,
+for a listing correction and for a venue correction.
 
 To see why two records are joined: take the fact row's `resolution_id` and call
 `ref.why(resolution_id)`. Follow `supersedes` back for the history.
@@ -660,7 +726,9 @@ design.
 
 ## 10. Worked examples
 
-[`sql/reference_data_examples.sql`](../sql/reference_data_examples.sql) loads one story. Every
+[`sql/reference_data_examples.sql`](../sql/reference_data_examples.sql) loads one story, from
+2023 on, in one transaction. Its decisions carry the dates they were made, years before the
+load, so the file declares a backfill (and so does the warrant extension). Every
 company, LEI, ISIN, CIK, FIGI, ticker and trading-line id in it is invented, and so is every
 venue except `XOFF`, which is real. What was checked, on 2026-12-18:
 
@@ -883,7 +951,8 @@ resolved it by ISIN, only a rule or a person can move it (RD005).
 
 ### Adding a family
 
-The procedure, worked in [`sql/reference_data_warrant.sql`](../sql/reference_data_warrant.sql):
+The procedure, worked in [`sql/reference_data_warrant.sql`](../sql/reference_data_warrant.sql). It
+changes the vocabularies, so the schema's owner runs it, not `ref_writer`:
 
 1. **A class:** a row in `instrument_class`.
 2. **Its price notations,** if it trades: rows in `notation_class`.
@@ -892,6 +961,8 @@ The procedure, worked in [`sql/reference_data_warrant.sql`](../sql/reference_dat
    columns every fact table has (`valid`, `known`, `resolution_id`, `outcome` and the foreign key
    to the decision) and the "one at a time" constraint, listed in the guard wiring of
    `sql/reference_data.sql` (the fact triggers and `check_terms_class`) and in `terms_class`.
+   Applying that file then makes its foreign keys and constraint deferred and grants the writer
+   role what it has on every fact table.
 4. **Its roles:** rows in `party_role` for roles not there yet.
 5. **Its identity rule:** which identifiers and which terms decide that two records are the
    same instrument, as above; where terms decide, every column of its terms table, as a
@@ -931,18 +1002,30 @@ answer is still given and that only the warrant's rows were added.
 - **Open:** GLEIF duplicates. When two LEIs name one entity and one is retired as DUPLICATE, is
   that one entity with two LEI periods or two entities with `succeeded_by`? This design proposes
   the second, mirroring GLEIF.
-- **Open:** a ticker's scope and a series' MIC are checked against the venue's details as known
-  when the identifier or link is decided, and a link's convention when the link is decided. A
-  later correction of a segment's operator, or the closing of a convention, does not re-check
-  them, and takes no lock; should it, as listing periods and ISIN assignments do for their links?
-- **Open:** foreign keys and the "one at a time" constraints are checked per statement. Making
-  them `DEFERRABLE INITIALLY DEFERRED` too would let every row be written in any order.
-- **Open:** a decision may be dated before it was recorded (`decided_at` < `recorded_at`), which
-  is how the worked rows rebuild a past; it also lets a late writer change what an as-of query
-  says was believed earlier. Should `known` start no earlier than `recorded_at` outside a
-  declared backfill?
-- **Open:** the guards are triggers, which a table owner or superuser can disable. Is a
-  dedicated writer role, with privileges, needed as well?
+- **Settled:** a ticker's scope and a series' MIC are checked against the venue's details at
+  every moment they are believed, and a link's conventions likewise. A correction of a
+  segment's operator, or the withdrawal or narrowing of a convention, is checked against the
+  tickers, trading-line ids and links on it, under a lock on the venue or the convention, and
+  must re-decide those it moves in the same transaction. `notation_class` became append-only for
+  the same reason.
+- **Settled:** foreign keys and the "one at a time" constraints are `DEFERRABLE INITIALLY
+  DEFERRED`, so the rows of a transaction may be written in any order. Primary and unique keys
+  stay immediate, because foreign keys reference them.
+- **Settled:** a belief starts and ends no earlier than the transaction that records it, outside
+  a declared backfill (RD011). The bound is the transaction's start, not the decision's
+  `recorded_at`: `decided_at` is never later than `recorded_at`, so requiring `known` to start
+  at or after `recorded_at` would force `decided_at` to equal a clock reading taken by the
+  insert itself, which a writer cannot supply. Either bound leaves the same window, the writing
+  transaction's own duration.
+- **Open:** a backfill covers one transaction. A history too large for one would need several,
+  or a backfill that spans transactions and is closed when done; and it says nothing of how far
+  back its decisions may be dated. Is a bound needed?
+- **Settled:** loaders and services write as members of `ref_writer`, which owns nothing in
+  `ref` and cannot switch the guards off; applying the schema refuses a role that could.
+- **Open:** a reader role. Readers need only `SELECT` on `ref`; none is created yet.
+- **Open:** the role's name is fixed (`ref_writer`) and roles are shared by every database on a
+  server. Two `ref` schemas in two databases of one server share it, which is harmless, since
+  its privileges are per database; should a deployment be able to name it?
 - **Open:** who may make manual decisions, and how `decided_by` names them.
 - **Open:** keeping source content. GLEIF data is free to reuse and EDGAR data is public, but a
   vendor's terms may forbid storing its records. Keep only a digest for those?

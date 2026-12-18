@@ -29,6 +29,11 @@
 
 BEGIN;
 
+-- Its decisions are dated in 2026, before this file is loaded: a declared backfill, as for the
+-- examples.
+INSERT INTO ref.backfill (reason, declared_by)
+VALUES ('the worked extension: warrants, dated from 2026-03-10', 'sql/reference_data_warrant.sql');
+
 INSERT INTO ref.instrument_class (class, description) VALUES
     ('warrant', 'A warrant: a securitised option issued by one issuer, with an option''s terms.')
 ON CONFLICT (class) DO NOTHING;
