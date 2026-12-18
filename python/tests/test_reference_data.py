@@ -8,6 +8,8 @@ their own in CI's `sql` job.
 
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 
@@ -249,6 +251,177 @@ def test_a_venue_correction_waits_for_a_concurrent_ticker_and_then_refuses_it(lo
     finally:
         a.close()
         b.close()
+
+
+# A model's decision made now, superseding another, with one source record as evidence.
+DECIDE_BY_MODEL = """
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, model_id, program_version, input_sha256,
+                                           raw_output, outcome, supersedes)
+               VALUES ('identifier', '{}', 'model', 'test-model', 'v1', repeat('0', 64), '{}', 'linked', %(supersedes)s)
+               RETURNING resolution_id, decided_at),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1041 FROM r)
+    SELECT resolution_id, decided_at FROM r
+"""
+
+
+def test_a_link_checked_early_waits_for_a_concurrent_assignment_and_names_it(loaded):
+    """Instrument 9730 holds an ISIN by a rule's decision (r1). A, holding its transaction open,
+    re-decides the assignment by a model. B links an off-venue series of the ISIN with r1 as basis
+    and forces its link check to run at once. The check takes the ISIN's lock, waits for A, then
+    reads A's assignment, which the link relies on from then: its basis must name it (RD008), or
+    a link derived from a model would be published as a rule's."""
+    with connect() as setup:
+        isin = setup.execute(
+            "SELECT 'QZ000000973' || d FROM generate_series(0, 9) d WHERE ref.isin_is_valid('QZ000000973' || d)"
+        ).fetchone()[0]
+        r1, _ = decide(setup, 1041, [])
+        setup.execute("INSERT INTO ref.instrument (instrument_id, class) VALUES (9730, 'share_class')")
+        setup.execute(
+            "INSERT INTO ref.identifier (scheme, value, instrument_id, valid, resolution_id)"
+            " VALUES ('isin', %s, 9730, '[2021-01-01,)', %s)",
+            [isin, r1],
+        )
+        sid = setup.execute(
+            "INSERT INTO ref.series (feed, isin, mic, currency, notation)"
+            " VALUES ('concurrent-model', %s, 'XOFF', 'EUR', 'MONE') RETURNING series_id",
+            [isin],
+        ).fetchone()[0]
+        setup.commit()
+    a = connect()
+    b = connect()
+    outcome: dict = {}
+
+    def link_it() -> None:
+        try:
+            rid, _ = decide(b, 1083, [r1])
+            b.execute(
+                "INSERT INTO ref.series_link (series_id, instrument_id, valid, resolution_id)"
+                " VALUES (%s, 9730, '[2021-01-01,)', %s)",
+                [sid, rid],
+            )
+            b.execute("SET CONSTRAINTS ref.g90_check_series_link IMMEDIATE")
+            b.commit()
+            outcome["committed"] = True
+        except psycopg.Error as e:
+            outcome["sqlstate"] = e.sqlstate
+            b.rollback()
+
+    try:
+        a.execute("SET CONSTRAINTS ALL IMMEDIATE")  # A's checks, and its locks, at each statement
+        m, t = a.execute(DECIDE_BY_MODEL, {"supersedes": r1}).fetchone()
+        a.execute(
+            "UPDATE ref.identifier SET known = tstzrange(lower(known), %s) WHERE instrument_id = 9730", [t]
+        )
+        a.execute(
+            "INSERT INTO ref.identifier (scheme, value, instrument_id, valid, resolution_id)"
+            " VALUES ('isin', %s, 9730, '[2021-01-01,)', %s)",
+            [isin, m],
+        )
+        writer = threading.Thread(target=link_it)
+        writer.start()
+        time.sleep(2)
+        assert writer.is_alive(), f"B did not wait for A: {outcome}"
+        a.commit()
+        writer.join(timeout=30)
+        assert not writer.is_alive()
+        assert outcome == {"sqlstate": "RD008"}, outcome
+    finally:
+        a.close()
+        b.close()
+
+
+def test_rows_come_in_any_order_after_their_decision(loaded):
+    """Outside a backfill, in one transaction checked at commit: a fact before its anchor, a
+    corrected row before the closing of the row it replaces, the evidence after the facts. A fact
+    before its decision cannot state its `known`, which the database sets when it records the
+    decision, so it is refused: the decision comes first."""
+    with connect() as conn:
+        d, _ = conn.execute(
+            "INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome)"
+            " VALUES ('entity', '{}', 'rule', 'test-rule', '1', 'linked') RETURNING resolution_id, decided_at"
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9740, 'Order Test plc', %s)",
+            [d],
+        )
+        conn.execute("INSERT INTO ref.legal_entity (entity_id) VALUES (9740)")
+        conn.execute(
+            "INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) VALUES (%s, 1011)", [d]
+        )
+        conn.commit()
+        fix, t2 = conn.execute(
+            "WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, supersedes)"
+            "           VALUES ('entity', '{}', 'rule', 'test-rule', '1', 'linked', %s) RETURNING resolution_id, decided_at)"
+            " SELECT resolution_id, decided_at FROM r",
+            [d],
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO ref.entity_detail (entity_id, legal_name, entity_status, resolution_id) VALUES (9740, 'Order Test plc', 'inactive', %s)",
+            [fix],
+        )
+        conn.execute(
+            "UPDATE ref.entity_detail SET known = tstzrange(lower(known), %s) WHERE entity_id = 9740 AND resolution_id = %s",
+            [t2, d],
+        )
+        conn.execute(
+            "INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) VALUES (%s, 1011)", [fix]
+        )
+        conn.commit()
+        assert (
+            conn.execute(
+                "SELECT entity_status FROM ref.entity_detail WHERE entity_id = 9740 AND upper_inf(known)"
+            ).fetchone()[0]
+            == "inactive"
+        )
+
+        conn.execute("INSERT INTO ref.legal_entity (entity_id) VALUES (9741)")
+        conn.execute(
+            "INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id) VALUES (9741, 'x', tstzrange(clock_timestamp(), NULL), 9742)"
+        )
+        conn.execute(
+            "WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome)"
+            "           VALUES (9742, 'entity', '{}', 'rule', 'test-rule', '1', 'linked') RETURNING resolution_id)"
+            " INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1011 FROM r"
+        )
+        with pytest.raises(psycopg.Error) as refused:
+            conn.commit()
+        assert refused.value.sqlstate == "RD002"
+
+
+def test_an_unsafe_writer_role_keeps_no_privileges_when_the_schema_is_applied(loaded):
+    """ref_writer belongs to a role allowed to set session_replication_role. Applying the schema with
+    psql, which commits each statement and here goes on after an error, refuses the role and leaves
+    it no privilege in ref: none is granted before the check."""
+    psql = shutil.which("psql")
+    assert psql, "psql is needed to apply the schema as a deployment does"
+    with connect(autocommit=True) as conn:
+        conn.execute("SET client_min_messages = warning")
+        conn.execute("CREATE ROLE ref_test_replica NOLOGIN")
+        try:
+            conn.execute("GRANT SET ON PARAMETER session_replication_role TO ref_test_replica")
+            conn.execute("GRANT ref_test_replica TO ref_writer WITH INHERIT FALSE, SET TRUE")
+            run = subprocess.run(
+                [psql, "-X", "-q", "-d", URL, "-f", str(migrate.SQL / "reference_data.sql")],
+                check=False,  # psql goes on after the refusal; what matters is what it left
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert "could switch the guards off" in run.stderr, run.stderr
+            granted = conn.execute(
+                "SELECT has_schema_privilege('ref_writer', 'ref', 'USAGE')"
+                " OR has_table_privilege('ref_writer', 'ref.resolution', 'INSERT')"
+                " OR has_table_privilege('ref_writer', 'ref.series_link', 'INSERT')"
+            ).fetchone()[0]
+            assert granted is False
+        finally:
+            conn.execute("REVOKE ref_test_replica FROM ref_writer")
+            conn.execute("REVOKE SET ON PARAMETER session_replication_role FROM ref_test_replica")
+            conn.execute("DROP ROLE ref_test_replica")
+            run_file(conn, "reference_data.sql")  # the role is safe again: its privileges come back
+        assert conn.execute(
+            "SELECT has_table_privilege('ref_writer', 'ref.series_link', 'INSERT')"
+        ).fetchone()[0]
 
 
 @pytest.mark.parametrize(

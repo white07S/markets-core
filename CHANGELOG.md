@@ -16,7 +16,8 @@ no stable API: a minor version may change any public item, and the entry says ho
   declares a backfill (`ref.backfill`), which `ref.why` names. Writes need READ COMMITTED
   (SERIALIZABLE is now refused too, RD009). Loaders write as members of the new role
   `ref_writer`, which cannot switch the guards off; applying the file creates it (this needs
-  `CREATEROLE` once) and refuses one that could, or that belongs to another role.
+  `CREATEROLE` once) and refuses one that could, or that belongs to another role, leaving it no
+  privileges. Outside a backfill, write a decision before its facts.
   Breaking for writers that dated decisions, wrote facts on earlier decisions or used
   SERIALIZABLE.
 

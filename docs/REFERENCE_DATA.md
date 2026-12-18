@@ -123,9 +123,12 @@ Conventions used by every table:
 - The guards below, the foreign keys and the "one at a time" constraints are checked when the
   transaction commits, on the rows as they then stand, whether they were written in several
   statements, in one multi-row insert or in a data-modifying CTE
-  ([section 7](#7-the-resolution-record)). Rows may come in any order: a fact before its
-  decision (it then gives `known`, which the database cannot yet take from the decision), a
-  corrected row before the closing of the row it replaces, a row written and closed. Each check
+  ([section 7](#7-the-resolution-record)). Rows may come in any order, but for one: a fact
+  before its anchor, a corrected row before the closing of the row it replaces, a decision
+  before its evidence and basis, a row written and closed. The exception is a fact before its
+  decision. Outside a backfill the database dates the decision when it records it, so a fact
+  cannot state its `known` in advance: write the decision first and leave `known` out. Inside a
+  backfill the decision's date is given, and a fact written first gives the same `known`. Each check
   reads the row as the transaction left it. `SET CONSTRAINTS ALL IMMEDIATE` checks at the end of
   each statement instead. A check run on its own before the rows it reads are written (`SET
   CONSTRAINTS <name> IMMEDIATE`) fails rather than pass on nothing, and a row written after a
@@ -581,9 +584,11 @@ runs at commit, or at the end of each statement under `SET CONSTRAINTS ALL IMMED
 rows as they then stand. A forward reference, a cycle in `supersedes`, or a decision written in
 the same statement as the rows that cite it, or after them, is judged on the final state, not on
 what a row could see when it was inserted. A check holds whenever it runs: one forced to run on
-its own (`SET CONSTRAINTS <name> IMMEDIATE`) before a row it reads exists fails (SQLSTATE
-23503), and every row that could still change a passed check's answer re-runs it from its own
-side: a basis that makes a decision derive from a model re-checks what that decision wrote, an
+its own (`SET CONSTRAINTS <name> IMMEDIATE`) before a row it reads exists (a series, a listing
+or its venue, an instrument, a decision) fails (SQLSTATE 23503); it takes the locks of what a
+concurrent writer could be changing (the series link's check those of its ISIN and its listing)
+before it reads; and every row that could still change a passed check's answer re-runs it from
+its own side: a basis that makes a decision derive from a model re-checks what that decision wrote, an
 ISIN assignment, a listing period or a convention re-checks the links that rely on it, and a
 relationship re-checks the others of its instrument.
 
@@ -652,7 +657,9 @@ update of `known` alone. It cannot update or delete anything else, truncate, add
 vocabularies (classes, notations, terms, roles, identifier schemes: the schema's owner extends
 those, as in [section 11](#adding-a-family)), create anything in `ref`, or alter what is there.
 Applying `sql/reference_data.sql` creates the role when it is missing (which needs `CREATEROLE`),
-resets its privileges to exactly these, and refuses to finish when the role is a superuser, may
+takes all its privileges away, and grants these back only in the statement that first checks
+the role, so a role it refuses keeps none, even under psql's statement-by-statement commits. It
+refuses a role that is a superuser, may
 set `session_replication_role`, belongs to any other role (whose privileges it could inherit, or
 switch to with `SET ROLE` and back), or owns the schema, a table or a function in it
 (`ref.writer_role_unsafe`). The login roles of loaders should, likewise, belong to nothing else. The owner applies the schema and extends

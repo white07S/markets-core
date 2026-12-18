@@ -756,7 +756,7 @@ BEGIN
         SELECT decided_at INTO decided FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
         IF decided IS NULL THEN
             RAISE EXCEPTION USING ERRCODE = 'RD002',
-                MESSAGE = format('ref.%s: decision %s is not visible yet; give known explicitly',
+                MESSAGE = format('ref.%s: decision %s is not written yet: write the decision first, or (in a backfill) give known explicitly',
                                  TG_TABLE_NAME, NEW.resolution_id);
         END IF;
         NEW.known := tstzrange(decided, NULL);
@@ -909,7 +909,7 @@ BEGIN
     SELECT decided_at INTO decided FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
     IF NOT lower_inc(NEW.known) OR lower(NEW.known) IS DISTINCT FROM decided THEN
         RAISE EXCEPTION USING ERRCODE = 'RD002',
-            MESSAGE = format('ref.%s: known %s must start at decision %s''s decided_at %s',
+            MESSAGE = format('ref.%s: known %s must start at decision %s''s decided_at %s (outside a backfill, write the decision first and leave known out)',
                              TG_TABLE_NAME, NEW.known, NEW.resolution_id, decided);
     END IF;
     IF upper_inc(NEW.known) THEN
@@ -1162,16 +1162,27 @@ $$;
 -- ref.check_model_derived_facts).
 CREATE OR REPLACE FUNCTION ref.check_series_link() RETURNS trigger
 LANGUAGE plpgsql AS $$
-DECLARE cur ref.series_link; s ref.series; l ref.listing; n record; m timestamptz; what text; missing bigint[];
+DECLARE cur ref.series_link; s ref.series; l ref.listing; v ref.venue; n record; m timestamptz; what text;
+        missing bigint[];
 BEGIN
     IF TG_OP = 'UPDATE' THEN RETURN NULL; END IF;   -- a closing; the fit checks cover it
-    cur := ref.current_link(NEW);
-    IF cur.series_id IS NULL THEN cur := NEW; END IF;
+    -- Every row this check reads is there, and locked where a concurrent writer could change
+    -- what it says: the ISIN's assignments and the listing's periods (their own checks take the
+    -- same locks), so this check, run early or not, waits for such a writer and reads its rows.
+    IF NOT EXISTS (SELECT 1 FROM ref.resolution WHERE resolution_id = NEW.resolution_id) THEN
+        PERFORM ref.missing(format('decision %s', NEW.resolution_id));
+    END IF;
     SELECT * INTO s FROM ref.series WHERE series_id = NEW.series_id;
     IF NOT FOUND THEN PERFORM ref.missing(format('series %s', NEW.series_id)); END IF;
     IF NOT EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = NEW.instrument_id) THEN
         PERFORM ref.missing(format('instrument %s', NEW.instrument_id));
     END IF;
+    PERFORM ref.lock_for_check('ref.isin:' || s.isin);
+    IF NEW.listing_id IS NOT NULL THEN
+        PERFORM ref.lock_for_check('ref.listing:' || NEW.listing_id);
+    END IF;
+    cur := ref.current_link(NEW);
+    IF cur.series_id IS NULL THEN cur := NEW; END IF;
     IF s.mic IN ('XOFF', 'XXXX') THEN
         IF NEW.listing_id IS NOT NULL THEN
             RAISE EXCEPTION USING ERRCODE = 'RD006',
@@ -1183,7 +1194,9 @@ BEGIN
     ELSE
         SELECT * INTO l FROM ref.listing WHERE listing_id = NEW.listing_id;
         IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', NEW.listing_id)); END IF;
-        IF s.mic IS NOT NULL AND s.mic <> (SELECT mic FROM ref.venue WHERE venue_id = l.venue_id) THEN
+        SELECT * INTO v FROM ref.venue WHERE venue_id = l.venue_id;
+        IF NOT FOUND THEN PERFORM ref.missing(format('venue %s', l.venue_id)); END IF;
+        IF s.mic IS NOT NULL AND s.mic <> v.mic THEN
             PERFORM ref.lock_for_check(ref.venue_lock_key(l.venue_id));
             m := ref.link_off_series_mic(cur);
             IF m IS NOT NULL THEN
@@ -1354,7 +1367,9 @@ BEGIN
                                  t, bad, v);
         END IF;
     END LOOP;
-    IF TG_TABLE_NAME = 'identifier' AND TG_OP = 'INSERT' THEN
+    -- The basis of the links that rely on these assignments, read under the lock: an assignment
+    -- a concurrent writer committed while this one waited is on record in it.
+    IF TG_OP = 'INSERT' THEN
         SELECT sl.series_id, ref.link_basis_missing(sl) INTO bad, missing
           FROM ref.series_link sl JOIN ref.series s USING (series_id)
          WHERE s.isin = v AND sl.instrument_id = NEW.instrument_id AND ref.link_basis_missing(sl) IS NOT NULL LIMIT 1;
@@ -1430,8 +1445,10 @@ END
 $$;
 
 -- Foreign keys and the "one at a time" (exclusion) constraints are deferred to commit like the
--- guards, so a fact may come before its decision, or a corrected row before the closing of the
--- row it replaces. Kept apart from the tables, so that running this file again makes an older
+-- guards, so a fact may come before its anchor, a corrected row before the closing of the row it
+-- replaces, a decision before its evidence and basis. (A fact comes after its decision outside a
+-- backfill: the database dates the decision when it is recorded, so its `known` is not known
+-- before; inside one, the decision's date is given and the fact may state it.) Kept apart from the tables, so that running this file again makes an older
 -- schema's constraints deferrable too. (Primary keys and unique keys stay immediate: foreign keys
 -- reference them, which PostgreSQL allows only for immediate ones.)
 DO $$
@@ -1458,8 +1475,10 @@ $$;
 -- and facts; and closes a fact (UPDATE of `known` only). It cannot update or delete anything
 -- else, truncate, change the vocabularies (classes, notations, terms, roles, identifier
 -- schemes), create anything in `ref`, or alter what is there. Applying this file creates the
--- role when it is missing (which needs CREATEROLE), resets its privileges to these, and refuses a
--- role that could switch the guards off (ref.writer_role_unsafe, after the wiring).
+-- role when it is missing (which needs CREATEROLE), takes all its privileges away, and grants
+-- them back, after the wiring, only to a role that cannot switch the guards off
+-- (ref.writer_role_unsafe): a refused role is left with none, whether or not the file stops at
+-- the first error.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ref_writer') THEN
@@ -1469,11 +1488,6 @@ END
 $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA ref FROM ref_writer;
 REVOKE ALL ON SCHEMA ref FROM ref_writer;
-GRANT USAGE ON SCHEMA ref TO ref_writer;
-GRANT SELECT ON ALL TABLES IN SCHEMA ref TO ref_writer;
-GRANT INSERT ON ref.source, ref.source_record, ref.resolution, ref.resolution_evidence, ref.resolution_alternative,
-                ref.resolution_basis, ref.backfill, ref.legal_entity, ref.instrument, ref.venue, ref.listing,
-                ref.series TO ref_writer;
 
 -- Wiring. BEFORE triggers fire in name order; constraint triggers are deferred to commit.
 DO $$
@@ -1488,13 +1502,11 @@ BEGIN
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_truncate BEFORE TRUNCATE ON ref.%I
                         FOR EACH STATEMENT EXECUTE FUNCTION ref.forbid_change()', t);
     END LOOP;
-    -- Facts: known from the decision; never deleted; only closed, when a decision supersedes them. The writer inserts them
-    -- and may update `known` alone.
+    -- Facts: known from the decision; never deleted; only closed, when a decision supersedes them.
     FOREACH t IN ARRAY ARRAY['entity_detail', 'entity_relationship', 'instrument_detail', 'instrument_party',
                              'instrument_succession', 'instrument_relationship', 'debt_terms', 'option_terms',
                              'futures_product_terms', 'futures_contract_terms', 'venue_detail', 'listing_period',
                              'identifier', 'series_link', 'feed_convention'] LOOP
-        EXECUTE format('GRANT INSERT, UPDATE (known) ON ref.%I TO ref_writer', t);
         EXECUTE format('CREATE OR REPLACE TRIGGER g10_known BEFORE INSERT ON ref.%I
                         FOR EACH ROW EXECUTE FUNCTION ref.fact_known()', t);
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_close_only BEFORE UPDATE ON ref.%I
@@ -1555,12 +1567,25 @@ LANGUAGE sql STABLE AS $$
     END
     FROM (SELECT NULL) one LEFT JOIN pg_roles r ON r.rolname = 'ref_writer'
 $$;
+-- The writer's privileges, granted in the same statement as the check that refuses an unsafe
+-- role, so they are never granted to one. Facts are the tables wired as facts above (those that
+-- may only be closed); the writer inserts them and may update `known` alone.
 DO $$
+DECLARE t regclass;
 BEGIN
     IF ref.writer_role_unsafe() IS NOT NULL THEN
-        RAISE EXCEPTION 'role ref_writer %, so it could switch the guards off',
+        RAISE EXCEPTION 'role ref_writer %, so it could switch the guards off; it keeps no privileges in ref',
             ref.writer_role_unsafe();
     END IF;
+    GRANT USAGE ON SCHEMA ref TO ref_writer;
+    GRANT SELECT ON ALL TABLES IN SCHEMA ref TO ref_writer;
+    GRANT INSERT ON ref.source, ref.source_record, ref.resolution, ref.resolution_evidence, ref.resolution_alternative,
+                    ref.resolution_basis, ref.backfill, ref.legal_entity, ref.instrument, ref.venue, ref.listing,
+                    ref.series TO ref_writer;
+    FOR t IN SELECT tg.tgrelid::regclass FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid
+              WHERE tg.tgname = 'g00_close_only' AND c.relnamespace = 'ref'::regnamespace LOOP
+        EXECUTE format('GRANT INSERT, UPDATE (known) ON %s TO ref_writer', t);
+    END LOOP;
 END
 $$;
 

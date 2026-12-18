@@ -1370,6 +1370,43 @@ BEGIN
     SET CONSTRAINTS ALL IMMEDIATE;
 END $$;
 
+DO $$
+DECLARE d bigint := pg_temp.decide('rule');
+BEGIN
+    INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (d, 31);
+    -- A line on a venue not written yet, a link keyed by another MIC to it, the link's check
+    -- forced, then an unrelated operating venue written under that id.
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id) VALUES (9801, 201, 9802, 'EUR', %s)$q$, d),
+        format($q$INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (9801, '[2012-06-18,)', %s)$q$, d),
+        $q$INSERT INTO ref.series (series_id, feed, isin, mic, currency, notation) VALUES (9803, 'test-feed-venue-late', 'QZ4417020139', 'ZXAB', 'EUR', 'MONE')$q$,
+        format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id) VALUES (9803, 201, 9801, '[2012-06-18,)', %s)$q$, d),
+        'SET CONSTRAINTS ref.g90_check_series_link IMMEDIATE',
+        $q$INSERT INTO ref.venue (venue_id, mic, mic_type) VALUES (9802, 'ZXQQ', 'OPRT')$q$,
+        'SET CONSTRAINTS ALL IMMEDIATE'], '23503');
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
+DO $$
+DECLARE conv bigint := pg_temp.decide_at('2025-07-15 00:00Z', 1068);
+        gbp bigint := pg_temp.series('QZ8301145068', 'ZXBB', 'GBP', 'MONE', 'test-feed-no-decision');
+BEGIN
+    INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+    VALUES ('test-feed-no-decision', 'currency', 'GBP', 'GBX', '[2025-06-02,)', conv);
+    -- A link under the convention, with its basis, before its decision; the link's check forced;
+    -- then the decision, a person's, which may not link a currency mismatch.
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (9810, 35), (9810, 56), (9810, %s)$q$, conv),
+        format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, known, resolution_id)
+                   VALUES (%s, 204, 405, '[2025-06-02,)', '[2025-08-01 00:00Z,)', 9810)$q$, gbp),
+        'SET CONSTRAINTS ref.g90_check_series_link IMMEDIATE',
+        $q$WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, decided_by, outcome, decided_at)
+                      VALUES (9810, 'series', '{}', 'manual', 'tester@example.org', 'linked', '2025-08-01 00:00Z') RETURNING resolution_id)
+           INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1084 FROM r$q$,
+        'SET CONSTRAINTS ALL IMMEDIATE'], '23503');
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
 -- A row written and closed in one transaction is checked as it was left ------------------------------
 
 DO $$
