@@ -508,6 +508,8 @@ name = "market-store"
 version = "0.1.0"
 dependencies = [
  "market-core",
+ "market-engine",
+ "market-ingest",
  "postgres",
 ]
 

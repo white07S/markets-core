@@ -26,5 +26,5 @@ pub use openfigi::{OpenFigi, OpenFigiError};
 pub use parse::{Event, Feed, FileError, ParsedFile, Rejection, RowError, parse};
 pub use queue::QueueUsage;
 pub use scheduler::{
-    Clock, Commit, Failure, Ledger, Limits, Opened, Outcome, Report, Scheduler, Source, Stage,
+    Clock, Commit, Failure, FeedUsage, Ledger, Limits, Opened, Outcome, Report, Scheduler, Source, Stage,
 };

@@ -67,6 +67,11 @@ discover ─▶ download ×downloads ─▶ keep bytes ─▶ queue (files, byte
   later `run` on the same scheduler starts from an empty queue. Time comes from the `Clock` port; the system clock lives in
   `market-collector`.
 
+`Scheduler::feed_usage()` samples all configured feeds, including idle ones.
+It reports each feed's share of the queue bytes and the time of its last
+successful discovery. Both reset on a new run. These values supply the
+[engine metrics](../market-engine/README.md#prometheus-metrics).
+
 Recovery reads every kept file of the configured feeds once at start, and the ledger skips the
 committed ones; its cost grows with the landing area until the archive evicts originals. While
 the ledger is down, each round reads the waiting files back and offers them again.

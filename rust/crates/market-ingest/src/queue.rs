@@ -7,7 +7,7 @@
 //! of parsing and committing. One file larger than the byte bound is admitted when nothing else
 //! is held, so it cannot block the queue for ever.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The two bounds.
@@ -36,6 +36,7 @@ struct State<T> {
     items: VecDeque<(T, u64)>,
     closed: bool,
     usage: QueueUsage,
+    bytes_by_source: BTreeMap<usize, u64>,
 }
 
 pub(crate) struct ByteQueue<T> {
@@ -52,6 +53,7 @@ impl<T> ByteQueue<T> {
                 items: VecDeque::new(),
                 closed: false,
                 usage: QueueUsage::default(),
+                bytes_by_source: BTreeMap::new(),
             }),
             changed: Condvar::new(),
         }
@@ -69,7 +71,7 @@ impl<T> ByteQueue<T> {
 
     /// Adds `item` of `bytes`, waiting while it would exceed a bound. Gives the item back if the
     /// queue is closed.
-    pub(crate) fn push(&self, item: T, bytes: u64) -> Result<(), T> {
+    pub(crate) fn push(&self, source: usize, item: T, bytes: u64) -> Result<(), T> {
         let mut state = self.lock();
         let mut waited = false;
         loop {
@@ -93,6 +95,8 @@ impl<T> ByteQueue<T> {
         usage.bytes = usage.bytes.saturating_add(bytes);
         usage.peak_files = usage.peak_files.max(usage.files);
         usage.peak_bytes = usage.peak_bytes.max(usage.bytes);
+        let held = state.bytes_by_source.entry(source).or_default();
+        *held = held.saturating_add(bytes);
         state.items.push_back((item, bytes));
         drop(state);
         self.changed.notify_all();
@@ -100,7 +104,7 @@ impl<T> ByteQueue<T> {
     }
 
     /// The next item and its size, waiting for one; `None` once the queue is closed and empty.
-    /// The caller calls [`Self::release`] with the size when done with it.
+    /// Call [`Self::release`] with the item's source and size when done with it.
     pub(crate) fn pop(&self) -> Option<(T, u64)> {
         let mut state = self.lock();
         loop {
@@ -115,8 +119,10 @@ impl<T> ByteQueue<T> {
     }
 
     /// Frees the room of a popped item.
-    pub(crate) fn release(&self, bytes: u64) {
+    pub(crate) fn release(&self, source: usize, bytes: u64) {
         let mut state = self.lock();
+        let held = state.bytes_by_source.entry(source).or_default();
+        *held = held.saturating_sub(bytes);
         state.usage.files = state.usage.files.saturating_sub(1);
         state.usage.bytes = state.usage.bytes.saturating_sub(bytes);
         drop(state);
@@ -129,7 +135,6 @@ impl<T> ByteQueue<T> {
         self.changed.notify_all();
     }
 
-    /// Accepts pushes again, for the next run.
     /// Empties the queue and accepts pushes again, for the next run. Nothing of an earlier run is
     /// held any more (its workers are joined), but one that panicked never released its file's
     /// room, and a closed queue may still hold files nobody took: every queued file is also
@@ -137,6 +142,7 @@ impl<T> ByteQueue<T> {
     pub(crate) fn reopen(&self) {
         let mut state = self.lock();
         state.items.clear();
+        state.bytes_by_source.clear();
         state.usage.files = 0;
         state.usage.bytes = 0;
         state.closed = false;
@@ -145,6 +151,10 @@ impl<T> ByteQueue<T> {
     /// Whether the queue was closed (at the end of a run, or by a worker that panicked).
     pub(crate) fn is_closed(&self) -> bool {
         self.lock().closed
+    }
+
+    pub(crate) fn bytes_by_source(&self) -> BTreeMap<usize, u64> {
+        self.lock().bytes_by_source.clone()
     }
 
     pub(crate) fn usage(&self) -> QueueUsage {
@@ -161,10 +171,10 @@ mod tests {
     #[test]
     fn a_file_larger_than_the_byte_bound_passes_alone() {
         let queue = ByteQueue::new(Bounds { files: 4, bytes: 10 });
-        queue.push("big", 100).unwrap();
+        queue.push(0, "big", 100).unwrap();
         assert_eq!(queue.pop(), Some(("big", 100)));
-        queue.release(100);
-        queue.push("small", 5).unwrap();
+        queue.release(0, 100);
+        queue.push(0, "small", 5).unwrap();
         assert_eq!(queue.usage().peak_bytes, 100);
     }
 
@@ -174,19 +184,22 @@ mod tests {
             files: 2,
             bytes: 1_000,
         });
-        queue.push(1, 10).unwrap();
-        queue.push(2, 10).unwrap();
+        queue.push(0, 1, 10).unwrap();
+        queue.push(1, 2, 10).unwrap();
         let pushed = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                queue.push(3, 10).unwrap();
+                queue.push(0, 3, 10).unwrap();
                 pushed.store(1, Ordering::SeqCst);
             });
             // The producer cannot finish before a release: two files are held.
             let (first, bytes) = queue.pop().unwrap();
             assert_eq!(first, 1);
             assert_eq!(pushed.load(Ordering::SeqCst), 0);
-            queue.release(bytes);
+            let held = queue.bytes_by_source();
+            queue.release(0, bytes);
+            assert_eq!(held[&0], 10);
+            assert_eq!(held[&1], 10);
         });
         assert_eq!(pushed.load(Ordering::SeqCst), 1);
         assert_eq!(queue.usage().peak_files, 2);
@@ -195,21 +208,22 @@ mod tests {
     #[test]
     fn reopening_frees_the_room_a_lost_consumer_never_released() {
         let queue = ByteQueue::new(Bounds { files: 1, bytes: 100 });
-        queue.push('a', 1).unwrap();
+        queue.push(0, 'a', 1).unwrap();
         queue.pop().unwrap(); // its consumer panicked: no release
         queue.close();
         queue.reopen();
         assert_eq!((queue.usage().files, queue.usage().bytes), (0, 0));
-        queue.push('b', 1).unwrap();
+        assert!(queue.bytes_by_source().is_empty());
+        queue.push(0, 'b', 1).unwrap();
         assert_eq!(queue.pop(), Some(('b', 1)));
     }
 
     #[test]
     fn close_drains_then_ends_and_refuses_pushes() {
         let queue = ByteQueue::new(Bounds { files: 4, bytes: 100 });
-        queue.push('a', 1).unwrap();
+        queue.push(0, 'a', 1).unwrap();
         queue.close();
-        assert_eq!(queue.push('b', 1), Err('b'));
+        assert_eq!(queue.push(0, 'b', 1), Err('b'));
         assert_eq!(queue.pop(), Some(('a', 1)));
         assert_eq!(queue.pop(), None);
     }

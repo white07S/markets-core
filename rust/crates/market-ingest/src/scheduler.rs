@@ -29,7 +29,7 @@
 //!
 //! Time comes from a [`Clock`]; this module reads no clock and starts no runtime.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -44,7 +44,7 @@ use crate::landing::{FileDate, Found, Landing, LandingError};
 use crate::parse::{FileError, ParsedFile};
 use crate::queue::{Bounds, ByteQueue, QueueUsage};
 
-/// The time, for when the bytes of a file were received.
+/// The time of successful discovery and receipt of a file's bytes.
 pub trait Clock: Sync {
     /// Now.
     fn now(&self) -> UtcNanos;
@@ -199,6 +199,15 @@ pub struct Report {
     pub failures: Vec<Failure>,
 }
 
+/// A feed's live contribution to a scrape, reset at the start of each run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedUsage {
+    /// Last successful catalogue read, even if it returned no files.
+    pub discovered_at: Option<UtcNanos>,
+    /// Bytes waiting or being parsed and committed.
+    pub queue_bytes: u64,
+}
+
 /// A kept file on its way to the ledger.
 struct Item {
     source: usize,
@@ -224,6 +233,7 @@ pub struct Scheduler<'a, A, L, C> {
     clock: &'a C,
     limits: Limits,
     queue: ByteQueue<Item>,
+    discovered: Mutex<BTreeMap<FeedId, UtcNanos>>,
     /// Held for the length of a run: one run at a time.
     running: Mutex<()>,
 }
@@ -290,6 +300,7 @@ where
                 files: limits.queue_files.get(),
                 bytes: limits.queue_bytes.get(),
             }),
+            discovered: Mutex::default(),
             running: Mutex::new(()),
         }
     }
@@ -297,6 +308,22 @@ where
     /// The queue's usage now, for monitoring while [`Self::run`] runs on another thread.
     pub fn queue_usage(&self) -> QueueUsage {
         self.queue.usage()
+    }
+
+    /// Sample all configured feeds, including idle ones. No locks are held by the caller.
+    #[must_use]
+    pub fn feed_usage(&self) -> BTreeMap<FeedId, FeedUsage> {
+        let bytes = self.queue.bytes_by_source();
+        let discovered = lock(&self.discovered);
+        let mut feeds = BTreeMap::<FeedId, FeedUsage>::new();
+        for (index, source) in self.sources.iter().enumerate() {
+            let usage = feeds.entry(source.feed.clone()).or_default();
+            usage.discovered_at = discovered.get(&source.feed).copied();
+            usage.queue_bytes = usage
+                .queue_bytes
+                .saturating_add(bytes.get(&index).copied().unwrap_or_default());
+        }
+        feeds
     }
 
     /// Recovers from the landing area, then runs rounds until `next_round` returns false. After
@@ -308,6 +335,7 @@ where
     pub fn run(&self, mut next_round: impl FnMut(&Report) -> bool) -> Report {
         let _running = lock(&self.running);
         let queue = &self.queue;
+        lock(&self.discovered).clear();
         queue.reopen();
         let report = Mutex::new(Report::default());
         let again: Mutex<Vec<Again>> = Mutex::new(Vec::new());
@@ -409,7 +437,7 @@ where
         match self.read_back(&again, &source.feed) {
             Ok(item) => {
                 let length = size(&item.bytes);
-                if queue.push(item, length).is_ok() {
+                if queue.push(item.source, item, length).is_ok() {
                     return true;
                 }
                 // Closed: the run is ending; the file stays kept for the next start.
@@ -475,6 +503,8 @@ where
                     continue;
                 }
             };
+            let discovered_at = self.clock.now();
+            lock(&self.discovered).insert(source.feed.clone(), discovered_at);
             // Forget what the feed no longer lists, so the set stays the size of its catalogue.
             let listed: HashSet<(FileDate, &FileName)> = listings.iter().map(|l| (l.date, &l.name)).collect();
             lock(queued).retain(|(source, date, name)| *source != index || listed.contains(&(*date, name)));
@@ -566,7 +596,7 @@ where
             bytes,
         };
         let length = size(&item.bytes);
-        match queue.push(item, length) {
+        match queue.push(item.source, item, length) {
             Ok(()) => true,
             Err(_) => fail(
                 Stage::Land,
@@ -602,7 +632,7 @@ where
                     });
                 }
             }
-            queue.release(length);
+            queue.release(item.source, length);
         }
     }
 

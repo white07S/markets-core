@@ -1,5 +1,6 @@
 //! PostgreSQL and TimescaleDB storage for the Rust event contract.
 
+pub mod coverage;
 pub mod resolver;
 use std::fmt;
 

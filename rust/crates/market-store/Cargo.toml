@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+market-engine.workspace = true
+market-ingest.workspace = true
 market-core.workspace = true
 postgres.workspace = true
 

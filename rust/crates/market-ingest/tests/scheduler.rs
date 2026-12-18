@@ -440,7 +440,9 @@ fn a_file_the_parser_refuses_is_committed_as_quarantined() {
     run(&feed, &landing, &ledger, 1);
     ledger.set_fault(Fault::None);
     let clock = clock();
-    let report = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default()).run(|_| false);
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    let report = scheduler.run(|_| false);
+    assert_eq!(scheduler.feed_usage()[&feed.feed.id].discovered_at, None);
     assert_eq!((report.committed, report.quarantined), (1, 1));
     let committed = ledger.committed();
     assert_eq!(committed[name], (0, 1));
@@ -490,11 +492,15 @@ fn the_queue_bounds_hold_under_a_slow_ledger() {
         }
         let usage = scheduler.queue_usage();
         assert_eq!((usage.files, usage.bytes), (5, 5 * size));
+        let live = scheduler.feed_usage()[&feed.feed.id];
+        assert_eq!(live.queue_bytes, usage.bytes);
+        assert_eq!(live.discovered_at, Some(clock.now()));
         assert_eq!(feed.fetches(), 9);
         assert_eq!(ledger.committed().len(), 0);
         ledger.set_gate(true);
         running.join().unwrap()
     });
+    assert_eq!(scheduler.feed_usage()[&feed.feed.id].queue_bytes, 0);
     assert_eq!((report.landed, report.committed), (40, 40));
     assert!(report.queue.peak_bytes <= 5 * size, "{report:?}");
     assert!(report.queue.peak_files <= 5, "{report:?}");

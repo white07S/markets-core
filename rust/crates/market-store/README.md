@@ -98,3 +98,37 @@ UPIs remain provisional because this reference schema has no UPI assignment rule
 A model can supply a proposal. A conflicting proposal is recorded as held, and an
 agreeing proposal leaves a unique rule match to the rule. Ambiguity stays open for
 review. A later successful resolution marks the work item resolved.
+
+## Read coverage
+
+Use `coverage::Reader` with `markets_read`. For a DMD feed,
+`reader.feed_day(&feed, day, usage)?.coverage` gives the observed UTC session
+and the gaps. The reader joins file versions to committed batches, excludes
+versions without a parsed header and uses the DMD minute in the logical name.
+Neither the receipt day of a backfill nor the timestamps of its events
+determine file coverage. The v2 ledger has no separate indexed file minute,
+so filtering names can scan a feed's file history.
+
+For a [Prometheus scrape](../market-engine/README.md#prometheus-metrics),
+take the scheduler sample once and read all feeds and heads under the same
+snapshot. Given a connected client, a running scheduler, today's UTC
+`market_ingest::FileDate` and the current `market_core::UtcNanos`:
+
+```rust
+use std::collections::BTreeMap;
+use market_store::coverage::Reader;
+
+let usage = scheduler.feed_usage();
+let mut tx = client.build_transaction()
+    .isolation_level(postgres::IsolationLevel::RepeatableRead)
+    .read_only(true)
+    .start()?;
+let mut reader = Reader(&mut tx);
+let mut feeds = BTreeMap::new();
+for (feed, live) in usage {
+    let sample = reader.feed_day(&feed, today, live)?;
+    feeds.insert(feed, sample);
+}
+let body = market_engine::metrics::render(&mut reader, now, &feeds)?;
+tx.commit()?;
+```
