@@ -262,6 +262,17 @@ def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn
     assert queries.coverage(conn, pre, date(2026, 1, 7))["expected"] == 0
 
 
+def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn):
+    pre = BY_ID["lse-pre"]
+    header, line = PRE.splitlines()[:2]
+    no_isin = line.rsplit(";", 1)[0] + ";"  # the line without its ISIN: skipped and counted
+    store(conn, pre, "XLON-pre-2026-01-05T10_00.csv", header + "\n")
+    assert len(store(conn, pre, "XLON-pre-2026-01-05T10_01.csv", f"{header}\n{no_isin}\n").rows) == 0
+
+    c = queries.coverage(conn, pre, date(2026, 1, 5))
+    assert (c["expected"], c["seen"], c["empty"], c["missing"]) == (2, 1, 1, 0)
+
+
 def test_open_and_close_follow_priced_trades_across_venues(conn):
     """Within one minute: venue A trades at 10, venue B at 12, then A reports a trade without a
     price. The close is 12, the last priced trade, not A's 10 because A's last report is later."""
