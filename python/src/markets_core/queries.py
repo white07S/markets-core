@@ -49,21 +49,23 @@ def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
 
 def coverage(conn: psycopg.Connection, feed: Feed, day: date) -> dict:
     """How complete one feed's day is, from the minute files taken in (see `coverage_of`)."""
+    # A file published lines if any were taken in or any were rejected: a rejected line is
+    # counted in `problems` (a file with rows kept may also have problems; it has lines anyway).
     minutes = conn.execute(
-        "SELECT minute, bool_or(rows > 0) AS has_rows FROM files"
+        "SELECT minute, bool_or(rows > 0 OR problems IS NOT NULL) AS published FROM files"
         " WHERE feed = %s AND day = %s AND minute IS NOT NULL GROUP BY minute",
         [feed.id, day],
     ).fetchall()
-    return coverage_of({r["minute"]: r["has_rows"] for r in minutes})
+    return coverage_of({r["minute"]: r["published"] for r in minutes})
 
 
 def coverage_of(minutes: dict[time, bool]) -> dict:
-    """A day's coverage from its minute files: per minute with a file, whether it held rows.
+    """A day's coverage from its minute files: per minute with a file, whether it held lines.
 
     No feed publishes a schedule, so the minutes expected are the feed's observed session: every
     minute from its first file of the day to its last, both included. Of those, a minute is seen
-    (a file with rows), confirmed empty (a file with no rows: the feed said there was nothing) or
-    missing (no file). `gaps` are the runs of missing minutes, each from its first minute to its
+    (a file with lines, even if none could be taken in), confirmed empty (a file with only its
+    header: the feed said there was nothing) or missing (no file). `gaps` are the runs of missing minutes, each from its first minute to its
     last, both included. A day without files expects nothing."""
     if not minutes:
         return {"first": None, "last": None, "expected": 0, "seen": 0, "empty": 0, "missing": 0, "gaps": []}
