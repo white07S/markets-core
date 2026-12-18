@@ -16,6 +16,7 @@ market-ingest = { path = "crates/market-ingest" }
 market-store = { path = "crates/market-store" }
 market-engine = { path = "crates/market-engine" }
 market-query = { path = "crates/market-query" }
+postgres = "0.19.15"
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # Declared once, inherited by every member (`[lints] workspace = true`).

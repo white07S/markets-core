@@ -1,4 +1,102 @@
-//! PostgreSQL with TimescaleDB: schema, bulk COPY, the batch ledger and the serving tables.
-//!
-//! No public API yet: the contract this crate will implement is in its README and in
-//! `docs/DESIGN.md` at the root of the repository.
+//! PostgreSQL and TimescaleDB storage for the Rust event contract.
+
+use std::fmt;
+
+use postgres::GenericClient;
+
+// Start at schema v2. The prototype tracks its own versions independently.
+const MIGRATIONS: &[(i32, &str)] = &[(
+    2,
+    concat!(
+        include_str!("../migrations/002_ledger.sql"),
+        include_str!("../migrations/002_events.sql"),
+        include_str!("../migrations/002_serving.sql"),
+        include_str!("../migrations/002_roles.sql"),
+    ),
+)];
+
+/// Why the store could not be brought to the supported schema.
+#[derive(Debug)]
+pub enum MigrationError {
+    /// PostgreSQL rejected an operation or the connection failed.
+    Database(postgres::Error),
+    /// The database contains an unknown version or a gap in its history.
+    UnexpectedVersion(i32),
+    /// The applied SQL differs from the embedded migration.
+    ChecksumMismatch(i32),
+}
+
+impl From<postgres::Error> for MigrationError {
+    fn from(error: postgres::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "migrating market store: {error}"),
+            Self::UnexpectedVersion(v) => write!(f, "unexpected market store schema version {v}"),
+            Self::ChecksumMismatch(v) => write!(f, "market store migration {v} changed after application"),
+        }
+    }
+}
+
+impl std::error::Error for MigrationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::UnexpectedVersion(_) | Self::ChecksumMismatch(_) => None,
+        }
+    }
+}
+
+/// Apply pending migrations under a transaction-scoped lock. Run explicitly as the
+/// migration owner. On a connection, commit synchronously before returning. Inside
+/// a transaction, release a savepoint and leave the final commit to the caller.
+///
+/// # Errors
+/// Refuses unknown or changed history. A lost commit response leaves the outcome
+/// unknown. It is safe to reconnect and run the same migrations again.
+pub fn migrate(client: &mut impl GenericClient) -> Result<(), MigrationError> {
+    let mut tx = client.transaction()?;
+    tx.batch_execute(
+        "SET LOCAL synchronous_commit = on;
+         SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('market-store:migrate', 0));
+         CREATE SCHEMA IF NOT EXISTS ingestion;
+         CREATE TABLE IF NOT EXISTS ingestion.schema_version (
+             version integer PRIMARY KEY,
+             checksum bytea NOT NULL CHECK (octet_length(checksum) = 32)
+         );",
+    )?;
+    let history = tx.query(
+        "SELECT version, checksum FROM ingestion.schema_version ORDER BY version",
+        &[],
+    )?;
+    let mut applied = history.iter();
+    for &(version, sql) in MIGRATIONS {
+        let checksum: Vec<u8> = tx
+            .query_one("SELECT pg_catalog.sha256($1)", &[&sql.as_bytes()])?
+            .try_get(0)?;
+        if let Some(row) = applied.next() {
+            let stored: i32 = row.try_get(0)?;
+            if stored != version {
+                return Err(MigrationError::UnexpectedVersion(stored));
+            }
+            if row.try_get::<_, Vec<u8>>(1)? != checksum {
+                return Err(MigrationError::ChecksumMismatch(version));
+            }
+        } else {
+            tx.batch_execute(sql)?;
+            tx.execute(
+                "INSERT INTO ingestion.schema_version (version, checksum) VALUES ($1, $2)",
+                &[&version, &checksum],
+            )?;
+        }
+    }
+    if let Some(row) = applied.next() {
+        return Err(MigrationError::UnexpectedVersion(row.try_get(0)?));
+    }
+    tx.commit()?;
+    Ok(())
+}
