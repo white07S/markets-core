@@ -60,9 +60,16 @@ keeps, oldest first, so the explorer fills as it goes. Original files land in `.
 and open <http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
 
 Run `uv run markets-sizes` in `python/` (add `--json` for scripts) for table and aggregate bytes,
-daily chunks and compression. Daily averages use retained UTC days in the source hypertable, or
-distinct file dates for `files`. The estimated `raw` share measures up to 1,000 logical rows per
-hypertable and excludes indexes and columnstore compression.
+daily chunks and compression. Before and after totals cover compressed chunks only. Daily
+averages use retained UTC days in the source hypertable, even if an aggregate refresh lags.
+`files` uses distinct file dates. Each event chunk must span one UTC day.
+
+The command scans **all retained quotes and trades**, including compressed rows, so it can be
+expensive on large databases. For each UTC day and the whole hypertable, it divides the sum of
+`pg_column_size(raw)` by the sum of `pg_column_size` for the whole rows. This measures the share
+of logical row bytes with zero sampling error. Compression and indexes prevent using that share
+to predict disk savings. In JSON, `sample_rows` counts all rows measured. Empty sets have a
+null `raw_share_estimate` and `raw_share_sampling_error`.
 
 **Upgrading.** Run `markets-migrate` after pulling a newer version. It refuses a database whose
 schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose

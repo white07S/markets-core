@@ -7,7 +7,7 @@ no stable API: a minor version may change any public item, and the entry says ho
 ## [Unreleased]
 
 - `markets-sizes` reports storage by table, continuous aggregate and day, including chunk
-  compression and the estimated share of `raw` in sampled rows. Use `--json` for scripts.
+  compression and the daily share of logical row bytes used by `raw`. Use `--json` for scripts.
 
 - The working prototype: a Python package (`python/`, `markets_core`) with the collector
   (`markets-collect`) for the eight LSEG DMD feeds, the HTTP API that also serves the explorer
