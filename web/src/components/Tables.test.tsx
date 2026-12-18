@@ -13,6 +13,9 @@ describe("RawTable", () => {
             { columns: ["time", "price", "isin"], rows: [["10:00", "1.5", "ZZ0000000001"]] },
             { columns: ["isin", "time", "price"], rows: [["ZZ0000000001", "10:01", "1.6"]] },
           ],
+          next: null,
+          prev: null,
+          last: "end",
         }}
       />,
     );

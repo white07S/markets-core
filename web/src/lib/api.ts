@@ -79,7 +79,17 @@ export type WholeDay = {
 };
 
 /** Lines as published. A part is a run of lines whose files share a header: each keeps its own columns. */
-export type Rows = { total: number; parts: { columns: string[]; rows: (string | null)[][] }[] };
+/**
+ * One page of rows as published. `next` and `prev` are the cursors of the pages either side (null at
+ * either end) and `last` that of the last page; the first page is asked for without a cursor.
+ */
+export type Rows = {
+  total: number;
+  parts: { columns: string[]; rows: (string | null)[][] }[];
+  next: string | null;
+  prev: string | null;
+  last: string;
+};
 export type Candle = { t: string; open: number; high: number; low: number; close: number; volume: number | null };
 export type Glossary = { flags: Record<string, string>; mics: Record<string, string>; notes: string[] };
 
@@ -117,9 +127,6 @@ function params(s: Scope, more: Record<string, string | number | boolean | null 
 /** A trade's currency in a query: "" asks for trades that state none, null means not by currency. */
 const withCurrency = (query: string, currency: string | null) =>
   currency === null ? query : `${query}&currency=${encodeURIComponent(currency)}`;
-
-/** The API's deepest offset for rows as published (python/src/markets_core/api.py, MAX_ROWS_OFFSET). */
-export const MAX_ROWS_OFFSET = 20_000;
 
 // The data of a day still being taken in changes each minute; a past day's does not.
 const live = (day: string) => (day === new Date().toISOString().slice(0, 10) ? 60_000 : false);
@@ -224,12 +231,12 @@ export function useWholeDay(feed: string, day: Day, wanted: boolean): boolean {
   return wanted && whole.isLoading;
 }
 
-/** Rows as published: the whole feed's, or one instrument's (in one currency, for trades). */
-export const useRows = (s: Scope, isin: string | null, currency: string | null, page: number, size = 200) =>
+/** Rows as published: the whole feed's, or one instrument's (in one currency, for trades); the page at `cursor`, or the first. */
+export const useRows = (s: Scope, isin: string | null, currency: string | null, cursor: string | null, size = 200) =>
   useQuery({
-    ...scoped("rows", s, [isin, currency, size], [page]),
+    ...scoped("rows", s, [isin, currency, size], [cursor]),
     queryFn: ({ signal }) =>
-      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, offset: page * size }), currency)}`, signal),
+      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, cursor }), currency)}`, signal),
     enabled: !!s.day,
   });
 

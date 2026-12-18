@@ -1,6 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import replace
-from datetime import time
+from datetime import UTC, datetime, time
 
 from fastapi.testclient import TestClient
 
@@ -86,8 +86,23 @@ def test_trade_candles_are_asked_for_in_one_currency(monkeypatch):
     assert seen == ["EUR", "", None]
 
 
-def test_rows_go_no_deeper_than_the_limit_the_explorer_shares():
-    assert client().get("/api/feeds/lse-pre/rows?day=2026-01-05&offset=20001").status_code == 422
+def test_rows_are_paged_by_the_cursor_of_an_earlier_answer(monkeypatch):
+    seen = []
+
+    def fake(conn, feed, start, end, isin, limit, cursor, currency):
+        seen.append(cursor)
+        return {}
+
+    monkeypatch.setattr(queries, "rows", fake)
+    key = queries.RowKey(datetime(2026, 1, 5, 10, 0, 1, 7, tzinfo=UTC), "XLON-pre-2026-01-05T10_00.csv", 3)
+    token = queries.cursor_token(queries.Cursor(False, key))
+    c = client()
+    assert c.get("/api/feeds/lse-pre/rows?day=2026-01-05").status_code == 200
+    assert c.get(f"/api/feeds/lse-pre/rows?day=2026-01-05&cursor={token}").status_code == 200
+    assert seen == [None, queries.Cursor(False, key)]
+    for bad in ("3", "x" * 1025, queries.cursor_token(queries.Cursor(False, None))):
+        assert c.get(f"/api/feeds/lse-pre/rows?day=2026-01-05&cursor={bad}").status_code == 422
+    assert len(seen) == 2
 
 
 def test_coverage_is_served_per_feed_and_day(monkeypatch):

@@ -21,6 +21,14 @@ no stable API: a minor version may change any public item, and the entry says ho
 - Rust feed rows can be resolved through `IdentifierResolver`. The PostgreSQL implementation
   records the rule or held model proposal, evidence and alternatives, and queues unresolved
   rows. A separate OpenFIGI adapter supplies names.
+- Breaking: `GET /api/feeds/{feed}/rows` pages by cursor, not by offset: `offset` is gone (and
+  with it the 20,000 cap), and an answer carries `next`, `prev` and `last`, opaque tokens to pass
+  back as `cursor` (no cursor is the first page; `null` where there is no such page). Rows are in
+  order of (time, file, line), and a page is found from its cursor, so a page deep in a day costs
+  what the first does and rows taken in while someone pages neither shift nor repeat the pages
+  ahead. The explorer's rows pager pages by cursor (first, previous, next, last); a shared address
+  holds the cursor with its feed and day. New indexes `quotes_rows` and `trades_rows` serve it; on upgrading they are
+  built once, which reads the rows of every uncompressed chunk.
 
 - Uploads verify on S3-compatible stores that return no SHA-256 on HEAD: the PUT also sends
   `Content-MD5` and `x-amz-meta-sha256`. Without the store's SHA-256, an object is verified by

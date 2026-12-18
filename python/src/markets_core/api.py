@@ -18,9 +18,6 @@ from markets_core.settings import Settings, load_or_exit
 # "HH:MM" UTC, a bound of the window in a day. One Annotated type, so each parameter gets its own
 # Query: FastAPI changes a Query object it is handed, and one shared by two parameters mixes them up.
 HHMM = Annotated[str | None, Query(pattern=r"^([01]\d|2[0-3]):[0-5]\d$|^24:00$")]
-# Rows as published are paged with OFFSET, which gets slower the deeper it goes; the explorer's
-# pager stops at the same place (web/src/lib/api.ts, MAX_ROWS_OFFSET).
-MAX_ROWS_OFFSET = 20_000
 
 
 def create_app(settings: Settings, pool: Any = None) -> FastAPI:
@@ -135,10 +132,16 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
         isin: str | None = None,
         currency: str | None = None,
         limit: Annotated[int, Query(ge=1, le=1000)] = 200,
-        offset: Annotated[int, Query(ge=0, le=MAX_ROWS_OFFSET)] = 0,
+        cursor: Annotated[str | None, Query(max_length=1024)] = None,
     ) -> dict:
+        """One page of rows; `cursor` is a `next`, `prev` or `last` token of an earlier answer,
+        none for the first page."""
+        try:
+            at = None if cursor is None else queries.parse_cursor(cursor)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
         with pool.connection() as conn:
-            return queries.rows(conn, f, *w, isin, limit, offset, currency)
+            return queries.rows(conn, f, *w, isin, limit, at, currency)
 
     @app.get("/api/glossary")
     def glossary() -> dict:

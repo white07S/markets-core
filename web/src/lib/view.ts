@@ -26,14 +26,14 @@ export const shownIndex = (active: number | null, length: number) =>
 export const tickIndices = (length: number) =>
   length === 0 ? [] : [...new Set([0, 1 / 3, 2 / 3, 1].map((part) => Math.round(part * (length - 1))))];
 
+/** Pages a pager offers: enough for `total` rows, and at least one. */
+export const pageCount = (total: number, size: number) => Math.max(1, Math.ceil(total / size));
+
 /**
- * Pages a pager offers: enough for `total` rows, but none whose offset the API would refuse
- * (`maxOffset`, when the endpoint has one).
+ * The rows cursor in an address's `page`: on the rows tab it holds a cursor, not a number. A number
+ * there is from an address made before rows were paged by cursor, and opens the first page.
  */
-export function pageCount(total: number, size: number, maxOffset?: number) {
-  const all = Math.max(1, Math.ceil(total / size));
-  return maxOffset === undefined ? all : Math.min(all, Math.floor(maxOffset / size) + 1);
-}
+export const rowsCursor = (page: string | null) => (page === null || /^\d+$/.test(page) ? null : page);
 
 /**
  * Whether a query's previous result may stand in while the next loads: only when the first `n`

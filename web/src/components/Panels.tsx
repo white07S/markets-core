@@ -2,12 +2,12 @@ import { X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Drawer } from "vaul";
 
-import { MAX_ROWS_OFFSET, useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
+import { useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
 import { bps, compact, count, pct, price } from "../lib/format";
 import { outcome } from "../lib/view";
 import { CandleChart, INTERVALS } from "./CandleChart";
 import { RawTable } from "./Tables";
-import { Empty, Pager, Segmented, Stat } from "./ui";
+import { CursorPager, Empty, Segmented, Stat } from "./ui";
 
 /**
  * A detail opened from a row slides in from the right edge: Vaul, no backdrop,
@@ -70,8 +70,10 @@ export function InstrumentPanel(props: InstrumentProps) {
 
 function InstrumentDetail({ feed, scope, isin, currency, row, interval, onInterval }: InstrumentProps & { isin: string }) {
   const candles = useCandles(scope, isin, currency, interval);
-  const [page, setPage] = useState(0);
-  const rows = useRows(scope, isin, currency, page, 100);
+  // A cursor holds for the rows it came from: another instrument, currency or window starts at its first page.
+  const view = JSON.stringify([scope.feed, scope.day, scope.start, scope.end, isin, currency]);
+  const [at, setAt] = useState<{ view: string; cursor: string | null }>({ view, cursor: null });
+  const rows = useRows(scope, isin, currency, at.view === view ? at.cursor : null, 100);
   const glossary = useGlossary();
   const shownCandles = outcome(candles);
   const shownRows = outcome(rows);
@@ -118,7 +120,7 @@ function InstrumentDetail({ feed, scope, isin, currency, row, interval, onInterv
       ) : shownRows.state === "ready" ? (
         <>
           <RawTable data={shownRows.data} glossary={glossary.data} />
-          <Pager page={page} total={shownRows.data.total} size={100} maxOffset={MAX_ROWS_OFFSET} onPage={setPage} />
+          <CursorPager page={shownRows.data} onCursor={(cursor) => setAt({ view, cursor })} />
         </>
       ) : (
         <Empty>Loading rows…</Empty>

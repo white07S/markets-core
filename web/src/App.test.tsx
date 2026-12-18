@@ -99,14 +99,14 @@ describe("a day taken in after its coverage was read", () => {
 
 describe("paging", () => {
   it.each([
-    ["rows", ["rows", scope, null, null, 200, 101, held], { total: 1, columns: ["old"], rows: [["old result"]] }],
-    ["instruments", ["instruments", scope, "", { sort: "notional", desc: true, page: 101 }, held], { total: 0, items: [] }],
-  ] as const)("shows a failed %s page even with cached data", (tab, queryKey, data) => {
+    ["rows", "c101", ["rows", scope, null, null, 200, "c101", held], { total: 1, columns: ["old"], rows: [["old result"]] }],
+    ["instruments", "101", ["instruments", scope, "", { sort: "notional", desc: true, page: 101 }, held], { total: 0, items: [] }],
+  ] as const)("shows a failed %s page even with cached data", (tab, page, queryKey, data) => {
     const shown = render((c) => {
       const query = c.getQueryCache().build(c, { queryKey });
-      query.setState({ data, dataUpdatedAt: 1, status: "error", error: new Error("422 offset too deep"), errorUpdateCount: 1 });
-    }, `&tab=${tab}&page=101`);
-    expect(shown).toContain(`Could not load ${tab}: 422 offset too deep`);
+      query.setState({ data, dataUpdatedAt: 1, status: "error", error: new Error("422 refused"), errorUpdateCount: 1 });
+    }, `&tab=${tab}&page=${page}`);
+    expect(shown).toContain(`Could not load ${tab}: 422 refused`);
     expect(shown).not.toContain("old result");
   });
 

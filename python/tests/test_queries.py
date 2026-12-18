@@ -6,7 +6,17 @@ import pytest
 
 from markets_core import queries
 from markets_core.feeds import BY_ID
-from markets_core.queries import _cells, _every_minute, coverage_of, window
+from markets_core.queries import (
+    LAST,
+    Cursor,
+    RowKey,
+    _cells,
+    _every_minute,
+    coverage_of,
+    cursor_token,
+    parse_cursor,
+    window,
+)
 
 
 def test_a_window_is_the_whole_day_unless_bounded():
@@ -110,3 +120,42 @@ def test_a_whole_day_sends_every_statement_in_one_pipeline_and_reads_after_it(fe
     assert reads and not any(reads)
     assert set(out) == {"summary", "coverage", "instruments"}
     assert out["instruments"]["sort"] == ("updates" if feed == "lse-pre" else "notional")
+
+
+def test_a_cursor_comes_back_as_it_was_handed_out():
+    key = RowKey(datetime(2026, 1, 5, 10, 0, 1, 123456, tzinfo=UTC), "XLON-pre-2026-01-05T10_00.csv", 2)
+    for c in (Cursor(False, key), Cursor(True, key), LAST):
+        token = cursor_token(c)
+        assert token.isascii() and "=" not in token and "/" not in token and "+" not in token
+        assert parse_cursor(token) == c
+    # The same instant in another zone is the same place.
+    paris = key._replace(at=key.at.astimezone(ZoneInfo("Europe/Paris")))
+    assert parse_cursor(cursor_token(Cursor(False, paris))).key.at == key.at
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json",
+        b"[]",
+        b'{"b":false,"k":null}',  # the first page has no cursor
+        b'{"b":true,"k":null,"x":1}',
+        b'{"b":1,"k":null}',
+        b'{"b":false,"k":["2026-01-05T10:00:00","f",1]}',  # no zone
+        b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f",true]}',
+        b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f",-1]}',
+        b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f",2147483648]}',
+        b'{"b":false,"k":["2026-01-05T10:00:00+00:00","f"]}',
+        b'{"b":false,"k":["yesterday","f",1]}',
+    ],
+)
+def test_anything_but_a_cursor_is_refused(body):
+    from base64 import urlsafe_b64encode
+
+    with pytest.raises(ValueError):
+        parse_cursor(urlsafe_b64encode(body).decode())
+
+
+def test_a_token_that_is_not_base64_is_refused():
+    with pytest.raises(ValueError):
+        parse_cursor("\u00e9")

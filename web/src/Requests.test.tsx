@@ -47,7 +47,7 @@ const INSTRUMENT: TradeRow = {
 const INSTRUMENTS: Page<TradeRow> = { total: 1, items: [INSTRUMENT] };
 const WHOLE_DAY: WholeDay = { summary: SUMMARY, coverage: COVERAGE, instruments: { sort: "notional", desc: true, ...INSTRUMENTS } };
 
-const ROWS: Rows = { total: 450, parts: [{ columns: ["isin", "price"], rows: [[INSTRUMENT.isin, "10"]] }] };
+const ROWS: Rows = { total: 450, parts: [{ columns: ["isin", "price"], rows: [[INSTRUMENT.isin, "10"]] }], next: "page-2", prev: null, last: "end" };
 
 /** An answer that is a server error. */
 const FAILED = Symbol("500");
@@ -66,6 +66,7 @@ const ANSWERS: Record<string, unknown> = {
 
 type Request = {
   path: string;
+  query: URLSearchParams;
   signal: AbortSignal | undefined;
   answered: boolean;
   /** Answers a held request, even one already aborted (the stand-in for a late answer). */
@@ -85,6 +86,7 @@ beforeEach(() => {
     return new Promise<Response>((resolve, reject) => {
       const request: Request = {
         path,
+        query: new URLSearchParams(url.split("?")[1] ?? ""),
         signal,
         answered: false,
         answer: (body) => {
@@ -228,6 +230,7 @@ describe("the rows as published", () => {
     await until(() => expect(container.textContent).toContain("Next"));
     await click("Next");
     await until(() => expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(2));
+    expect(requestsOf("/api/feeds/acme-post/rows")[1].query.get("cursor")).toBe("page-2");
     await pause();
     expect(requestsOf("/api/feeds/acme-post/instruments")).toHaveLength(0);
   });

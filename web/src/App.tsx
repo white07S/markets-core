@@ -6,9 +6,8 @@ import { ActivityChart } from "./components/ActivityChart";
 import { GuidePanel, InstrumentPanel } from "./components/Panels";
 import { SchemeSwitch } from "./components/SchemeSwitch";
 import { InstrumentTable, RawTable, rowKey } from "./components/Tables";
-import { Card, Empty, Pager, Segmented, Stat } from "./components/ui";
+import { Card, CursorPager, Empty, Pager, Segmented, Stat } from "./components/ui";
 import {
-  MAX_ROWS_OFFSET,
   PAGE,
   edition,
   useFeeds,
@@ -27,7 +26,7 @@ import {
   type TradeRow,
 } from "./lib/api";
 import { clock, compact, count } from "./lib/format";
-import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome, sessionSpan, type Outcome } from "./lib/view";
+import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome, rowsCursor, sessionSpan, type Outcome } from "./lib/view";
 
 /** Everything you are looking at lives in the address, so a view can be shared or reloaded. */
 function useView() {
@@ -54,6 +53,8 @@ function useView() {
     sort: params.get("sort") ?? "",
     desc: params.get("desc") !== "0",
     page: Number(params.get("page") ?? 0),
+    // The same `page`, on the rows tab: where the page of rows starts.
+    cursor: rowsCursor(params.get("page")),
     isin: params.get("isin"),
     ccy: params.get("ccy"),
     interval: params.get("iv") ?? "5m",
@@ -351,7 +352,7 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
         {view.tab === "instruments" ? (
           <InstrumentsView feed={feed} scope={scope} view={view} />
         ) : (
-          <RowsView scope={scope} page={view.page} onPage={(p) => view.set({ page: String(p) })} />
+          <RowsView scope={scope} cursor={view.cursor} onCursor={(c) => view.set({ page: c })} />
         )}
       </Card>
     </>
@@ -408,15 +409,15 @@ function InstrumentsView({ feed, scope, view }: { feed: Feed; scope: Scope; view
 }
 
 /** The feed's rows as published, one page; asked for only while this tab is shown. */
-function RowsView({ scope, page, onPage }: { scope: Scope; page: number; onPage: (page: number) => void }) {
-  const rows = outcome(useRows(scope, null, null, page));
+function RowsView({ scope, cursor, onCursor }: { scope: Scope; cursor: string | null; onCursor: (cursor: string | null) => void }) {
+  const rows = outcome(useRows(scope, null, null, cursor));
   const glossary = useGlossary();
   if (rows.state === "error") return <Empty>Could not load rows: {rows.message}</Empty>;
   if (rows.state === "loading") return <Empty>Loading rows…</Empty>;
   return (
     <>
       <RawTable data={rows.data} glossary={glossary.data} />
-      <Pager page={page} total={rows.data.total} size={200} maxOffset={MAX_ROWS_OFFSET} onPage={onPage} />
+      <CursorPager page={rows.data} onCursor={onCursor} />
     </>
   );
 }

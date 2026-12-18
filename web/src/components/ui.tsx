@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 
+import type { Rows } from "../lib/api";
 import { pageCount } from "../lib/view";
 
 /** Small shared pieces, styled only through the theme's variables (src/theme/default.css). */
@@ -50,28 +51,14 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="flex min-h-[160px] items-center justify-center px-6 text-center text-xs text-muted">{children}</div>;
 }
 
-/** Previous and next through `total` rows; with `maxOffset`, no further than the API pages. */
-export function Pager({
-  page,
-  total,
-  size,
-  onPage,
-  maxOffset,
-}: {
-  page: number;
-  total: number;
-  size: number;
-  onPage: (page: number) => void;
-  maxOffset?: number;
-}) {
-  const pages = pageCount(total, size, maxOffset);
-  const capped = pages * size < total;
+/** Previous and next through `total` rows. */
+export function Pager({ page, total, size, onPage }: { page: number; total: number; size: number; onPage: (page: number) => void }) {
+  const pages = pageCount(total, size);
   return (
     <div className="flex items-center justify-between gap-4 border-t border-rule px-(--page-pad) py-3 text-xs text-muted">
       <span className="font-mono tabular-nums">
         {total === 0 ? "0" : `${(page * size + 1).toLocaleString("en-GB")}–${Math.min(total, (page + 1) * size).toLocaleString("en-GB")}`} of{" "}
         {total.toLocaleString("en-GB")}
-        {capped && <span className="font-sans"> · the first {(pages * size).toLocaleString("en-GB")} can be paged; narrow the window for more</span>}
       </span>
       <div className="flex gap-2">
         <button type="button" disabled={page === 0} onClick={() => onPage(page - 1)} className={pagerButton}>
@@ -79,6 +66,32 @@ export function Pager({
         </button>
         <button type="button" disabled={page + 1 >= pages} onClick={() => onPage(page + 1)} className={pagerButton}>
           Next
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * First, previous, next and last through rows paged by cursor (the API's `prev`, `next` and `last`).
+ * A page found by cursor has no number, so this shows the total only.
+ */
+export function CursorPager({ page, onCursor }: { page: Rows; onCursor: (cursor: string | null) => void }) {
+  return (
+    <div className="flex items-center justify-between gap-4 border-t border-rule px-(--page-pad) py-3 text-xs text-muted">
+      <span className="font-mono tabular-nums">{page.total.toLocaleString("en-GB")} in the window</span>
+      <div className="flex gap-2">
+        <button type="button" disabled={page.prev === null} onClick={() => onCursor(null)} className={pagerButton}>
+          First
+        </button>
+        <button type="button" disabled={page.prev === null} onClick={() => onCursor(page.prev)} className={pagerButton}>
+          Previous
+        </button>
+        <button type="button" disabled={page.next === null} onClick={() => onCursor(page.next)} className={pagerButton}>
+          Next
+        </button>
+        <button type="button" disabled={page.next === null} onClick={() => onCursor(page.last)} className={pagerButton}>
+          Last
         </button>
       </div>
     </div>

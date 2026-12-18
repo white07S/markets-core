@@ -183,6 +183,12 @@ $$;
 -- already segmented by feed and ISIN).
 CREATE INDEX IF NOT EXISTS quotes_instrument ON quotes (feed, isin, ts);
 CREATE INDEX IF NOT EXISTS trades_instrument ON trades (feed, isin, published);
+-- A feed's rows in the order the explorer pages them (queries.rows): a page is found from its
+-- cursor, (time, file, line), without reading the rows before it. One instrument's rows page
+-- through the index above, which serves the time and leaves only rows of the same instant to sort.
+-- Built once on upgrading, which reads every row of the uncompressed chunks.
+CREATE INDEX IF NOT EXISTS quotes_rows ON quotes (feed, ts, file, line);
+CREATE INDEX IF NOT EXISTS trades_rows ON trades (feed, published, file, line);
 
 ALTER TABLE quotes SET (timescaledb.enable_columnstore, timescaledb.segmentby = 'feed, isin', timescaledb.orderby = 'ts, line');
 ALTER TABLE trades SET (timescaledb.enable_columnstore, timescaledb.segmentby = 'feed, isin', timescaledb.orderby = 'published, line');

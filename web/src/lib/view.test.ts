@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { chartDomain, coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, tickIndices, windowEnd } from "./view";
+import { chartDomain, coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, rowsCursor, sameView, sessionSpan, shownIndex, tickIndices, windowEnd } from "./view";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -24,13 +24,17 @@ describe("shownIndex", () => {
 });
 
 describe("pageCount", () => {
-  it("offers no page past the offset the API accepts", () => {
-    // 50,000 rows by 200: the API takes offsets up to 20,000, so pages 0 to 100.
-    expect(pageCount(50_000, 200, 20_000)).toBe(101);
-  });
-  it("offers every page when there is no limit, and one page when there is nothing", () => {
+  it("offers enough pages for the total, and at least one", () => {
     expect(pageCount(250, 100)).toBe(3);
     expect(pageCount(0, 100)).toBe(1);
+  });
+});
+
+describe("rowsCursor", () => {
+  it("opens the first page for no cursor and for a page number from an older address", () => {
+    expect(rowsCursor(null)).toBeNull();
+    expect(rowsCursor("3")).toBeNull();
+    expect(rowsCursor("eyJiIjpmYWxzZX0")).toBe("eyJiIjpmYWxzZX0");
   });
 });
 

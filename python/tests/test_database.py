@@ -201,7 +201,7 @@ def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn, stor
         {"GBP": 10 * 100 + 12 * 50 + 99.5 / 100 * 2000, "EUR": 11 * 30}
     )
 
-    page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10, 0)
+    page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10)
     [part] = page["parts"]
     assert page["total"] == 2 and len(part["rows"]) == 2 and part["rows"][0][-1] == "ZZ0000000001"
     assert part["columns"][0] == "distributionTime"
@@ -275,7 +275,7 @@ def test_a_trade_published_after_midnight_is_listed_on_its_own_day(conn, store):
 
     drop_before(conn, "trades", "2026-01-06")
     assert listed(conn) == {"lse-post": [(date(2026, 1, 6), 1, 1)]}
-    rows = queries.rows(conn, post, *queries.window(date(2026, 1, 6), None, None), None, 10, 0)
+    rows = queries.rows(conn, post, *queries.window(date(2026, 1, 6), None, None), None, 10)
     assert [len(part["rows"]) for part in rows["parts"]] == [1]
 
 
@@ -355,7 +355,7 @@ def test_raw_rows_are_shown_under_the_header_of_their_own_file(conn, store):
     store(conn, pre, "XLON-pre-2026-01-05T10_01.csv", "\n".join([moved, *later]) + "\n")
     refresh(conn)
 
-    page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10, 0)
+    page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10)
     assert page["total"] == 4
     first, second = page["parts"]
     assert first["columns"] == header.split(";") and len(first["rows"]) == 2
@@ -371,6 +371,133 @@ def test_raw_rows_are_shown_under_the_header_of_their_own_file(conn, store):
             "x",
             "3",
         )
+
+
+PRE_HEADER = PRE.splitlines()[0]
+
+
+def pre_minute(minute: int, lines: list[tuple[str, str]]) -> tuple[str, str]:
+    """A quotes file for 10:MM on 2026-01-05 with one line per (time "HH:MM:SS.ffffff", id): the id
+    is the line's instrumentId, which these tests use to tell lines apart."""
+    body = [
+        f"2026-01-05T{at}000Z;{line_id};5;0;100.00;0;500;0;100.50;0;400;3;ZZ{int(line_id) % 97:010d}"
+        for at, line_id in lines
+    ]
+    return f"XLON-pre-2026-01-05T10_{minute:02d}.csv", "\n".join([PRE_HEADER, *body]) + "\n"
+
+
+def page_ids(page: dict) -> list[str]:
+    return [r[1] for part in page["parts"] for r in part["rows"]]
+
+
+def walk(conn, feed, cursor, between=lambda: None, isin=None, limit=4) -> list[str]:
+    """Every page from `cursor` onward in its direction, calling `between` between pages; the
+    ids in the order shown, oldest first."""
+    pages, backward = [], cursor is not None and cursor.before
+    while True:
+        page = queries.rows(conn, feed, *WHOLE, isin, limit, cursor)
+        pages.append(page_ids(page))
+        token = page["prev"] if backward else page["next"]
+        if token is None:
+            break
+        between()
+        cursor = queries.parse_cursor(token)
+    return [i for p in (reversed(pages) if backward else pages) for i in p]
+
+
+def arrivals(conn, store, feed, minutes: list[int]):
+    """Called between pages: each call takes in the file of the next of `minutes`, with lines
+    before, at and after the place paging has reached."""
+    todo = iter(minutes)
+
+    def arrive() -> None:
+        minute = next(todo, None)
+        if minute is not None:
+            at = [f"10:{m:02d}:{s:02d}.000001" for m in (0, minute, 8) for s in (10, 30)]
+            store(conn, feed, *pre_minute(minute, [(t, str(10_000 * minute + i)) for i, t in enumerate(at)]))
+
+    return arrive
+
+
+def test_rows_page_by_cursor_without_duplicates_or_gaps_while_rows_arrive(conn, store):
+    pre = BY_ID["lse-pre"]
+    # Lines of one instant in several files and in one file, so the file and the line break ties.
+    for minute, first in ((0, 100), (2, 200), (4, 400)):
+        lines = [(f"10:{minute:02d}:{s:02d}.000001", str(first + s)) for s in range(0, 50, 5)]
+        lines.append(("10:00:30.000001", str(first + 99)))
+        store(conn, pre, *pre_minute(minute, lines))
+    held = {r["id"] for r in conn.execute("SELECT split_part(raw, ';', 2) AS id FROM quotes")}
+
+    def in_order() -> list[str]:
+        return [
+            r["id"]
+            for r in conn.execute("SELECT split_part(raw, ';', 2) AS id FROM quotes ORDER BY ts, file, line")
+        ]
+
+    for direction in (None, queries.LAST):
+        minutes = [1, 3, 5, 6, 7, 8] if direction is None else [9, 11, 13, 15, 17, 19]
+        seen = walk(conn, pre, direction, arrivals(conn, store, pre, minutes))
+        order = in_order()
+        assert len(seen) == len(set(seen)), "a row was shown twice"
+        assert seen == sorted(seen, key=order.index), "pages are out of order"
+        assert held <= set(seen), "a row held before paging began was skipped"
+        held = set(order)
+
+    # Pages either side of one reached by `next` lead back to where they came from.
+    first = queries.rows(conn, pre, *WHOLE, None, 5)
+    second = queries.rows(conn, pre, *WHOLE, None, 5, queries.parse_cursor(first["next"]))
+    back = queries.rows(conn, pre, *WHOLE, None, 5, queries.parse_cursor(second["prev"]))
+    assert page_ids(back) == page_ids(first) and back["prev"] is None and first["prev"] is None
+    last = queries.rows(conn, pre, *WHOLE, None, 5, queries.parse_cursor(first["last"]))
+    assert page_ids(last) == in_order()[-5:] and last["next"] is None and last["prev"] is not None
+
+
+def test_one_instruments_rows_page_by_cursor(conn, store):
+    pre = BY_ID["lse-pre"]
+    store(conn, pre, *pre_minute(0, [(f"10:00:{s:02d}.000001", str(97 + s)) for s in range(20)]))
+    store(conn, pre, *pre_minute(1, [(f"10:00:{s:02d}.000001", str(194 + s)) for s in range(20)]))
+    isin = "ZZ0000000000"  # the ids 97 and 194
+    whole = walk(conn, pre, None, isin=isin, limit=1)
+    assert whole == ["97", "194"]
+    assert walk(conn, pre, queries.LAST, isin=isin, limit=1) == whole
+
+
+def plan_of(conn, feed, isin, cursor, limit=200) -> list[dict]:
+    sql, p = queries._rows_sql(feed, *WHOLE, isin, None, cursor, limit)
+    [[plan]] = conn.execute("EXPLAIN (FORMAT JSON) " + sql, p, prepare=False).fetchone().values()
+    nodes, todo = [], [plan["Plan"]]
+    while todo:
+        n = todo.pop()
+        nodes.append(n)
+        todo.extend(n.get("Plans", []))
+    return nodes
+
+
+def test_a_deep_page_is_read_from_the_index_not_by_counting_rows(conn, store):
+    """The feed paged is one of several in the chunk, as when several venues are collected; the
+    feed's rows from the cursor on come straight from quotes_rows. The columnstore policy is
+    held off: it would compress this past day's chunk under the test."""
+    quiet(conn)
+    for feed, n in (("lse-pre", 300), ("trq-uk-pre", 4_000)):
+        for minute in range(10):
+            lines = [
+                (f"10:{minute:02d}:{i * 60 // n:02d}.{i:06d}", str(10_000 * minute + i)) for i in range(n)
+            ]
+            store(conn, BY_ID[feed], *pre_minute(minute, lines))
+    conn.execute("ANALYZE quotes")
+    pre = BY_ID["lse-pre"]
+    deep = queries.RowKey(datetime(2026, 1, 5, 10, 8, 30, tzinfo=UTC), "XLON-pre-2026-01-05T10_08.csv", 150)
+    for cursor in (None, queries.Cursor(False, deep), queries.Cursor(True, deep), queries.LAST):
+        nodes = plan_of(conn, pre, None, cursor)
+        chunks = [n for n in nodes if n.get("Relation Name", "").startswith("_hyper_")]
+        assert chunks and all(n.get("Index Name", "").endswith("_quotes_rows") for n in chunks), (
+            cursor,
+            chunks,
+        )
+        assert not [n for n in nodes if "Sort" in n["Node Type"] and n.get("Plan Rows", 0) > 201], cursor
+    for cursor in (None, queries.Cursor(False, deep)):
+        nodes = plan_of(conn, pre, "ZZ0000000005", cursor)
+        assert "Seq Scan" not in {n["Node Type"] for n in nodes}
 
 
 def test_upgrade_preserves_existing_names_and_retry_dates(bare):
@@ -501,7 +628,7 @@ def test_an_instrument_in_two_currencies_is_two_rows_never_one_sum(conn, store):
     bars = queries.candles(conn, post, "ZZ0000000001", "EUR", *WHOLE, "5m")
     assert [(b["open"], b["close"]) for b in bars] == [(11, 11)]
 
-    assert queries.rows(conn, post, *WHOLE, "ZZ0000000001", 10, 0, "EUR")["total"] == 1
+    assert queries.rows(conn, post, *WHOLE, "ZZ0000000001", 10, None, "EUR")["total"] == 1
 
 
 def test_problems_and_estimated_publication_times_are_kept(conn, store):

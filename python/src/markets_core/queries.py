@@ -13,6 +13,8 @@ after (the private `_summary`, `_coverage` and `_instruments` return the reading
 `day` can send all of them in one pipeline.
 """
 
+import json
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
@@ -327,6 +329,96 @@ def candles(
     ).fetchall()
 
 
+class RowKey(NamedTuple):
+    """A row's place in the order rows are shown in: its time, then its file and line. Unique per
+    feed, since a file's rows are taken in once (ingest.store)."""
+
+    at: datetime
+    file: str
+    line: int
+
+
+class Cursor(NamedTuple):
+    """Where a page of rows starts: just after `key`, or (`before`) ends just before it. Before
+    with no key is the last page; the first page has no cursor."""
+
+    before: bool
+    key: RowKey | None
+
+
+LAST = Cursor(before=True, key=None)
+_LINE_MAX = 2**31 - 1  # the column is an integer
+
+
+def cursor_token(c: Cursor) -> str:
+    """A cursor as the API hands it out: opaque, URL-safe, without padding."""
+    key = None if c.key is None else [c.key.at.isoformat(), c.key.file, c.key.line]
+    body = json.dumps({"b": c.before, "k": key}, separators=(",", ":")).encode()
+    return urlsafe_b64encode(body).rstrip(b"=").decode()
+
+
+def parse_cursor(token: str) -> Cursor:
+    """A token from cursor_token. Raises ValueError for anything else: it is read from a URL."""
+    try:
+        body = json.loads(urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+    except ValueError:
+        raise ValueError("not a rows cursor") from None
+    if not isinstance(body, dict) or body.keys() != {"b", "k"} or not isinstance(body["b"], bool):
+        raise ValueError("not a rows cursor")
+    before, key = body["b"], body["k"]
+    if key is None:
+        if not before:
+            raise ValueError("not a rows cursor")
+        return LAST
+    if not (
+        isinstance(key, list)
+        and len(key) == 3
+        and isinstance(key[0], str)
+        and isinstance(key[1], str)
+        and type(key[2]) is int
+        and 0 <= key[2] <= _LINE_MAX
+    ):
+        raise ValueError("not a rows cursor")
+    at = datetime.fromisoformat(key[0])
+    if at.tzinfo is None:
+        raise ValueError("not a rows cursor")
+    return Cursor(before, RowKey(at, key[1], key[2]))
+
+
+def _rows_sql(
+    feed: Feed,
+    start: datetime,
+    end: datetime,
+    isin: str | None,
+    currency: str | None,
+    cursor: Cursor | None,
+    limit: int,
+) -> tuple[str, list]:
+    """One page of rows, and one more to tell whether there are further rows in its direction.
+    Read in the index order (time, file, line): a page deep in the day costs what the first does.
+    The page comes back in ascending order either way."""
+    table, at = ("quotes", "ts") if feed.kind == "pre" else ("trades", "published")
+    by_currency = currency is not None and feed.kind == "post"
+    where = (
+        f"feed = %s AND {at} >= %s AND {at} < %s"
+        + (" AND isin = %s" if isin else "")
+        + (" AND coalesce(currency, '') = %s" if by_currency else "")
+    )
+    p: list = [feed.id, start, end] + ([isin] if isin else []) + ([currency] if by_currency else [])
+    before = cursor is not None and cursor.before
+    if cursor is not None and cursor.key is not None:
+        where += f" AND ({at}, file, line) {'<' if before else '>'} (%s::timestamptz, %s::text, %s::integer)"
+        p += list(cursor.key)
+    order = f"{at} DESC, file DESC, line DESC" if before else f"{at}, file, line"
+    # Every row's file is in `files`: both are written in one transaction (ingest.store).
+    sql = f"""SELECT x.at, x.file, x.line, x.raw, f.header
+            FROM (SELECT raw, file, {at} AS at, line FROM {table} WHERE {where}
+                  ORDER BY {order} LIMIT %s) x
+            JOIN files f ON f.feed = %s AND f.name = x.file
+            ORDER BY x.at, x.file, x.line"""
+    return sql, p + [limit + 1, feed.id]
+
+
 def rows(
     conn: psycopg.Connection,
     feed: Feed,
@@ -334,40 +426,74 @@ def rows(
     end: datetime,
     isin: str | None,
     limit: int,
-    offset: int,
+    cursor: Cursor | None = None,
     currency: str | None = None,
 ):
-    """The lines as published, in order, with the total from the aggregates; for trades,
+    """The lines as published, one page in order, with the total from the aggregates; for trades,
     optionally only those in one currency. Each line is read with the header of the file it came
-    from: `parts` are runs of consecutive lines whose files share a header, each with its columns."""
-    table, at, view, n = (
-        ("quotes", "ts", "quotes_1m", "updates")
-        if feed.kind == "pre"
-        else ("trades", "published", "trades_1m", "trades")
-    )
+    from: `parts` are runs of consecutive lines whose files share a header, each with its columns.
+
+    Pages are found by the cursor, not by counting rows: rows taken in while someone pages do not
+    move the rows of the pages they have not seen yet, nor show any row twice. `next` and `prev`
+    are the tokens of the pages either side (None at either end), `last` that of the last page."""
+    view, n = ("quotes_1m", "updates") if feed.kind == "pre" else ("trades_1m", "trades")
     by_currency = currency is not None and feed.kind == "post"
-    more = (" AND isin = %s" if isin else "") + (" AND coalesce(currency, '') = %s" if by_currency else "")
-    where = f"feed = %s AND {at} >= %s AND {at} < %s" + more
-    p = [feed.id, start, end] + ([isin] if isin else []) + ([currency] if by_currency else [])
-    vwhere = "feed = %s AND bucket >= %s AND bucket < %s" + more
+    vwhere = (
+        "feed = %s AND bucket >= %s AND bucket < %s"
+        + (" AND isin = %s" if isin else "")
+        + (" AND coalesce(currency, '') = %s" if by_currency else "")
+    )
+    vp = [feed.id, start, end] + ([isin] if isin else []) + ([currency] if by_currency else [])
     total = conn.execute(
-        f"SELECT coalesce(sum({n}), 0)::bigint AS n FROM {view} WHERE {vwhere}", p
+        f"SELECT coalesce(sum({n}), 0)::bigint AS n FROM {view} WHERE {vwhere}", vp
     ).fetchone()["n"]
-    # Every row's file is in `files`: both are written in one transaction (ingest.store).
-    lines = conn.execute(
-        f"""SELECT x.raw, f.header
-            FROM (SELECT raw, file, {at} AS at, line FROM {table} WHERE {where}
-                  ORDER BY {at}, file, line LIMIT %s OFFSET %s) x
-            JOIN files f ON f.feed = %s AND f.name = x.file
-            ORDER BY x.at, x.file, x.line""",
-        p + [limit, offset, feed.id],
-    ).fetchall()
+
+    sql, p = _rows_sql(feed, start, end, isin, currency, cursor, limit)
+    lines = conn.execute(sql, p).fetchall()
+    before = cursor is not None and cursor.before
+    further = len(lines) > limit
+    if further:
+        # The extra row is the one furthest along in the direction read.
+        lines = lines[1:] if before else lines[:-1]
+    first = last = None
+    if lines:
+        first = RowKey(lines[0]["at"], lines[0]["file"], lines[0]["line"])
+        last = RowKey(lines[-1]["at"], lines[-1]["file"], lines[-1]["line"])
+    # Towards the side the page was not read: rows there are likely when the cursor had a key, but
+    # may have been dropped since (retention), so ask rather than assume.
+    if before:
+        has_prev = further
+        has_next = (
+            cursor.key is not None
+            and last is not None
+            and _any(conn, feed, start, end, isin, currency, Cursor(False, last))
+        )
+    else:
+        has_next = further
+        has_prev = (
+            cursor is not None
+            and first is not None
+            and _any(conn, feed, start, end, isin, currency, Cursor(True, first))
+        )
+
     parts: list[dict] = []
     for r in lines:
         if not parts or parts[-1]["columns"] != r["header"]:
             parts.append({"columns": r["header"], "rows": []})
         parts[-1]["rows"].append(_cells(r["raw"], len(r["header"])))
-    return {"total": total, "parts": parts}
+    return {
+        "total": total,
+        "parts": parts,
+        "next": cursor_token(Cursor(False, last)) if has_next else None,
+        "prev": cursor_token(Cursor(True, first)) if has_prev else None,
+        "last": cursor_token(LAST),
+    }
+
+
+def _any(conn, feed, start, end, isin, currency, cursor: Cursor) -> bool:
+    """Whether the window holds a row past `cursor` in its direction."""
+    sql, p = _rows_sql(feed, start, end, isin, currency, cursor, 0)
+    return conn.execute(sql, p).fetchone() is not None
 
 
 def _every_minute(counts: list[dict]) -> list[dict]:
