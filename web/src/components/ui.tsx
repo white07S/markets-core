@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
 
+import { pageCount } from "../lib/view";
+
 /** Small shared pieces, styled only through the theme's variables (src/theme/default.css). */
 
 export function Stat({ label, value, sub }: { label: string; value: ReactNode; sub?: ReactNode }) {
@@ -48,13 +50,28 @@ export function Empty({ children }: { children: ReactNode }) {
   return <div className="flex min-h-[160px] items-center justify-center px-6 text-center text-xs text-muted">{children}</div>;
 }
 
-export function Pager({ page, total, size, onPage }: { page: number; total: number; size: number; onPage: (page: number) => void }) {
-  const pages = Math.max(1, Math.ceil(total / size));
+/** Previous and next through `total` rows; with `maxOffset`, no further than the API pages. */
+export function Pager({
+  page,
+  total,
+  size,
+  onPage,
+  maxOffset,
+}: {
+  page: number;
+  total: number;
+  size: number;
+  onPage: (page: number) => void;
+  maxOffset?: number;
+}) {
+  const pages = pageCount(total, size, maxOffset);
+  const capped = pages * size < total;
   return (
     <div className="flex items-center justify-between gap-4 border-t border-rule px-(--page-pad) py-3 text-xs text-muted">
       <span className="font-mono tabular-nums">
         {total === 0 ? "0" : `${(page * size + 1).toLocaleString("en-GB")}–${Math.min(total, (page + 1) * size).toLocaleString("en-GB")}`} of{" "}
         {total.toLocaleString("en-GB")}
+        {capped && <span className="font-sans"> · the first {(pages * size).toLocaleString("en-GB")} can be paged; narrow the window for more</span>}
       </span>
       <div className="flex gap-2">
         <button type="button" disabled={page === 0} onClick={() => onPage(page - 1)} className={pagerButton}>

@@ -17,6 +17,9 @@ function Instrument({ r }: { r: QuoteRow | TradeRow }) {
 }
 import { bps, clock, compact, count, pct, price } from "../lib/format";
 
+/** A row of the instrument table: an instrument, and for trades one currency of it. */
+export const rowKey = (r: QuoteRow | TradeRow) => ("currency" in r ? `${r.isin}|${r.currency ?? ""}` : r.isin);
+
 type Column<T> = { key: string; label: string; align?: "right"; sortable?: boolean; cell: (row: T) => ReactNode; title?: string };
 
 const QUOTES: Column<QuoteRow>[] = [
@@ -75,7 +78,7 @@ export function InstrumentTable({
   sort: string;
   desc: boolean;
   onSort: (key: string) => void;
-  onOpen: (isin: string) => void;
+  onOpen: (isin: string, currency: string | null) => void;
   selected: string | null;
 }) {
   const columns = (kind === "pre" ? QUOTES : TRADES) as Column<QuoteRow | TradeRow>[];
@@ -106,9 +109,9 @@ export function InstrumentTable({
         <tbody>
           {items.map((row) => (
             <tr
-              key={row.isin}
-              onClick={() => onOpen(row.isin)}
-              aria-selected={selected === row.isin}
+              key={rowKey(row)}
+              onClick={() => onOpen(row.isin, "currency" in row ? (row.currency ?? "") : null)}
+              aria-selected={selected === rowKey(row)}
               className="cursor-pointer transition-colors duration-100 hover:bg-subtle aria-selected:bg-subtle"
             >
               {columns.map((c) => (
