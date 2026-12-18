@@ -43,18 +43,18 @@ BEGIN;
 
 -- Sources --------------------------------------------------------------------------------------
 
-INSERT INTO ref.source (source, name, url) VALUES
-    ('iso10383',  'ISO 10383 Market Identifier Codes', 'https://www.iso20022.org/market-identifier-codes'),
-    ('gleif',     'GLEIF Golden Copy',                 'https://www.gleif.org/en/lei-data/gleif-golden-copy/download-the-golden-copy/'),
-    ('sec-edgar', 'SEC EDGAR submissions',             'https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data'),
-    ('nna',       'A national numbering agency (ISIN allocation)', 'https://anna-web.org/'),
-    ('openfigi',  'OpenFIGI mapping API',              'https://www.openfigi.com/api'),
-    ('venue-a',   'Example Exchange A reference data', 'https://venue-a.example.com/reference'),
-    ('venue-b',   'Example Exchange B reference data and notices', 'https://venue-b.example.com/reference'),
-    ('issuer-docs', 'Offering documents published by issuers', NULL),
-    ('feed.venue-a-trades', 'Post-trade feed of venue A', NULL),
-    ('feed.venue-b-trades', 'Post-trade feed of venue B', NULL),
-    ('feed.apa-trades',     'Post-trade feed of an approved publication arrangement', NULL);
+INSERT INTO ref.source (source, kind, name, url) VALUES
+    ('iso10383',  'registry', 'ISO 10383 Market Identifier Codes', 'https://www.iso20022.org/market-identifier-codes'),
+    ('gleif',     'registry', 'GLEIF Golden Copy',                 'https://www.gleif.org/en/lei-data/gleif-golden-copy/download-the-golden-copy/'),
+    ('sec-edgar', 'registry', 'SEC EDGAR submissions',             'https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data'),
+    ('nna',       'registry', 'A national numbering agency (ISIN allocation)', 'https://anna-web.org/'),
+    ('openfigi',  'vendor',   'OpenFIGI mapping API',              'https://www.openfigi.com/api'),
+    ('venue-a',   'venue',    'Example Exchange A reference data', 'https://venue-a.example.com/reference'),
+    ('venue-b',   'venue',    'Example Exchange B reference data and notices', 'https://venue-b.example.com/reference'),
+    ('issuer-docs', 'issuer', 'Offering documents published by issuers', NULL),
+    ('feed.venue-a-trades', 'feed', 'Post-trade feed of venue A', NULL),
+    ('feed.venue-b-trades', 'feed', 'Post-trade feed of venue B', NULL),
+    ('feed.apa-trades',     'feed', 'Post-trade feed of an approved publication arrangement', NULL);
 
 -- Source records: what was retrieved, and when ------------------------------------------------
 
@@ -219,6 +219,13 @@ INSERT INTO ref.resolution_evidence (resolution_id, source_record_id, role) VALU
     (77, 1085, 'input'), (77, 1063, 'support'), (78, 1085, 'input'), (78, 1064, 'support'),
     (79, 1068, 'input'),
     (27, 1034, 'input'), (27, 1015, 'support'), (28, 1034, 'input'), (28, 1015, 'support');
+
+-- What each series decision derives from: the ISIN's assignment, the listing and its periods,
+-- and the feed convention it applies. None of these is a model's, so all publish as rules.
+INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES
+    (71, 31), (71, 51), (72, 31), (72, 52), (73, 31),
+    (76, 35), (76, 56), (76, 79),
+    (77, 32), (77, 53), (78, 32), (78, 53), (78, 54);
 
 INSERT INTO ref.resolution_alternative (resolution_id, ordinal, candidate_kind, candidate_id, score, rejected_because) VALUES
     (22, 1, 'legal_entity', 111, 0.410, 'Aldermoor Capital Ltd: English company, no former name matching the filer''s'),

@@ -106,11 +106,17 @@ Conventions used by every table:
 - `known tstzrange`: when this database held the belief, `[decided_at, superseded)`, where
   `decided_at` is the cited decision's, start included. Left out on insert, it is set to
   `[decided_at, )` (the decision must be visible to the insert); given, it must start there. An
-  unbounded or excluded start is refused. A closed range ends at the `decided_at` of a decision
-  that supersedes the row's own: nothing stops being believed without a decision that says so.
-- Every rule below is checked when the transaction commits, on the rows as they then stand, so
-  rows may be written in any order: in several statements, in one multi-row insert, or in a
-  data-modifying CTE ([section 7](#7-the-resolution-record)).
+  unbounded or excluded start is refused, and so is an included end. A closed range ends at the
+  `decided_at` of a decision that supersedes the row's own: nothing stops being believed without
+  a decision that says so.
+- The guards below are checked when the transaction commits, on the rows as they then stand,
+  whether they were written in several statements, in one multi-row insert or in a
+  data-modifying CTE ([section 7](#7-the-resolution-record)). Foreign keys and the "one at a
+  time" constraints are still checked per statement: a row comes after the rows it references
+  (a decision before its facts), and a closing before the row that replaces it.
+- Writers use READ COMMITTED (the default) or SERIALIZABLE. REPEATABLE READ is refused (RD009):
+  a check that waited for a concurrent writer would still read its old snapshot
+  ([section 7](#7-the-resolution-record), "Concurrent writers").
 - `resolution_id` and `outcome`: the decision that justifies the row. `outcome` is always
   `linked`. The foreign key on `(resolution_id, outcome)` means a row can cite only a decision
   that linked, never one that was held or rejected.
@@ -124,6 +130,7 @@ Conventions used by every table:
 | Column | Type | Null | Meaning |
 |---|---|---|---|
 | `source` | text | no | key; lower case, `[a-z0-9_.-]` |
+| `kind` | text | no | `registry` (GLEIF, EDGAR, the MIC list, a numbering agency), `venue` (its reference data and notices), `specification` (a feed's published documentation), `vendor`, `issuer`, or `feed` (a feed's rows) |
 | `name` | text | no | what it is |
 | `url` | text | yes | where it is documented |
 
@@ -266,7 +273,9 @@ one listed line. A foreign key makes the listing a listing of that same instrume
 time per `series_id`. A series with no link is unresolved. Every link must agree with the
 series' key, as known when the link is decided, over its whole `valid` range:
 
-- the instrument holds the series' ISIN;
+- the instrument holds the series' ISIN over the link's whole range, at every moment of belief:
+  correcting an ISIN's assignment (moving it to another instrument, narrowing it) must re-decide
+  the links over it in the same transaction;
 - an off-venue MIC (`XOFF`, `XXXX`) has no listing; any other MIC has one;
 - the listing is on the series' MIC, or on a segment that sat under that operating MIC on
   every day of the link's range;
@@ -275,7 +284,10 @@ series' key, as known when the link is decided, over its whole `valid` range:
   correction of the period must re-decide the links over it in the same transaction;
 - a currency that differs from the line's, or a notation that does not fit the instrument's
   class (`notation_class`), is accepted only from a rule, and only under a recorded
-  `feed_convention` that says what the feed's value means ([section 8](#8-from-a-feed-row-to-a-listing-and-a-series)).
+  `feed_convention` that says what the feed's value means ([section 8](#8-from-a-feed-row-to-a-listing-and-a-series));
+- the link's decision names, as its basis, the decisions of every fact the link relies on: the
+  ISIN's assignments, the listing, its periods, and the convention it applies (RD008). That is
+  what makes a link derived from a model's decision visible as one.
 
 **`notation_class`**: which price notations fit which instrument class: `MONE` for share
 classes, fund units and debt; `PERC`, `YIEL` and `BAPO` for debt.
@@ -284,16 +296,19 @@ classes, fund units and debt; `PERC`, `YIEL` and `BAPO` for debt.
 a dated fact with its own decision and evidence (a venue's notice, a feed's specification).
 `field = 'currency'`: the feed reports `reported` for lines quoted in `means` (`GBP` for `GBX`).
 `field = 'notation'`: the feed reports notation `reported` for instruments of class `means`.
-One at a time per `(feed, field, reported)`.
+One at a time per `(feed, field, reported)`. A convention is never decided by a model, nor by a
+decision derived from one, and its decision cites a `venue` or `specification` record (RD005): a
+feed's own rows, or a guess from its prices, do not establish what its fields mean.
 
 ### As-of functions
 
 | Function | Returns |
 |---|---|
 | `ref.identifier_holder(scheme, value, on_date, known_at [, scope])` | who held the identifier |
-| `ref.listings_as_of(on_date, known_at)` | each admitted listing with instrument, ISIN, name, MIC, operating MIC, currency, ticker |
-| `ref.series_as_of(on_date, known_at)` | each linked series with its instrument, listing and deciding method |
-| `ref.why(resolution_id)` | one decision with its evidence and rejected alternatives, as JSON |
+| `ref.listings_as_of(on_date, known_at)` | each admitted listing with instrument, ISIN, name, MIC, operating MIC (an operating venue's own; a segment's from its details, NULL when none is known that day), currency, ticker |
+| `ref.series_as_of(on_date, known_at)` | each linked series with its instrument, listing and the deciding method as published |
+| `ref.why(resolution_id)` | one decision with its evidence, basis and rejected alternatives, as JSON; `method` is the published method |
+| `ref.published_method(resolution_id)` | `model` when the decision, or any decision in its basis (transitively), was a model's; otherwise its own method |
 
 ## 4. Identifiers at their own level
 
@@ -428,6 +443,12 @@ none was retrieved after the decision was made.
 score where there was one, and `rejected_because`. Required in practice whenever there was more
 than one candidate.
 
+**Basis** (`resolution_basis`): the decisions whose facts this decision relied on, written in the
+same transaction and decided no later. A decision derived, directly or through other decisions,
+from a model's is **published as a model's**: `ref.published_method` gives `model`, and
+`ref.series_as_of` and `ref.why` report that, with the recorded method and the model decisions
+it derives from beside it in `why`. A rule fed by a model is never reported as a rule.
+
 The rules every resolver follows. The database enforces each one marked *(enforced)*; the
 error codes are listed at the top of `sql/reference_data.sql`. Two triggers run before an
 insert, and only set values: a decision's `recorded_at` (the clock time it was written, so a
@@ -462,7 +483,8 @@ not on what a row could see when it was inserted.
      exclusion constraints refuse that whatever the method;
    - a feed's currency that differs from the line's, or a notation that does not fit the
      instrument, stays held until a rule settles it under a recorded `feed_convention`; neither
-     a model nor a person can link it, nor a rule without the convention.
+     a model nor a person can link it, nor a rule without the convention, nor a rule whose
+     published method is `model`. A convention itself never comes from a model.
    A model may choose where nothing contradicts any candidate (`ambiguous`), such as a line for
    a feed that carries no currency.
 6. **A row cannot cite a held or rejected decision** *(enforced)*.
@@ -476,6 +498,14 @@ not on what a row could see when it was inserted.
 
 The guards hold for every writer that cannot disable triggers. Run loaders and services as a
 role that owns nothing in `ref`; the owner or a superuser can still bypass them.
+
+**Concurrent writers.** The checks over one listing's links and periods, and over one ISIN's
+assignments and links, take a transaction-scoped advisory lock on that listing or ISIN before
+they read. A second writer's check waits until the first transaction ends, then reads what it
+committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a new
+link to it cannot both pass against each other's old state. Under SERIALIZABLE, PostgreSQL's
+own conflict detection applies as well. REPEATABLE READ is refused, because after the wait it
+would still read the snapshot from before it. The Python suite tests this with two connections.
 
 To see why two records are joined: take the fact row's `resolution_id` and call
 `ref.why(resolution_id)`. Follow `supersedes` back for the history.
@@ -647,8 +677,15 @@ change to existing rows:
   that one entity with two LEI periods or two entities with `succeeded_by`? This design proposes
   the second, mirroring GLEIF.
 - **Open:** a ticker's scope and a series' MIC are checked against the venue's details as known
-  when the identifier or link is decided. A later correction of a segment's operator does not
-  re-check them; should it, like a listing's period does for its links?
+  when the identifier or link is decided, and a link's convention when the link is decided. A
+  later correction of a segment's operator, or the closing of a convention, does not re-check
+  them, and takes no lock; should it, as listing periods and ISIN assignments do for their links?
+- **Open:** foreign keys and the "one at a time" constraints are checked per statement. Making
+  them `DEFERRABLE INITIALLY DEFERRED` too would let every row be written in any order.
+- **Open:** a decision may be dated before it was recorded (`decided_at` < `recorded_at`), which
+  is how the worked rows rebuild a past; it also lets a late writer change what an as-of query
+  says was believed earlier. Should `known` start no earlier than `recorded_at` outside a
+  declared backfill?
 - **Open:** the guards are triggers, which a table owner or superuser can disable. Is a
   dedicated writer role, with privileges, needed as well?
 - **Open:** who may make manual decisions, and how `decided_by` names them.
