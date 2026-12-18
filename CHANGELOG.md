@@ -22,6 +22,13 @@ no stable API: a minor version may change any public item, and the entry says ho
   holds the cursor with its feed and day, and opens at the day's first page once that day is
   gone. New indexes `quotes_rows` and `trades_rows` serve it; on upgrading they are built once,
   which reads the rows of every uncompressed chunk.
+- `market_store::ledger` commits a parsed file version in one transaction: its events by binary
+  COPY, its version and its batch, advancing the ingestion head. Committing is idempotent by the
+  version's feed, name and SHA-256, so a retry after any failure is exactly-once and concurrent
+  writers never commit a version twice. Rows older than their stream's sealed cutoff go to
+  `market.late_events`. Store migration 3 lets `markets_ingest` reserve file version ids and
+  refuses any update that moves the ingestion head back. `Event` moves to `market-core`;
+  `market_ingest::Event` re-exports it.
 
 ## [0.2.1] - 2026-12-19
 

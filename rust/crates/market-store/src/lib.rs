@@ -1,21 +1,27 @@
 //! PostgreSQL and TimescaleDB storage for the Rust event contract.
 
 pub mod coverage;
+pub mod ledger;
+mod numeric;
 pub mod resolver;
+
 use std::fmt;
 
 use postgres::GenericClient;
 
 // Start at schema v2. The prototype tracks its own versions independently.
-const MIGRATIONS: &[(i32, &str)] = &[(
-    2,
-    concat!(
-        include_str!("../migrations/002_ledger.sql"),
-        include_str!("../migrations/002_events.sql"),
-        include_str!("../migrations/002_serving.sql"),
-        include_str!("../migrations/002_roles.sql"),
+const MIGRATIONS: &[(i32, &str)] = &[
+    (
+        2,
+        concat!(
+            include_str!("../migrations/002_ledger.sql"),
+            include_str!("../migrations/002_events.sql"),
+            include_str!("../migrations/002_serving.sql"),
+            include_str!("../migrations/002_roles.sql"),
+        ),
     ),
-)];
+    (3, include_str!("../migrations/003_ledger_writer.sql")),
+];
 
 /// Why the store could not be brought to the supported schema.
 #[derive(Debug)]

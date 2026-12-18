@@ -13,6 +13,8 @@ market-engine.workspace = true
 market-ingest.workspace = true
 market-core.workspace = true
 postgres.workspace = true
+# The buffer type of `postgres::types::ToSql`, for the binary `numeric` encoder.
+bytes = "1"
 
 [lints]
 workspace = true

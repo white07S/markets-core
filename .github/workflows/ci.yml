@@ -49,6 +49,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --locked
+      # Reported in the log, not a gate: commits per second through the batch ledger.
+      - name: Batch ledger throughput
+        run: cargo test --locked -p market-store --test ledger -- --ignored --nocapture throughput
 
   python:
     runs-on: ubuntu-24.04

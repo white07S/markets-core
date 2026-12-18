@@ -507,6 +507,7 @@ dependencies = [
 name = "market-store"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "market-core",
  "market-engine",
  "market-ingest",

@@ -47,7 +47,7 @@ cluster-wide role names and refuses pre-existing roles with those names.
 | Role | Access beyond reading the store |
 | --- | --- |
 | `markets_read` | None |
-| `markets_ingest` | Append events and lineage, maintain work and projections, advance ingestion and projection heads |
+| `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads |
 | `markets_publish` | Advance the verified head |
 | `markets_evict` | Call `market.drop_chunks(target, before_time, after_time)` for event and minute bar hypertables |
 
@@ -56,13 +56,69 @@ giving the caller ownership. For example, after checking archive coverage and
 leases, use `SELECT market.drop_chunks('market.quote_events', '2025-01-02 00:00Z', '2025-01-01 00:00Z');`.
 The caller owns those safety checks. The migration does not schedule eviction.
 
+## Commit a file version
+
+`market_store::ledger` is the batch ledger, under the `markets_ingest` role. A
+writer calls `ledger::open(&mut client, &key)` with the version's feed, name and
+SHA-256. It answers `Committed(id)`, or `Pending(id)` with a freshly reserved id
+to stamp on every parsed event. Then `ledger::commit(&mut client, &file)` writes
+the version in one transaction of its own:
+
+1. binary COPY of the events into a session-local staging table, with their
+   series ids (new keys are added to `ref.event_series` in sorted order);
+2. under the lock on the `ingestion.heads` row: claim the version by its key,
+   take the next batch number, route each row older than its stream's
+   `ingestion.seals` cutoff to `market.late_events`, and write the batch with
+   its counts, the affected ranges, the rejection counts, a projection work
+   item and the new ingestion head `ingested`.
+
+For example, with a parsed file's events and their raw lines:
+
+```rust
+use market_store::ledger::{self, Commit, Content, File, Opened, Row};
+
+let id = match ledger::open(&mut client, &key)? {
+    Opened::Committed(_) => return Ok(()),
+    Opened::Pending(id) => id,
+};
+// Parse with `id`, then build `version` (a `market_core::FileVersion` with `id`).
+let rows: Vec<Row> = events.iter().zip(&lines).map(|(event, raw)| Row { event, raw }).collect();
+let file = File {
+    version: &version,
+    header: &header,
+    content: Content::Parsed { rows: &rows, rejections: &rejection_counts },
+};
+match ledger::commit(&mut client, &file)? {
+    Commit::Applied { batch, late } => { /* `batch` is now the head */ }
+    Commit::AlreadyCommitted(id) => { /* committed before, under `id` */ }
+}
+```
+
+A commit is all or nothing, and once per key: a repeat, or the same bytes
+parsed again under another reserved id, answers `AlreadyCommitted`. After an
+error the outcome may be unknown (a lost reply); retrying the same file is safe.
+Batch numbers have no holes, and the head only moves forward (a trigger refuses
+any update that moves `ingested` back). A file refused as a whole is recorded
+with `Content::Refused { reason }`: its version and reason, without a batch.
+
+Rows are checked before anything is written. A row of another version or feed,
+lines out of order, a NUL character in a raw line, and a trade with neither a
+price nor a missing-price reason (schema v2 requires one) are refused with
+`LedgerError::Row`. Schema v2 keeps no unit or notation for a missing price.
+
 ## Tests
 
 From `rust/`, run `cargo test --locked -p market-store -- --nocapture` with
 `MARKETS_TEST_DATABASE_URL` pointing to an empty, disposable TimescaleDB
-database with administrative access. The suite rolls back its changes.
-An unset variable skips the database test. An empty value, a connection error
-or a migration failure fails it.
+server with administrative access. The migration and resolver suites roll back
+their changes. The ledger suite needs committed transactions: it creates the
+database `markets_ledger_test`, and drops it and the four `markets_*` roles at
+the end. It refuses to start if those roles exist. An unset variable skips the
+database tests. An empty value, a connection error or a migration failure fails
+them.
+
+To measure commit throughput, run
+`cargo test --locked -p market-store --test ledger -- --ignored --nocapture throughput`.
 
 ## Resolve a feed row
 
