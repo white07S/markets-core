@@ -4,8 +4,14 @@ Building blocks for a market data platform that records delayed exchange data ev
 serves it to an explorer in milliseconds, and replays it for research exactly as it was known at
 any moment. Written in Rust, with a Python package for research.
 
-> **Status: design and skeleton.** The crates below exist as boundaries with their contracts
-> written down; their code arrives release by release. The design they implement is
+**Run your own.** The goal is that anyone can record their own market data with one command:
+`docker compose up` starts the database, the feed collector, the API and the explorer, with an
+optional S3-compatible store for the archive. You choose the feeds, the storage and the
+retention in one configuration file; the data you collect stays yours.
+
+> **Status: design and skeleton.** A working prototype (a Python collector, API and explorer)
+> moves here first and becomes the Docker Compose stack; the Rust crates below then replace its
+> parts release by release, behind the same configuration. The design is
 > [docs/DESIGN.md](docs/DESIGN.md). Until 1.0 there is no stable API.
 
 The first feed adapter targets [LSEG Delayed Market Data](https://dmd.lseg.com/) (DMD): MiFID
@@ -71,10 +77,20 @@ options will be listed here, with a minimal and a full example under `examples/`
 
 ## Deployment
 
-Nothing to deploy yet. The intended shape is two long-running processes (the Rust engine, and a
-web API of your choice reading the serving tables) plus a scheduled archive job, on one machine
-with PostgreSQL 17 or later and TimescaleDB 2.2x, and an S3-compatible bucket for the archive.
-Systemd and Docker Compose examples will come with the engine.
+Nothing to deploy yet. The planned shape, one `compose.yaml` at the root of this repository:
+
+| Service | What it does | Optional |
+|---|---|---|
+| `db` | PostgreSQL with TimescaleDB, data in a named volume | yes: point `database.url` at your own server instead |
+| `migrate` | applies the schema, then exits; every other service waits for it | no |
+| `collector` | discovers, downloads, keeps and loads feed files | no |
+| `api` | the HTTP API, and the explorer's built web client at `/` | no |
+| `s3` | an S3-compatible store for originals and the archive | yes: profile `s3`, or use any S3 bucket |
+
+One image, published to the GitHub Container Registry for every release tag, runs `migrate`,
+`collector` and `api` with different commands. Configuration is one file mounted into the
+containers; secrets come from environment variables it names. Without Docker, the same programs
+run under systemd against an existing PostgreSQL; an example unit file will be under `examples/`.
 
 ## Extending
 
