@@ -126,10 +126,10 @@ use.
 
 - **Reports coverage** per feed and UTC day (`/api/feeds/{feed}/coverage?day=YYYY-MM-DD`). No
   feed publishes its schedule, so the minutes expected are its observed session: every minute
-  from its first file of the day to its last. Each is *seen* (a file with rows), *empty* (a file
-  with no rows: the feed published nothing then) or *missing* (no file), and the runs of missing
-  minutes are listed as gaps. The explorer says how many minutes are missing in the day's header
-  and hatches the gaps on the activity chart.
+  from its first file of the day to its last. Each is *seen* (a file with lines, even if every
+  line was rejected), *empty* (a file with only its header: the feed published nothing then) or
+  *missing* (no file), and the runs of missing minutes are listed as gaps. The explorer says how
+  many minutes are missing in the day's header and hatches the gaps on the activity chart.
 
 ## How it works
 
