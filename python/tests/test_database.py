@@ -213,8 +213,11 @@ def listed(conn) -> dict[str, list[tuple[date, int, int]]]:
 
 
 def drop_before(conn, table: str, day: str) -> None:
-    """What a retention policy runs: drop the daily chunks that end before a horizon."""
-    conn.execute(f"SELECT drop_chunks('{table}', older_than => '{day}T00:00:00Z'::timestamptz)")
+    """What the retention job runs: drop the daily chunks that end before a horizon, holding the
+    lock that keeps files and compression out."""
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", [serving.LOCK])
+        conn.execute(f"SELECT drop_chunks('{table}', older_than => '{day}T00:00:00Z'::timestamptz)")
 
 
 def pre_on(day: str) -> str:
@@ -611,10 +614,39 @@ def compression_jobs(conn) -> list[int]:
     return [
         r["job_id"]
         for r in conn.execute(
-            "SELECT job_id FROM timescaledb_information.jobs WHERE proc_name = 'policy_compression'"
-            " AND hypertable_name IN ('quotes', 'trades') ORDER BY job_id"
+            "SELECT job_id FROM timescaledb_information.jobs"
+            " WHERE proc_name IN ('policy_compression', 'compress_old_chunks') ORDER BY job_id"
         )
     ]
+
+
+def test_an_upgrade_replaces_the_columnstore_policies_with_serving_compression(bare):
+    migrate.apply_schema(bare, (Path(__file__).parent / "sql" / "schema_before_versions.sql").read_text())
+    assert len(compression_jobs(bare)) == 2  # TimescaleDB's policies, one per table
+    migrate.migrate(bare, None)
+    migrate.migrate(bare, None)
+    jobs = bare.execute(
+        "SELECT proc_schema, proc_name, config FROM timescaledb_information.jobs"
+        " WHERE proc_name IN ('policy_compression', 'compress_old_chunks')"
+    ).fetchall()
+    assert jobs == [
+        {"proc_schema": "serving", "proc_name": "compress_old_chunks", "config": {"after": "1 day"}}
+    ]
+
+
+def test_compression_moves_old_chunks_to_the_columnstore_once(conn, store):
+    quiet(conn)
+    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
+    store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
+    compressed = (
+        "SELECT count(*) FILTER (WHERE is_compressed) AS n FROM timescaledb_information.chunks"
+        " WHERE hypertable_name IN ('quotes', 'trades')"
+    )
+    assert count(conn, compressed) == 0
+    for _ in range(2):  # a second run finds nothing left to do
+        conn.execute('CALL serving.compress_old_chunks(0, \'{"after": "1 day"}\')')
+        assert count(conn, compressed) == 2
+    assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
 
 
 def test_retention_and_compression_at_the_same_time_cannot_deadlock(conn, store):
@@ -948,7 +980,7 @@ def test_sizes_without_data_has_no_daily_average_or_raw_estimate(conn):
 
 
 def test_sizes_measures_every_segment_each_day(conn):
-    conn.execute("CALL remove_columnstore_policy('quotes')")
+    quiet(conn)  # no compression but the one below
     # Each day starts with more than 1,000 narrow lines from one segment.
     # The second segment changes width across days, so a table-wide ratio cannot serve both.
     for day, width in [("2026-01-05", 200), ("2026-01-08", 1000)]:
@@ -988,8 +1020,7 @@ def test_sizes_rejects_non_daily_chunks(conn, store):
 
 
 def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, capsys, tmp_path):
-    conn.execute("CALL remove_columnstore_policy('quotes')")
-    conn.execute("CALL remove_columnstore_policy('trades')")
+    quiet(conn)  # no compression but the one below
     store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
     store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
     refresh(conn)

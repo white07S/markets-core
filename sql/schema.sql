@@ -186,8 +186,8 @@ CREATE INDEX IF NOT EXISTS trades_instrument ON trades (feed, isin, published);
 
 ALTER TABLE quotes SET (timescaledb.enable_columnstore, timescaledb.segmentby = 'feed, isin', timescaledb.orderby = 'ts, line');
 ALTER TABLE trades SET (timescaledb.enable_columnstore, timescaledb.segmentby = 'feed, isin', timescaledb.orderby = 'published, line');
-CALL add_columnstore_policy('quotes', after => INTERVAL '1 day', if_not_exists => true);
-CALL add_columnstore_policy('trades', after => INTERVAL '1 day', if_not_exists => true);
+-- Chunks go to the columnstore by serving's job (markets_core.serving), not by TimescaleDB's
+-- policy: the job takes the locks the retention job takes, and the policy deadlocks with it.
 
 -- Per minute, per instrument: the continuous aggregates quotes_1m and trades_1m. Their
 -- definitions are in sql/aggregates/, one file each; markets-migrate creates them, and rebuilds one

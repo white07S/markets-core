@@ -11,7 +11,9 @@ start; `markets-migrate` runs it.
    That can take a while on a large database, and is logged as it happens. The old aggregate's
    TimescaleDB jobs are paused just before it is dropped (a refresh still running would fail the
    drop), and scheduled again if the rebuild fails.
-4. **Serving summaries** (markets_core.serving): their procedures are created or replaced.
+4. **Serving summaries** (markets_core.serving): their procedures are created or replaced, and
+   serving's job that moves old chunks of rows to the columnstore is scheduled in place of
+   TimescaleDB's columnstore policies, which an older version added (they deadlock with retention).
 5. **Retention:** with retention.days set, rows (with their serving summaries) and per-minute
    aggregates older than that many days are dropped by TimescaleDB jobs; unset, any such job is
    removed. An older version's retention policies on the rows are stopped first.
@@ -68,6 +70,7 @@ def migrate(conn: psycopg.Connection, retention_days: int | None, sql: Path = SQ
     for name in AGGREGATES:
         apply_aggregate(conn, name, (sql / "aggregates" / f"{name}.sql").read_text(encoding="utf-8"))
     serving.install(conn)
+    apply_compression(conn)
     # Retention first: TimescaleDB's policies of an older version drop rows without their summaries.
     apply_retention(conn, retention_days)
     if found is None or found < SERVING_SINCE:
@@ -227,6 +230,22 @@ def _jobs_on(conn: psycopg.Connection, name: str) -> list[int]:
             [name],
         )
     ]
+
+
+def apply_compression(conn: psycopg.Connection) -> None:
+    """Stops and removes TimescaleDB's columnstore policies on the rows, then schedules serving's
+    compression job if it is not there (serving.schedule_compression)."""
+    stop_jobs(
+        conn,
+        [
+            job
+            for (job,) in conn.cursor(row_factory=tuple_row).execute(
+                "SELECT job_id FROM timescaledb_information.jobs WHERE proc_name = 'policy_compression'"
+                " AND hypertable_schema = current_schema() AND hypertable_name IN ('quotes', 'trades')"
+            )
+        ],
+    )
+    serving.schedule_compression(conn)
 
 
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:

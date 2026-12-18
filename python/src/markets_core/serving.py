@@ -16,7 +16,9 @@ serving.rebuild_day, into emptied rows), so a summary built file by file equals 
 up to the order floats were added in. Ties in time are broken by file name and line, so open,
 close and the last quote do not depend on the order files arrive in. Retention (the job
 serving.drop_old_days, `apply_retention`) drops whole days of rows and sums every day before the
-cut-off again from the rows left, in one transaction.
+cut-off again from the rows left, in one transaction. Chunks go to the columnstore through this
+module too (the job serving.compress_old_chunks, `schedule_compression`), under the same locks, so
+retention and compression never change chunks at the same time.
 """
 
 import argparse
@@ -37,8 +39,13 @@ log = logging.getLogger("markets_core.serving")
 # of its day is neither lost nor counted twice, and files of other days do not wait. And LOCK on
 # its own: every file takes it shared, the retention job alone, so no file lands while expired
 # days are dropped and summed again. Each is taken before the file's rows go into the hypertable.
+# The compression job takes them as a file does, but its chunk's days alone, one chunk per
+# transaction: TimescaleDB's drop_chunks and compression deadlock when they run together, and a
+# file landing in a chunk being compressed waits for it.
 LOCK = 0x5345_5256  # "SERV"
 EPOCH = date(2000, 1, 1)
+# Chunks of rows go to the columnstore once they end this long ago.
+COMPRESS_AFTER = "1 day"
 
 
 def _lock(cur: psycopg.Cursor | psycopg.Connection, days: list[date], shared: bool) -> None:
@@ -179,8 +186,9 @@ def publish(cur: psycopg.Cursor, table: str, batch: str, feed: str, name: str) -
 
 
 def _procedures() -> list[str]:
-    """serving.rebuild_day(day) and the retention job serving.drop_old_days, as SQL. They hold the
-    statements above, so a rebuild in Python, at an upgrade or by the retention job is the same."""
+    """serving.rebuild_day(day), the retention job serving.drop_old_days and the compression job
+    serving.compress_old_chunks, as SQL. They hold the statements above, so a rebuild in Python,
+    at an upgrade or by the retention job is the same."""
     quotes = "(SELECT * FROM quotes WHERE ts >= day_start AND ts < day_end) AS src"
     trades = "(SELECT * FROM trades WHERE published >= day_start AND published < day_end) AS src"
     rebuild = [
@@ -233,6 +241,39 @@ BEGIN
     END LOOP;
 END
 $body$""",
+        # Every chunk of quotes and trades that ended config.after ago goes to the columnstore (a
+        # chunk that took rows since is compressed again), one per transaction, under the locks
+        # a file takes but with the chunk's days alone (see LOCK). A chunk retention dropped
+        # while the job waited is passed over.
+        f"""CREATE OR REPLACE PROCEDURE serving.compress_old_chunks(job_id integer, config jsonb)
+LANGUAGE plpgsql AS $body$
+DECLARE
+    c record;
+    d date;
+BEGIN
+    FOR c IN
+        SELECT format('%I.%I', chunk_schema, chunk_name) AS chunk, range_start, range_end
+        FROM timescaledb_information.chunks
+        WHERE format('%I.%I', hypertable_schema, hypertable_name)::regclass IN ('quotes'::regclass, 'trades'::regclass)
+          AND range_end <= now() - (config ->> 'after')::interval
+        ORDER BY range_start, hypertable_name
+    LOOP
+        PERFORM pg_advisory_xact_lock_shared({LOCK});
+        FOR d IN
+            SELECT generate_series((c.range_start AT TIME ZONE 'UTC')::date::timestamp,
+                                   ((c.range_end - INTERVAL '1 microsecond') AT TIME ZONE 'UTC')::date::timestamp,
+                                   INTERVAL '1 day')::date
+            ORDER BY 1
+        LOOP
+            PERFORM pg_advisory_xact_lock({LOCK}, d - DATE '{EPOCH}');
+        END LOOP;
+        IF to_regclass(c.chunk) IS NOT NULL THEN
+            CALL convert_to_columnstore(c.chunk::regclass, if_not_columnstore => true, recompress => true);
+        END IF;
+        COMMIT;
+    END LOOP;
+END
+$body$""",
     ]
 
 
@@ -281,6 +322,18 @@ def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
             " config => jsonb_build_object('days', %s::integer))",
             [days],
         )
+
+
+def schedule_compression(conn: psycopg.Connection) -> None:
+    """Adds the job serving.compress_old_chunks (`_procedures`), every 12 hours, unless it is
+    there. It stands in for TimescaleDB's columnstore policy, which takes none of LOCK."""
+    conn.execute(
+        "SELECT add_job('serving.compress_old_chunks', INTERVAL '12 hours',"
+        " config => jsonb_build_object('after', %s::text))"
+        " WHERE NOT EXISTS (SELECT FROM timescaledb_information.jobs"
+        " WHERE proc_schema = 'serving' AND proc_name = 'compress_old_chunks')",
+        [COMPRESS_AFTER],
+    )
 
 
 def main() -> None:

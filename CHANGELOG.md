@@ -8,6 +8,11 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 - The Python collector resumes correction checks after a restart, distinguishes unknown
   predecessor digests from confirmed changes and refuses symbolic links in original paths.
+- Chunks of quotes and trades go to the columnstore through a job of markets-core
+  (`serving.compress_old_chunks`, every 12 hours, chunks that ended a day ago) instead of
+  TimescaleDB's columnstore policy. The job takes the locks the retention job takes, one chunk per
+  transaction, so the two no longer run at the same time: run side by side, `drop_chunks` and the
+  policy deadlocked or failed. `markets-migrate` removes the policies and schedules the job.
 
 ## [0.2.1] - 2026-12-19
 
