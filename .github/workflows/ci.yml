@@ -143,15 +143,16 @@ jobs:
   # The Docker Compose stack, as a user starts it: the image built from a clean checkout, then
   # `docker compose up` with a stand-in feed (ci/smoke) until the API is healthy and rows have
   # arrived. Run twice: with the stack's own database and the profile s3, and with a database
-  # outside the stack (examples/compose.external-db.yaml). The image size and the times go to
-  # the job's summary.
+  # outside the stack (examples/compose.external-db.yaml), and with the stack's own database on a
+  # slow first start (ci/smoke/slow-db-init.yaml), which `migrate` must wait out. The image size
+  # and the times go to the job's summary.
   compose:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        database: [bundled, external]
+        database: [bundled, external, slow-first-start]
         include:
           - database: bundled
             config: ci/smoke/bundled-db.toml
@@ -160,6 +161,10 @@ jobs:
           - database: external
             config: ci/smoke/external-db.toml
             compose_file: compose.yaml:ci/smoke/compose.yaml:examples/compose.external-db.yaml:ci/smoke/external-db.yaml
+            profiles: ""
+          - database: slow-first-start
+            config: ci/smoke/bundled-db.toml
+            compose_file: compose.yaml:ci/smoke/compose.yaml:ci/smoke/slow-db-init.yaml
             profiles: ""
     services:
       # Started for both runs, used by the external one only.
@@ -245,6 +250,17 @@ jobs:
             echo "| \`compose up\` to /healthz answering | ${HEALTHY_SECONDS} s |"
             echo "| \`compose up\` to rows in the database | ${ROWS_SECONDS} s |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compose refuses to start without a database password
+        if: ${{ !cancelled() }}
+        run: |
+          for value in unset ""; do
+            if [ "$value" = unset ]; then run=(env -u MARKETS_DATABASE_PASSWORD); else run=(env MARKETS_DATABASE_PASSWORD=); fi
+            if out=$("${run[@]}" docker compose config --quiet 2>&1); then
+              echo "::error::docker compose accepted MARKETS_DATABASE_PASSWORD $value"; exit 1
+            fi
+            echo "MARKETS_DATABASE_PASSWORD $value: $out"
+            grep -q MARKETS_DATABASE_PASSWORD <<< "$out"
+          done
       - name: Logs
         if: always()
         run: docker compose logs --no-color --timestamps
