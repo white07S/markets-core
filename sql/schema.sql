@@ -86,13 +86,21 @@ CREATE TABLE IF NOT EXISTS unloaded_originals (
     PRIMARY KEY (feed, name, sha256)
 );
 
+-- put_at: when the uploader first sent a PUT for the original, set before sending it. An object
+-- found in the bucket after that must carry x-amz-meta-sha256 unless the store returns SHA-256.
+ALTER TABLE files ADD COLUMN IF NOT EXISTS put_at timestamptz;
+ALTER TABLE file_versions ADD COLUMN IF NOT EXISTS put_at timestamptz;
+ALTER TABLE unloaded_originals ADD COLUMN IF NOT EXISTS put_at timestamptz;
+
 CREATE OR REPLACE VIEW kept_originals AS
-    SELECT 'files' AS source, feed, name, day, sha256, bytes, uploaded_at, remote_sha256 FROM files
+    SELECT 'files' AS source, feed, name, day, sha256, bytes, uploaded_at, remote_sha256, put_at
+    FROM files
     UNION ALL
-    SELECT 'file_versions', v.feed, v.name, f.day, v.sha256, v.bytes, v.uploaded_at, v.remote_sha256
+    SELECT 'file_versions', v.feed, v.name, f.day, v.sha256, v.bytes, v.uploaded_at, v.remote_sha256,
+        v.put_at
     FROM file_versions v JOIN files f USING (feed, name)
     UNION ALL
-    SELECT 'unloaded_originals', feed, name, day, sha256, bytes, uploaded_at, remote_sha256
+    SELECT 'unloaded_originals', feed, name, day, sha256, bytes, uploaded_at, remote_sha256, put_at
     FROM unloaded_originals;
 
 -- Top of book: one row per change, as published. A price of 0 in the file is stored as NULL:

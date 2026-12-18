@@ -1135,7 +1135,7 @@ def test_uploads_and_audits_every_kept_version_even_after_a_failed_load(
     uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
     assert objects == expected
     pending = conn.execute("SELECT * FROM kept_originals WHERE uploaded_at IS NULL").fetchall()
-    assert len(pending) == 1 and pending[0]["remote_sha256"] is None
+    assert len(pending) == 1 and pending[0]["remote_sha256"] is None and pending[0]["put_at"]
     assert pending[0]["sha256"] == hashlib.sha256(expected[failed]).hexdigest()
 
     # The object already exists on the next pass. Verify it and do not replace it.
@@ -1144,7 +1144,7 @@ def test_uploads_and_audits_every_kept_version_even_after_a_failed_load(
     assert puts[3:] == [failed]
     rows = conn.execute("SELECT * FROM kept_originals").fetchall()
     assert {r["source"] for r in rows} == {"files", "file_versions", "unloaded_originals"}
-    assert all(r["uploaded_at"] and r["sha256"] == r["remote_sha256"] for r in rows)
+    assert all(r["uploaded_at"] and r["sha256"] == r["remote_sha256"] and r["put_at"] for r in rows)
     for key, content in expected.items():
         assert (tmp_path / key.removeprefix("originals/")).read_bytes() == content
 

@@ -2,6 +2,7 @@ import hashlib
 import sys
 import threading
 from base64 import b64encode
+from dataclasses import replace
 from datetime import date
 from unittest.mock import MagicMock, Mock
 
@@ -50,7 +51,7 @@ def test_signed_put_rewinds_and_backs_off_before_verifying_head(bucket, tmp_path
         return AWSResponse(request.url, 200, headers, raw)
 
     bucket.client.meta.events.register("before-send.s3", respond)
-    bucket.upload(KEY, path, digest, len(CONTENT))
+    bucket.upload(KEY, path, digest, len(CONTENT), earlier_put=False)
     assert calls == ["PUT", "PUT", "HEAD"]
     assert len(sleeps) == 1 and sleeps[0] >= 0
     assert path.read_bytes() == CONTENT
@@ -97,7 +98,7 @@ def test_a_successful_put_is_insufficient_without_a_matching_head(bucket, tmp_pa
         stub.add_response("put_object", {})
         stub.add_response("head_object", head)
         with pytest.raises(OSError, match=error):
-            bucket.upload(KEY, path, digest, len(CONTENT))
+            bucket.upload(KEY, path, digest, len(CONTENT), earlier_put=False)
         stub.assert_no_pending_responses()
     assert path.read_bytes() == CONTENT
 
@@ -106,9 +107,10 @@ class FakeS3:
     """An S3-compatible store behind botocore's real request path. Without `checksums` it
     keeps no additional checksums and answers HEAD with only the length, ETag and metadata."""
 
-    def __init__(self, bucket, checksums, keeps_metadata=True):
+    def __init__(self, bucket, checksums, keeps_metadata=True, lost_responses=0):
         self.checksums = checksums
         self.keeps_metadata = keeps_metadata
+        self.lost_responses = lost_responses  # PUTs stored, then answered 503
         self.objects = {}
         self.puts = []
         bucket.client.meta.events.register("before-send.s3", self.respond)
@@ -125,6 +127,9 @@ class FakeS3:
                 return AWSResponse(request.url, 412, {}, raw)
             sha256 = request.headers["x-amz-meta-sha256"].decode()
             self.objects[key] = (body, {"sha256": sha256} if self.keeps_metadata else {})
+            if self.lost_responses:
+                self.lost_responses -= 1
+                return AWSResponse(request.url, 503, {}, raw)
             return AWSResponse(request.url, 200, {"etag": f'"{hashlib.md5(body).hexdigest()}"'}, raw)
         assert request.method == "HEAD"
         if key not in self.objects:
@@ -146,21 +151,56 @@ def test_a_verified_upload_is_recorded_once_and_never_sent_again(bucket, tmp_pat
     uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
     assert store.puts == [KEY]
     assert store.objects[KEY] == (CONTENT, {"sha256": digest})
-    conn.execute.assert_called_once()
-    assert conn.execute.call_args.args[1] == (digest, "lse-pre", NAME, digest)
+    assert marked(conn) == [("lse-pre", NAME, digest)]
+    assert recorded(conn) == [(digest, "lse-pre", NAME, digest)]
     # A lost DB update leaves it pending: the next round must not replace it and must record it.
-    conn = database(record)
+    conn = database(replace(record, put=True))
     uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
     assert store.puts == [KEY, KEY] and store.objects[KEY][0] == CONTENT
-    assert conn.execute.call_args.args[1] == (digest, "lse-pre", NAME, digest)
+    assert marked(conn) == [] and recorded(conn) == [(digest, "lse-pre", NAME, digest)]
 
 
 def test_an_object_from_before_the_metadata_verifies_by_size_and_etag(bucket, tmp_path):
     store = FakeS3(bucket, checksums=False)
     store.objects[KEY] = (CONTENT, {})
-    path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
-    assert bucket.upload(KEY, path, digest, len(CONTENT)) == digest
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    conn = database(uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None))
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
     assert store.objects[KEY] == (CONTENT, {})
+    assert recorded(conn) == [(digest, "lse-pre", NAME, digest)]
+
+
+def test_an_object_without_metadata_after_an_earlier_put_of_ours_is_not_recorded(bucket, tmp_path):
+    store = FakeS3(bucket, checksums=False)
+    store.objects[KEY] = (CONTENT, {})
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    record = uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None, put=True)
+    conn = database(record)
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY] and recorded(conn) == []
+
+
+def test_a_put_the_store_kept_without_metadata_is_not_recorded_in_later_rounds(bucket, tmp_path):
+    store = FakeS3(bucket, checksums=False, keeps_metadata=False)
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    record = uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None)
+    conn = database(record)
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert marked(conn) == [("lse-pre", NAME, digest)] and recorded(conn) == []
+    # The next round reads put_at back, and its PUT gets 412.
+    conn = database(replace(record, put=True))
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY, KEY] and recorded(conn) == []
+
+
+def test_a_put_the_store_kept_without_metadata_is_not_recorded_after_a_retry(bucket, tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    store = FakeS3(bucket, checksums=False, keeps_metadata=False, lost_responses=1)
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    conn = database(uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None))
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    # botocore retried the 503, and the store answered the retry with 412.
+    assert store.puts == [KEY, KEY] and recorded(conn) == []
 
 
 def test_metadata_names_are_compared_without_case(bucket, tmp_path):
@@ -169,7 +209,7 @@ def test_metadata_names_are_compared_without_case(bucket, tmp_path):
     with Stubber(bucket.client) as stub:
         stub.add_response("put_object", {})
         stub.add_response("head_object", head)
-        assert bucket.upload(KEY, path, digest, len(CONTENT)) == digest
+        assert bucket.upload(KEY, path, digest, len(CONTENT), earlier_put=False) == digest
 
 
 def test_a_new_upload_the_store_kept_without_metadata_is_not_recorded(bucket, tmp_path):
@@ -177,8 +217,7 @@ def test_a_new_upload_the_store_kept_without_metadata_is_not_recorded(bucket, tm
     _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
     conn = database(uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None))
     uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
-    assert store.puts == [KEY]
-    conn.execute.assert_not_called()
+    assert store.puts == [KEY] and recorded(conn) == []
 
 
 @pytest.mark.parametrize("checksums", [True, False])
@@ -188,7 +227,7 @@ def test_a_different_object_under_the_key_is_refused_and_kept(bucket, tmp_path, 
     store.objects[KEY] = (other, {})
     path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
     with pytest.raises(OSError, match="SHA-256 different|ETag is not the MD5"):
-        bucket.upload(KEY, path, digest, len(CONTENT))
+        bucket.upload(KEY, path, digest, len(CONTENT), earlier_put=False)
     assert store.objects[KEY] == (other, {})
 
 
@@ -197,7 +236,7 @@ def test_local_bytes_that_no_longer_match_the_digest_are_never_sent(bucket, tmp_
     path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
     path.write_bytes(CONTENT.upper())
     with pytest.raises(OSError, match="local SHA-256"):
-        bucket.upload(KEY, path, digest, len(CONTENT))
+        bucket.upload(KEY, path, digest, len(CONTENT), earlier_put=False)
     assert store.puts == []
 
 
@@ -235,6 +274,18 @@ def test_lists_all_pages_for_the_day_including_another_feed(bucket):
         )
         assert bucket.keys(str(DAY)) == {KEY, other}
         stub.assert_no_pending_responses()
+
+
+def statements(conn, column):
+    return [c.args[1] for c in conn.execute.call_args_list if f"SET {column} = now()" in str(c.args[0])]
+
+
+def marked(conn):
+    return statements(conn, "put_at")
+
+
+def recorded(conn):
+    return statements(conn, "uploaded_at")
 
 
 def database(*rows):

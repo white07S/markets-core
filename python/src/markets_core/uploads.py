@@ -29,6 +29,7 @@ class Record:
     bytes: int | None
     uploaded: bool
     remote_sha256: str | None
+    put: bool = False
 
     def local(self, root: Path) -> tuple[Path, str]:
         if not self.sha256 or self.bytes is None:
@@ -40,7 +41,8 @@ class Record:
 
 
 _RECORDS = """
-    SELECT source, feed, name, day, sha256, bytes, uploaded_at IS NOT NULL AS uploaded, remote_sha256
+    SELECT source, feed, name, day, sha256, bytes, uploaded_at IS NOT NULL AS uploaded, remote_sha256,
+        put_at IS NOT NULL AS put
     FROM kept_originals
 """
 
@@ -67,7 +69,15 @@ def upload_pending(conn: psycopg.Connection, root: Path, bucket: Bucket, stop: t
             after = (row.feed, row.name, row.sha256)
             try:
                 path, key = row.local(root)
-                remote = bucket.upload(key, path, row.sha256, row.bytes)
+                if not row.put:
+                    # Committed before the PUT, so a later 412 cannot pass for an older object.
+                    conn.execute(
+                        sql.SQL(
+                            "UPDATE {} SET put_at = now() WHERE feed = %s AND name = %s AND sha256 = %s"
+                        ).format(sql.Identifier(row.source)),
+                        after,
+                    )
+                remote = bucket.upload(key, path, row.sha256, row.bytes, earlier_put=row.put)
             except (OSError, ValueError, BotoCoreError, ClientError) as error:
                 log.warning("%s %s %s: upload pending: %s", *after, error)
                 continue
@@ -118,7 +128,9 @@ def check(conn: psycopg.Connection, root: Path, bucket: Bucket, day: date) -> li
                 problems.append(f"{key}: missing in S3")
             else:
                 remote.remove(key)
-                bucket.verify(key, row.sha256, row.bytes, local_md5(path, row.sha256), existing=True)
+                # The uploader required x-amz-meta-sha256 where it was due; read-only, this
+                # cannot tell an object from before that metadata, so size and ETag suffice.
+                bucket.verify(key, row.sha256, row.bytes, local_md5(path, row.sha256), legacy=True)
         except (OSError, ValueError, BotoCoreError, ClientError) as error:
             problems.append(f"{row.feed}/{row.name} {row.sha256}: {error}")
     problems.extend(f"{key}: unmatched local file" for key in sorted(local))

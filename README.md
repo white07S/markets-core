@@ -223,9 +223,10 @@ The object key mirrors the local path under `originals/<feed>/<day>/`, including
 the same length and, when present, the same `x-amz-meta-sha256`. A store that returns
 `x-amz-checksum-sha256` must return the same digest. Otherwise the `ETag` must equal the MD5 of the
 local bytes, as it does for a single-part PUT without encryption by a KMS key, and an object
-just written must carry `x-amz-meta-sha256` (metadata names are compared without case). An
-object already in the bucket from before the metadata was sent is verified by length and `ETag`
-alone. Then it records `uploaded_at` and
+written by the uploader must carry `x-amz-meta-sha256` (metadata names are compared without
+case). Before its first PUT of an original it records `put_at`; only an object that answers
+that first try with 412 can be from before the metadata was sent, and is verified by length and
+`ETag` alone. Then it records `uploaded_at` and
 `remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
 that failed to load). It never replaces an existing object. Transient errors trigger retries
 with backoff. Unverified files stay pending across rounds and restarts, even after they leave
