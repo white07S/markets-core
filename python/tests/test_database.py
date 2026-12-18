@@ -275,8 +275,30 @@ def test_a_trade_published_after_midnight_is_listed_on_its_own_day(conn, store):
     assert [len(part["rows"]) for part in rows["parts"]] == [1]
 
 
+def before_file_days(conn) -> None:
+    """Back to a database from before file_days: no entries and no files.days_recorded."""
+    conn.execute("DELETE FROM file_days")
+    conn.execute("ALTER TABLE files DROP COLUMN days_recorded")
+
+
+def legacy_store(conn, feed, name: str, text: str) -> None:
+    """Take a file in as a collector from before file_days did: a files row without
+    days_recorded and the rows, in one transaction, and no file_days entries."""
+    parsed = ingest.parse(text, feed, name)
+    m = ingest.NAME.fullmatch(name)
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO files (feed, name, day, minute, header, rows) VALUES (%s, %s, %s, %s, %s, %s)",
+            [feed.id, name, m[2], f"{m[3]}:{m[4]}", parsed.header, len(parsed.rows)],
+        )
+        with cur.copy(f"COPY quotes ({', '.join(ingest.QUOTE_COLUMNS)}) FROM STDIN") as copy:
+            for row in parsed.rows:
+                copy.write_row(row)
+
+
 def test_upgrading_describes_the_rows_already_held(conn, store):
-    """A database from before file_days: migrating describes the rows it holds, once."""
+    """A database from before file_days: migrating describes the rows it holds, once, also of
+    files an earlier collector took in up to the moment the migration runs."""
     pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
     store(conn, pre, PRE_FILE, PRE)
     store(conn, pre, "XLON-pre-2026-01-06T10_00.csv", pre_on("2026-01-06"))
@@ -285,12 +307,32 @@ def test_upgrading_describes_the_rows_already_held(conn, store):
     assert len(before) == 3
 
     drop_before(conn, "quotes", "2026-01-06")
-    conn.execute("DELETE FROM file_days")
+    before_file_days(conn)
+    legacy_store(conn, pre, "XLON-pre-2026-01-06T10_05.csv", pre_on("2026-01-06").replace("10:00:", "10:05:"))
     migrate.migrate(conn, None)
-    assert conn.execute("SELECT * FROM file_days ORDER BY feed, name, day").fetchall() == [
+    after = conn.execute("SELECT * FROM file_days ORDER BY feed, name, day").fetchall()
+    assert [r for r in after if r["name"] != "XLON-pre-2026-01-06T10_05.csv"] == [
         r for r in before if r["day"] != date(2026, 1, 5) or r["feed"] != "lse-pre"
     ]
-    assert listed(conn) == {"lse-pre": [(date(2026, 1, 6), 1, 3)], "lse-post": [(date(2026, 1, 5), 1, 5)]}
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 6), 2, 6)], "lse-post": [(date(2026, 1, 5), 1, 5)]}
+    assert count(conn, "SELECT count(*) AS n FROM files WHERE NOT days_recorded") == 0
+
+
+def test_a_collector_from_before_file_days_cannot_take_a_file_in_after_the_upgrade(conn, store):
+    """Its file would hold rows the listing never counts. Its load fails whole instead, and a
+    current collector takes the file in."""
+    pre = BY_ID["lse-pre"]
+    store(conn, pre, PRE_FILE, PRE)
+    before_file_days(conn)
+    migrate.migrate(conn, None)
+
+    late = "XLON-pre-2026-01-05T10_05.csv"
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        legacy_store(conn, pre, late, PRE.replace("10:00:", "10:05:"))
+    assert count(conn, "SELECT count(*) AS n FROM quotes WHERE file = %s", late) == 0
+
+    store(conn, pre, late, PRE.replace("10:00:", "10:05:"))
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 5), 2, 6)]}
 
 
 def test_raw_rows_are_shown_under_the_header_of_their_own_file(conn, store):

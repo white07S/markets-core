@@ -249,8 +249,8 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
             return None
         parsed = parse(dmd.text(ref, original.content), feed, ref.name)
         cur.execute(
-            "INSERT INTO files (feed, name, day, minute, header, rows, sha256, bytes, kept_at, problems)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO files (feed, name, day, minute, header, rows, sha256, bytes, kept_at, problems, days_recorded)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, true)",
             [
                 feed.id, ref.name, date.fromisoformat(m[2]), time(int(m[3]), int(m[4])), parsed.header,
                 len(parsed.rows), original.sha256, len(original.content), original.kept_at,

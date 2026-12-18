@@ -51,8 +51,10 @@ no stable API: a minor version may change any public item, and the entry says ho
   time (the day a window reads), with the files, rows and first and last minute held that day.
   A day dropped by `retention.days` is no longer offered, and a file loaded later for an
   expired day brings back only its own rows. Days with only header-only files are not listed.
-  New table `file_days` (schema version 5): `markets-migrate` fills it once from the rows
-  already held, which reads every row and can take minutes on a large database.
+  New table `file_days` and column `files.days_recorded` (schema version 5): `markets-migrate`
+  describes the rows already held once, which reads every row and can take minutes on a large
+  database. From then on a collector of an earlier release cannot take a file in (its load fails
+  and nothing is kept); stop it before migrating, or restart it on this release right after.
 
 - Breaking: `GET /api/feeds/{feed}/rows` returns `{"total", "parts": [{"columns", "rows"}]}`
   instead of `{"total", "columns", "rows"}`. Each line is shown under the header of the file it

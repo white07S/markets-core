@@ -135,26 +135,41 @@ CREATE TABLE IF NOT EXISTS trades (
 SELECT create_hypertable('trades', by_range('published', INTERVAL '1 day'), if_not_exists => true);
 ALTER TABLE trades ADD COLUMN IF NOT EXISTS published_estimated boolean NOT NULL DEFAULT false;
 
--- Upgrading to file_days: describe the rows already held, once. This reads every row; later
--- runs find entries and skip it. Rows without a files record are not described.
-INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)
-SELECT r.feed, r.file, r.day, r.n, r.first_at, r.last_at, format('%I.%I', c.chunk_schema, c.chunk_name)
-FROM (
-    SELECT 'quotes' AS tbl, feed, file, (ts AT TIME ZONE 'UTC')::date AS day,
-           count(*) AS n, min(ts) AS first_at, max(ts) AS last_at
-    FROM quotes GROUP BY 1, 2, 3, 4
-    UNION ALL
-    SELECT 'trades', feed, file, (published AT TIME ZONE 'UTC')::date,
-           count(*), min(published), max(published)
-    FROM trades GROUP BY 1, 2, 3, 4
-) r
-JOIN files f ON f.feed = r.feed AND f.name = r.file
-JOIN timescaledb_information.chunks c
-    ON format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = r.tbl::regclass
-   AND c.range_start <= r.day::timestamp AT TIME ZONE 'UTC'
-   AND c.range_end > r.day::timestamp AT TIME ZONE 'UTC'
-WHERE NOT EXISTS (SELECT FROM file_days)
-ON CONFLICT DO NOTHING;
+-- Whether file_days describes the file's rows: set by the collector as it takes a file in. It is
+-- required and has no default, so a collector from before file_days, which does not set it,
+-- cannot take a file in once this has run: its load fails and is retried by a current one.
+ALTER TABLE files ADD COLUMN IF NOT EXISTS days_recorded boolean;
+-- Upgrading: describe the rows of the files taken in before, once, then require the column.
+-- The lock lets loads in progress finish and holds new ones until the column is required, so
+-- no file is taken in between the description and the requirement. This reads every row and
+-- can take minutes on a large database; later runs find the column required and skip it.
+DO $$
+BEGIN
+    IF (SELECT NOT attnotnull FROM pg_attribute
+        WHERE attrelid = 'files'::regclass AND attname = 'days_recorded') THEN
+        LOCK TABLE files IN SHARE MODE;
+        INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)
+        SELECT r.feed, r.file, r.day, r.n, r.first_at, r.last_at, format('%I.%I', c.chunk_schema, c.chunk_name)
+        FROM (
+            SELECT 'quotes' AS tbl, feed, file, (ts AT TIME ZONE 'UTC')::date AS day,
+                   count(*) AS n, min(ts) AS first_at, max(ts) AS last_at
+            FROM quotes GROUP BY 1, 2, 3, 4
+            UNION ALL
+            SELECT 'trades', feed, file, (published AT TIME ZONE 'UTC')::date,
+                   count(*), min(published), max(published)
+            FROM trades GROUP BY 1, 2, 3, 4
+        ) r
+        JOIN files f ON f.feed = r.feed AND f.name = r.file AND f.days_recorded IS NULL
+        JOIN timescaledb_information.chunks c
+            ON format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = r.tbl::regclass
+           AND c.range_start <= r.day::timestamp AT TIME ZONE 'UTC'
+           AND c.range_end > r.day::timestamp AT TIME ZONE 'UTC'
+        ON CONFLICT DO NOTHING;
+        UPDATE files SET days_recorded = true WHERE days_recorded IS NULL;
+        ALTER TABLE files ALTER COLUMN days_recorded SET NOT NULL;
+    END IF;
+END
+$$;
 
 -- One instrument's rows in time order, before a chunk is compressed (compressed chunks are
 -- already segmented by feed and ISIN).
