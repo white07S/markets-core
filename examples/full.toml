@@ -1,0 +1,42 @@
+# Every option, each set to a made-up value. Relative paths are taken from this file's directory.
+# Secrets are never written here: an option ending in `_env` names the environment variable that
+# holds the value, and that variable must be set when a program starts.
+
+[database]
+# PostgreSQL with TimescaleDB, as a libpq URL or key=value string, without a password or
+# any other secret.
+url = "postgresql://markets@db.example.com:5432/markets?sslmode=require"
+# The environment variable that holds the password. Leave it out to use PGPASSWORD or ~/.pgpass.
+password_env = "MARKETS_DATABASE_PASSWORD"
+
+[collector]
+# The feeds to collect and show; all eight when left out.
+feeds = ["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]
+# Seconds between two rounds (1 to 3600); each round asks the catalogue for new files.
+round_seconds = 60
+# Files downloaded at the same time (1 to 16).
+concurrency = 2
+# Sent to the feed and to OpenFIGI: name yourself and a way to reach you (one line).
+user_agent = "example-collector/1.0 (+https://example.com/contact)"
+
+[originals]
+# Where each file's original bytes are kept, as <feed>/<date>/<name>.
+dir = "/srv/markets/originals"
+
+[retention]
+# Drop rows and per-minute aggregates older than this many days (1 to 36500); leave out to
+# keep everything.
+days = 90
+
+[api]
+# The IP address and port the HTTP API and the explorer listen on; 0.0.0.0 is every interface.
+host = "0.0.0.0"
+port = 8080
+# The built explorer (`npm run build` in web/); web/dist of the checkout when left out.
+web_dir = "/srv/markets/web"
+# A stylesheet served after the built-in theme, to restyle the explorer without rebuilding.
+theme_css = "theme.css"
+
+[names]
+# The environment variable that holds an OpenFIGI API key, for larger and faster lookups.
+openfigi_key_env = "OPENFIGI_API_KEY"

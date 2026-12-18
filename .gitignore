@@ -8,5 +8,7 @@ dist/
 node_modules/
 .pytest_cache/
 .ruff_cache/
-# Original feed files kept by a local run (MARKETS_ORIGINALS_DIR's default).
+# Original feed files kept by a local run (originals.dir's default).
 originals/
+# A local configuration (examples/ has the shared ones).
+markets.toml

@@ -1,7 +1,7 @@
 """ISIN to name, from OpenFIGI (https://www.openfigi.com/api).
 
 Without a key OpenFIGI takes 25 requests a minute of 10 ISINs each; with one
-(MARKETS_OPENFIGI_KEY), 25 requests in 6 seconds of 100 each. A name found is kept; an ISIN
+(names.openfigi_key_env), 25 requests in 6 seconds of 100 each. A name found is kept; an ISIN
 OpenFIGI does not know (many OTC derivatives) is marked unknown and asked again after a week.
 """
 

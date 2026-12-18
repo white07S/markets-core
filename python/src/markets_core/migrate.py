@@ -9,7 +9,7 @@ start; `markets-migrate` runs it.
    says something else (or the aggregate predates that record, as one made by the prototype's
    schema does), the aggregate is dropped, created again and refreshed over all the data held.
    That can take a while on a large database, and is logged as it happens.
-4. **Retention:** with MARKETS_RETENTION_DAYS set, rows and per-minute aggregates older than that
+4. **Retention:** with retention.days set, rows and per-minute aggregates older than that
    many days are dropped by TimescaleDB's retention jobs; unset, any such job is removed.
 """
 
@@ -22,7 +22,7 @@ import psycopg
 import sqlparse
 from psycopg.rows import tuple_row
 
-from markets_core import db
+from markets_core import db, logs
 from markets_core.settings import ROOT, load_or_exit
 
 SQL = ROOT / "sql"
@@ -127,8 +127,8 @@ def _statements(sql: str) -> list[str]:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     settings = load_or_exit()
+    logs.setup(settings.secrets())
     with db.connect(settings.database_url) as conn:
         conn.execute("SET client_min_messages = warning")
         try:

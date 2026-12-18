@@ -1,91 +1,308 @@
-"""Everything that differs between deployments, read from environment variables and checked once,
-at start. A value that is set but not valid stops the program with a message naming the variable.
+"""The configuration: one TOML file (`markets.toml`, or the path in MARKETS_CONFIG), read and
+validated once, at start. An unknown key, a value of the wrong type or out of range, or a missing
+required option stops the program with a message naming the key.
 
-The README's Configuration table lists the same variables; a configuration file replaces them later.
+Secrets are never written in the file: it names the environment variable that holds each one
+(`database.password_env`, `names.openfigi_key_env`), and that variable must be set.
+
+The README's Configuration table lists every option; a test checks it against the schema below.
 """
 
+import ipaddress
 import os
-from collections.abc import Mapping
-from dataclasses import dataclass
+import re
+import tomllib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Annotated
+
+import psycopg
+from psycopg import pq
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from markets_core import __version__
 from markets_core.feeds import BY_ID, FEEDS, Feed
 
 ROOT = Path(__file__).resolve().parents[3]  # the repository, when run from a checkout
 DEFAULT_USER_AGENT = f"markets-core/{__version__} (+https://github.com/white07S/markets-core)"
+DEFAULT_PATH = "markets.toml"
+
+
+def _line(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must not be empty")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError("must be one line, without control characters")
+    return value
+
+
+def _ip(value: str) -> str:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        raise ValueError("must be an IP address, such as 127.0.0.1, ::1 or 0.0.0.0") from None
+    return value
+
+
+def _header(value: str) -> str:
+    if not re.fullmatch(r"[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?", value):
+        raise ValueError("must be printable ASCII, without spaces at either end (it is an HTTP header)")
+    return value
+
+
+# A value that must say something: not empty, not only spaces, one line.
+Line = Annotated[str, AfterValidator(_line)]
+# A value sent as an HTTP header as it is.
+HeaderValue = Annotated[str, AfterValidator(_header)]
+# The name of an environment variable, never its value.
+EnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
+
+# The connection options libpq itself treats as secret: shown as "*" (passwords, client
+# secrets) or only for debugging ("D", such as SCRAM keys). None of them may be in the file.
+_SECRET_OPTIONS = {
+    o.keyword.decode() for o in pq.Conninfo.get_defaults() if o.dispchar and o.dispchar in (b"*", b"D")
+}
 
 
 class SettingsError(ValueError):
     pass
 
 
-@dataclass(frozen=True)
-class Settings:
-    database_url: str = "postgresql:///markets"
-    originals_dir: Path = Path("originals")
-    feeds: tuple[Feed, ...] = FEEDS
-    user_agent: str = DEFAULT_USER_AGENT
-    openfigi_key: str = ""
-    retention_days: int | None = None
-    host: str = "127.0.0.1"
-    port: int = 8000
-    web_dir: Path = ROOT / "web" / "dist"
-    theme_css: Path | None = None
+# The file's schema: type, bounds, default, meaning (`description`, Markdown, as the README shows
+# it) and an example for every option. Strict: TOML has its own types, so "8000" is not a port
+# and true is not 1.
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
-def load(env: Mapping[str, str] | None = None) -> Settings:
-    """The settings from `env` (default: the process environment). Unset or empty means the default."""
-    env = os.environ if env is None else env
+class Database(_Section):
+    url: Line = Field(
+        description="PostgreSQL with TimescaleDB, as a libpq URL or `key=value` string, without "
+        "a password or any other secret",
+        examples=["postgresql://markets@db.example.com:5432/markets?sslmode=require"],
+    )
+    password_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds the database password; unset, libpq "
+        "looks in `PGPASSWORD` and `~/.pgpass`",
+        examples=["MARKETS_DATABASE_PASSWORD"],
+    )
 
-    def get(name: str) -> str | None:
-        value = env.get(name, "").strip()
-        return value or None
+    @field_validator("url")
+    @classmethod
+    def _no_secret(cls, url: str) -> str:
+        try:
+            parts = conninfo_to_dict(url)
+        except psycopg.ProgrammingError:  # its message quotes the string, which may hold a password
+            raise ValueError("not a PostgreSQL connection string (a URL or key=value pairs)") from None
+        secret = sorted(_SECRET_OPTIONS & parts.keys())
+        if secret:
+            raise ValueError(
+                f"holds {', '.join(secret)}, a secret; give the password through database.password_env"
+            )
+        # Without one, libpq falls back to defaults, and markets-migrate would change whatever
+        # database those name.
+        if not parts.get("dbname"):
+            raise ValueError("names no database; give one, as in postgresql://user@host:5432/markets")
+        return url
 
-    defaults = Settings()
-    theme = get("MARKETS_THEME_CSS")
-    if theme and not Path(theme).is_file():
-        raise SettingsError(f"MARKETS_THEME_CSS: no file at {theme}")
-    return Settings(
-        database_url=get("MARKETS_DATABASE_URL") or defaults.database_url,
-        originals_dir=Path(get("MARKETS_ORIGINALS_DIR") or defaults.originals_dir),
-        feeds=_feeds(get("MARKETS_FEEDS")),
-        user_agent=get("MARKETS_USER_AGENT") or defaults.user_agent,
-        openfigi_key=get("MARKETS_OPENFIGI_KEY") or "",
-        retention_days=_positive("MARKETS_RETENTION_DAYS", get("MARKETS_RETENTION_DAYS")),
-        host=get("MARKETS_HOST") or defaults.host,
-        port=_port(get("MARKETS_PORT")) or defaults.port,
-        web_dir=Path(get("MARKETS_WEB_DIR") or defaults.web_dir),
-        theme_css=Path(theme) if theme else None,
+
+class Collector(_Section):
+    feeds: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description="the feeds to collect and show, from "
+        + ", ".join(f"`{f.id}`" for f in FEEDS)
+        + "; unset, all of them",
+        examples=[["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]],
+    )
+    round_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=3600,
+        description="seconds between two rounds; each round asks the feed's catalogue for new files",
+        examples=[60],
+    )
+    concurrency: int = Field(
+        default=4, ge=1, le=16, description="files downloaded at the same time", examples=[2]
+    )
+    user_agent: HeaderValue | None = Field(
+        default=None,
+        description="the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; "
+        "unset, `markets-core/<version> (+https://github.com/white07S/markets-core)`",
+        examples=["example-collector/1.0 (+https://example.com/contact)"],
+    )
+
+    @field_validator("feeds")
+    @classmethod
+    def _known_feeds(cls, ids: list[str] | None) -> list[str] | None:
+        if ids is None:
+            return None
+        unknown = [i for i in ids if i not in BY_ID]
+        if unknown:
+            raise ValueError(f"unknown feed {', '.join(unknown)}; known: {', '.join(BY_ID)}")
+        if len(set(ids)) != len(ids):
+            raise ValueError("a feed is named twice")
+        return ids
+
+
+class Originals(_Section):
+    dir: Line = Field(
+        default="originals",
+        description="where each file's original bytes are kept, as `<feed>/<date>/<name>`",
+        examples=["/srv/markets/originals"],
     )
 
 
-def _feeds(value: str | None) -> tuple[Feed, ...]:
-    if value is None:
-        return FEEDS
-    ids = [v.strip() for v in value.split(",") if v.strip()]
-    unknown = [i for i in ids if i not in BY_ID]
-    if unknown or not ids:
-        raise SettingsError(f"MARKETS_FEEDS: unknown feed {', '.join(unknown)}; known: {', '.join(BY_ID)}")
-    if len(set(ids)) != len(ids):
-        raise SettingsError("MARKETS_FEEDS: a feed is named twice")
-    return tuple(BY_ID[i] for i in ids)
+class Retention(_Section):
+    days: int | None = Field(
+        default=None,
+        ge=1,
+        le=36500,
+        description="drop rows and per-minute aggregates older than this many days, applied by "
+        "`markets-migrate`; unset, keep everything",
+        examples=[90],
+    )
 
 
-def _positive(name: str, value: str | None) -> int | None:
-    if value is None:
-        return None
-    if not value.isdigit() or int(value) < 1:
-        raise SettingsError(f"{name}: a whole number of days, 1 or more, not {value!r}")
-    return int(value)
+class Api(_Section):
+    host: Annotated[str, AfterValidator(_ip)] = Field(
+        default="127.0.0.1",
+        description="the IP address the API listens on; `0.0.0.0` or `::` for every interface",
+        examples=["0.0.0.0"],
+    )
+    port: int = Field(
+        default=8000, ge=1, le=65535, description="the port the API listens on", examples=[8080]
+    )
+    web_dir: Line | None = Field(
+        default=None,
+        description="the built explorer (`npm run build` in `web/`); unset, `web/dist` in the checkout",
+        examples=["/srv/markets/web"],
+    )
+    theme_css: Line | None = Field(
+        default=None,
+        description="a CSS file served as `/theme.css` after the built-in theme, to restyle the "
+        "explorer without rebuilding",
+        examples=["theme.css"],
+    )
 
 
-def _port(value: str | None) -> int | None:
-    if value is None:
-        return None
-    if not value.isdigit() or not 1 <= int(value) <= 65535:
-        raise SettingsError(f"MARKETS_PORT: a port number from 1 to 65535, not {value!r}")
-    return int(value)
+class Names(_Section):
+    openfigi_key_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), "
+        "for larger and faster lookups; unset, no key",
+        examples=["OPENFIGI_API_KEY"],
+    )
+
+
+class ConfigFile(_Section):
+    database: Database
+    collector: Collector = Collector()
+    originals: Originals = Originals()
+    retention: Retention = Retention()
+    api: Api = Api()
+    names: Names = Names()
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What the programs use: the file's values with secrets read and paths resolved."""
+
+    database_url: str = field(repr=False)  # may hold the password
+    originals_dir: Path
+    feeds: tuple[Feed, ...]
+    round_seconds: int
+    concurrency: int
+    user_agent: str
+    openfigi_key: str = field(repr=False)
+    retention_days: int | None
+    host: str
+    port: int
+    web_dir: Path
+    theme_css: Path | None
+
+    def secrets(self) -> Sequence[str]:
+        """The secret values held, for the logs to hide."""
+        password = conninfo_to_dict(self.database_url).get("password") or ""
+        return [s for s in (password, self.openfigi_key) if s]
+
+
+def load(path: Path | None = None, env: Mapping[str, str] | None = None) -> Settings:
+    """The settings from the file at `path` (default: MARKETS_CONFIG, else ./markets.toml), with
+    secrets from `env` (default: the process environment). Relative paths in the file are taken
+    from the file's directory."""
+    env = os.environ if env is None else env
+    path = Path(path or env.get("MARKETS_CONFIG") or DEFAULT_PATH)
+    try:
+        with path.open("rb") as f:
+            raw = tomllib.load(f)
+    except OSError as e:
+        raise SettingsError(
+            f"{path}: cannot read the configuration file ({e.strerror}); MARKETS_CONFIG names its path"
+        ) from None
+    except tomllib.TOMLDecodeError as e:
+        raise SettingsError(f"{path}: not valid TOML: {e}") from None
+    try:
+        config = ConfigFile.model_validate(raw)
+    except ValidationError as e:
+        raise SettingsError("".join(f"\n  {path}: {_describe(err)}" for err in e.errors())) from None
+    return _resolve(config, path.parent, env)
+
+
+def _describe(err) -> str:
+    key = ".".join(str(part) for part in err["loc"])
+    if err["type"] == "extra_forbidden":
+        return f"{key}: unknown option"
+    if err["type"] == "missing":
+        return f"{key}: required"
+    return f"{key}: {err['msg'].removeprefix('Value error, ')}"
+
+
+def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings:
+    def secret(key: str, name: str | None) -> str:
+        # Never quote the name: a secret pasted in its place would be shown.
+        if name is None:
+            return ""
+        value = env.get(name, "")
+        if not value.strip():
+            raise SettingsError(f"{key}: the environment variable it names is not set, or blank")
+        return value
+
+    def local(key: str, p: str) -> Path:
+        try:
+            return base / Path(p).expanduser()
+        except RuntimeError:  # ~user for a user this machine does not know
+            raise SettingsError(f"{key}: the home directory of {p.split('/')[0]} is not known") from None
+
+    password = secret("database.password_env", config.database.password_env)
+    openfigi_key = secret("names.openfigi_key_env", config.names.openfigi_key_env)
+    if openfigi_key and not re.fullmatch(r"[\x21-\x7e]+", openfigi_key):
+        # Sent as an HTTP header: visible ASCII only, or every request fails, quoting it.
+        raise SettingsError(
+            "names.openfigi_key_env: the key it names holds a space or another character a header cannot"
+        )
+    theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
+    if theme and not theme.is_file():
+        raise SettingsError(f"api.theme_css: no file at {theme}")
+    return Settings(
+        database_url=make_conninfo(config.database.url, password=password)
+        if password
+        else config.database.url,
+        originals_dir=local("originals.dir", config.originals.dir),
+        feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
+        round_seconds=config.collector.round_seconds,
+        concurrency=config.collector.concurrency,
+        user_agent=config.collector.user_agent or DEFAULT_USER_AGENT,
+        openfigi_key=openfigi_key,
+        retention_days=config.retention.days,
+        host=config.api.host,
+        port=config.api.port,
+        web_dir=local("api.web_dir", config.api.web_dir) if config.api.web_dir else ROOT / "web" / "dist",
+        theme_css=theme,
+    )
 
 
 def load_or_exit() -> Settings:
