@@ -11,13 +11,14 @@ start; `markets-migrate` runs it.
    That can take a while on a large database, and is logged as it happens. The old aggregate's
    TimescaleDB jobs are paused just before it is dropped (a refresh still running would fail the
    drop), and scheduled again if the rebuild fails.
-4. **Serving summaries** (markets_core.serving): their procedures are created or replaced, and
-   serving's job that moves old chunks of rows to the columnstore is scheduled in place of
-   TimescaleDB's columnstore policies, which an older version added (they deadlock with retention).
+4. **Serving summaries** (markets_core.serving): their procedures are created or replaced.
 5. **Retention:** with retention.days set, rows (with their serving summaries) and per-minute
    aggregates older than that many days are dropped by TimescaleDB jobs; unset, any such job is
-   removed. An older version's retention policies on the rows are stopped first.
-6. **Summaries of a database from before version 4**, which has rows but no summaries of them:
+   removed. An older version's retention and columnstore policies on the rows are stopped first:
+   they take none of serving's locks, and TimescaleDB starts a new job at once.
+6. **Compression:** serving's job that moves old chunks of rows to the columnstore is scheduled,
+   in place of those columnstore policies (they deadlock with retention).
+7. **Summaries of a database from before version 4**, which has rows but no summaries of them:
    every day held is rebuilt from its rows, one transaction per day, logged. After retention, so
    no old policy drops rows already summed.
 """
@@ -70,9 +71,9 @@ def migrate(conn: psycopg.Connection, retention_days: int | None, sql: Path = SQ
     for name in AGGREGATES:
         apply_aggregate(conn, name, (sql / "aggregates" / f"{name}.sql").read_text(encoding="utf-8"))
     serving.install(conn)
-    apply_compression(conn)
     # Retention first: TimescaleDB's policies of an older version drop rows without their summaries.
     apply_retention(conn, retention_days)
+    serving.schedule_compression(conn)
     if found is None or found < SERVING_SINCE:
         serving.rebuild_all(conn)
     conn.execute(
@@ -232,38 +233,28 @@ def _jobs_on(conn: psycopg.Connection, name: str) -> list[int]:
     ]
 
 
-def apply_compression(conn: psycopg.Connection) -> None:
-    """Stops and removes TimescaleDB's columnstore policies on the rows, then schedules serving's
-    compression job if it is not there (serving.schedule_compression)."""
-    stop_jobs(
-        conn,
-        [
-            job
-            for (job,) in conn.cursor(row_factory=tuple_row).execute(
-                "SELECT job_id FROM timescaledb_information.jobs WHERE proc_name = 'policy_compression'"
-                " AND hypertable_schema = current_schema() AND hypertable_name IN ('quotes', 'trades')"
-            )
-        ],
-    )
-    serving.schedule_compression(conn)
-
-
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
     """Replaces every retention job of RETAINED with one for `days`, or with none, in one
     transaction: a failure part way leaves the jobs as they were. The aggregates have TimescaleDB's
     retention policies; the rows are dropped with their summaries by serving's own job."""
-    # An older version's policies on the rows: stopped first, so none is still dropping rows.
-    pause_jobs(
-        conn,
-        [
-            job
-            for (job,) in conn.cursor(row_factory=tuple_row).execute(
-                "SELECT job_id FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'"
-                " AND hypertable_schema = current_schema() AND hypertable_name IN ('quotes', 'trades')"
-            )
-        ],
+    # An older version's retention and columnstore policies on the rows: stopped before serving's
+    # job, which TimescaleDB may start at once, is scheduled. Neither takes serving.LOCK, so
+    # either could change chunks beside it (drop_chunks and compression deadlock).
+    old = (
+        conn.cursor(row_factory=tuple_row)
+        .execute(
+            "SELECT job_id, proc_name FROM timescaledb_information.jobs"
+            " WHERE proc_name IN ('policy_retention', 'policy_compression')"
+            " AND hypertable_schema = current_schema() AND hypertable_name IN ('quotes', 'trades')"
+        )
+        .fetchall()
     )
+    pause_jobs(conn, [job for job, _ in old])
     with conn.transaction():
+        # Retention policies go below; columnstore policies have serving's job instead.
+        for job, proc in old:
+            if proc == "policy_compression":
+                conn.execute("SELECT delete_job(%s)", [job])
         for name in RETAINED:
             conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])
             # The rows go with their serving summaries, in one job of their own (serving).

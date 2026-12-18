@@ -642,9 +642,8 @@ def chunk_state(conn, chunk: str) -> dict:
     compressed table with the transaction ids of that table's rows, which change when it is
     rewritten. Read from TimescaleDB's catalog: no public view tells a partial chunk apart."""
     row = conn.execute(
-        "SELECT c.status, format('%%I.%%I', cc.schema_name, cc.table_name) AS compressed"
-        " FROM _timescaledb_catalog.chunk c LEFT JOIN _timescaledb_catalog.chunk cc ON cc.id = c.compressed_chunk_id"
-        " WHERE format('%%I.%%I', c.schema_name, c.table_name)::regclass = %s::regclass",
+        "SELECT c.status, s.compress_relid::text AS compressed FROM _timescaledb_catalog.chunk c"
+        " JOIN _timescaledb_catalog.compression_settings s ON s.relid = c.relid WHERE c.relid = %s::regclass",
         [chunk],
     ).fetchone()
     xmins = sorted(r["x"] for r in conn.execute(f"SELECT xmin::text AS x FROM {row['compressed']}"))
@@ -1630,9 +1629,9 @@ def test_a_file_of_an_expired_day_waits_for_retention_and_keeps_its_summaries(co
 
 
 def test_an_upgrade_stops_the_old_policies_on_the_rows_before_it_schedules_compression(conn, monkeypatch):
-    """TimescaleDB starts a new job at once. When serving's compression job is scheduled, neither
-    an older version's retention policies on the rows nor its columnstore policies, which take
-    none of serving.LOCK, may still be there to run beside it."""
+    """TimescaleDB starts a new job at once. When serving's retention or compression job is
+    scheduled, neither an older version's retention policies on the rows nor its columnstore
+    policies, which take none of serving.LOCK, may still be there to run beside it."""
     for table in ("quotes", "trades"):
         conn.execute("SELECT add_retention_policy(%s, INTERVAL '30 days')", [table])
         conn.execute("CALL add_columnstore_policy(%s, after => INTERVAL '1 day')", [table])
@@ -1642,15 +1641,20 @@ def test_an_upgrade_stops_the_old_policies_on_the_rows_before_it_schedules_compr
     )
     assert count(conn, policies) == 4
     seen = []
-    schedule = serving.schedule_compression
+    retention, compression = serving.apply_retention, serving.schedule_compression
 
-    def spy(c):
-        seen.append(count(c, policies))
-        schedule(c)
+    def spy(scheduled):
+        def schedule(c, *args):
+            seen.append(count(c, policies))
+            scheduled(c, *args)
 
-    monkeypatch.setattr(serving, "schedule_compression", spy)
+        return schedule
+
+    monkeypatch.setattr(serving, "apply_retention", spy(retention))
+    monkeypatch.setattr(serving, "schedule_compression", spy(compression))
     migrate.migrate(conn, 30)
-    assert seen == [0]
+    assert seen == [0, 0]
+    assert count(conn, policies) == 0
 
 
 def test_a_rebuild_and_retention_of_its_day_cannot_deadlock(conn, store):

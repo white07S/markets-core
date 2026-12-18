@@ -35,7 +35,7 @@ from markets_core.settings import load_or_exit
 log = logging.getLogger("markets_core.serving")
 
 # Advisory locks. Per UTC day, (LOCK, days since EPOCH): a file takes those of the days its rows and
-# its minute fall in, shared; a rebuild takes its day's alone. So a file committed during a rebuild
+# its minute fall in, shared; a rebuild takes its day's alone (after LOCK shared, see `rebuild`). So a file committed during a rebuild
 # of its day is neither lost nor counted twice, and files of other days do not wait. And LOCK on
 # its own: every file takes it shared, the retention job alone, so no file lands while expired
 # days are dropped and summed again. Each is taken before the file's rows go into the hypertable.
@@ -242,7 +242,8 @@ BEGIN
 END
 $body$""",
         # Every chunk of quotes and trades that ended config.after ago goes to the columnstore (a
-        # chunk that took rows since is compressed again), one per transaction, under the locks
+        # chunk that took rows since is compressed again, one left unchanged is not rewritten:
+        # recompress stays off), one per transaction, under the locks
         # a file takes but with the chunk's days alone (see LOCK). A chunk retention dropped
         # while the job waited is passed over.
         f"""CREATE OR REPLACE PROCEDURE serving.compress_old_chunks(job_id integer, config jsonb)
@@ -268,7 +269,7 @@ BEGIN
             PERFORM pg_advisory_xact_lock({LOCK}, d - DATE '{EPOCH}');
         END LOOP;
         IF to_regclass(c.chunk) IS NOT NULL THEN
-            CALL convert_to_columnstore(c.chunk::regclass, if_not_columnstore => true, recompress => true);
+            CALL convert_to_columnstore(c.chunk::regclass, if_not_columnstore => true);
         END IF;
         COMMIT;
     END LOOP;
@@ -285,8 +286,11 @@ def install(conn: psycopg.Connection) -> None:
 
 def rebuild(conn: psycopg.Connection, day: date) -> None:
     """Recomputes one UTC day of every feed from the rows and the files held, in one transaction.
-    Files of other days do not wait for it."""
+    Files of other days do not wait for it. LOCK comes first, shared, as for a file: retention holds
+    it while it drops chunks and then takes the days' locks, so a rebuild holding its day's lock
+    and reading a chunk retention dropped would deadlock with it."""
     with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", [LOCK])
         conn.execute("CALL serving.rebuild_day(%s)", [day])
 
 
