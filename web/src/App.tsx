@@ -154,7 +154,7 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const scope: Scope = { feed: feed.id, day: day.day, start: view.start, end: view.end };
   const group = market(feed);
   // An error wins over an earlier answer: gaps from a failed refresh would look current.
-  const coverage = outcome(useCoverage(feed.id, day.day));
+  const coverage = outcome(useCoverage(feed.id, day));
   const known = coverage.state === "ready" ? coverage.data : undefined;
 
   return (
