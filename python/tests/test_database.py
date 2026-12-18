@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import threading
+import time
 from base64 import b64encode
 from contextlib import nullcontext
 from dataclasses import replace
@@ -41,6 +42,10 @@ def connect() -> psycopg.Connection:
 
 def empty(c: psycopg.Connection) -> None:
     c.execute("SET client_min_messages = warning")
+    # Jobs registered by the previous test's schema may still be running; a drop under one fails.
+    if c.execute("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'").fetchone():
+        jobs = c.execute("SELECT job_id FROM timescaledb_information.jobs WHERE job_id >= 1000")
+        migrate.stop_jobs(c, [r["job_id"] for r in jobs])
     for name in ("quotes_1m", "trades_1m"):
         # A refresh running during teardown can race the drop of its catalog rows.
         if c.execute("SELECT to_regclass(%s) IS NOT NULL AS present", [name]).fetchone()["present"]:
@@ -101,6 +106,35 @@ def _retention(conn) -> dict[str, str]:
             " WHERE proc_name = 'policy_retention'"
         )
     }
+
+
+def test_emptying_stops_a_running_job_before_dropping(conn):
+    """The fixtures' own guarantee: a TimescaleDB job still running from the previous test's
+    schema is stopped first, so the drop neither fails nor waits for it. The job here holds a
+    lock on quotes for two minutes, which a drop would otherwise wait for."""
+    conn.execute(
+        "CREATE OR REPLACE PROCEDURE slow_test_job(job int, config jsonb) LANGUAGE plpgsql"
+        " AS $$ BEGIN LOCK TABLE quotes IN ACCESS SHARE MODE; PERFORM pg_sleep(120); END $$"
+    )
+    job = conn.execute("SELECT add_job('slow_test_job', '1 hour', initial_start => now()) AS id").fetchone()[
+        "id"
+    ]
+    name = conn.execute(
+        "SELECT application_name FROM timescaledb_information.jobs WHERE job_id = %s", [job]
+    ).fetchone()["application_name"]
+    running = "SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = %s"
+    deadline = time.monotonic() + 60
+    while not count(conn, running, name):
+        assert time.monotonic() < deadline, "the scheduler never started the job"
+        time.sleep(0.1)
+
+    started = time.monotonic()
+    empty(conn)
+    assert time.monotonic() - started < 30
+    assert count(conn, running, name) == 0
+    assert count(conn, "SELECT count(*) AS n FROM timescaledb_information.jobs WHERE job_id >= 1000") == 0
+    assert count(conn, "SELECT count(*) AS n FROM pg_tables WHERE tablename = 'quotes'") == 0
+    conn.execute("DROP PROCEDURE slow_test_job")
 
 
 def test_retention_is_off_unless_set_and_follows_the_setting(conn):

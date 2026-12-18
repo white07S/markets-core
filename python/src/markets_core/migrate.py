@@ -8,7 +8,9 @@ start; `markets-migrate` runs it.
    The SHA-256 of the definition it was built from is kept in `aggregate_definitions`; when the file
    says something else (or the aggregate predates that record, as one made by the prototype's
    schema does), a replacement is built and refreshed before it takes the original name.
-   That can take a while on a large database, and is logged as it happens.
+   That can take a while on a large database, and is logged as it happens. The old aggregate's
+   TimescaleDB jobs are paused just before it is dropped (a refresh still running would fail the
+   drop), and scheduled again if the rebuild fails.
 4. **Retention:** with retention.days set, rows and per-minute aggregates older than that
    many days are dropped by TimescaleDB's retention jobs; unset, any such job is removed.
 """
@@ -123,6 +125,7 @@ def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
     began = time.monotonic()
     stage = f"aggregate_build_{uuid4().hex}"
     created = False
+    paused: list[int] = []
     try:
         # The first statement creates the aggregate. Never clean up a name we failed to create.
         create, *policies = _statements(sql.replace("{aggregate}", stage))
@@ -130,6 +133,9 @@ def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
         created = True
         conn.execute(Statement("CALL refresh_continuous_aggregate({}, NULL, NULL)").format(Literal(stage)))
 
+        # The drop below takes the old aggregate's jobs with it, but fails under one still running.
+        paused = _jobs_on(conn, name) if exists else []
+        pause_jobs(conn, paused)
         with conn.transaction():
             # A scheduled refresh must not race the initial refresh or a failed build's cleanup.
             for policy in policies:
@@ -154,9 +160,62 @@ def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
                 conn.execute(Statement("DROP MATERIALIZED VIEW {} RESTRICT").format(Identifier(stage)))
             except psycopg.Error as cleanup:
                 message += f"; failed to remove {stage}: {cleanup}"
+        for job in paused:
+            try:
+                conn.execute("SELECT alter_job(%s, scheduled => true)", [job])
+            except psycopg.Error as resume:
+                message += f"; failed to schedule job {job} again: {resume}"
         raise AggregateError(message) from exc
     log.info("%s built and refreshed in %.1f s", name, time.monotonic() - began)
     return True
+
+
+def pause_jobs(conn: psycopg.Connection, job_ids: list[int], timeout: float = 30.0) -> list[int]:
+    """Unschedules the TimescaleDB jobs `job_ids`, so the scheduler starts none of them again, then
+    ends any still running and waits for it. Returns `job_ids`. Dropping a table or an aggregate
+    while one of its jobs runs fails with "tuple concurrently deleted" (or updated)."""
+    cur = conn.cursor(row_factory=tuple_row)
+    names = []
+    for job in job_ids:
+        names.append(
+            _one(conn, "SELECT application_name FROM timescaledb_information.jobs WHERE job_id = %s", job)
+        )
+        cur.execute("SELECT alter_job(%s, scheduled => false)", [job])
+    # A job's worker reports the job's application name ("<policy> [<job id>]") until it ends.
+    # Job ids are per database, so another database's worker may carry the same name.
+    deadline = time.monotonic() + timeout
+    running = (
+        "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND application_name = ANY(%s)"
+    )
+    while pids := [pid for (pid,) in cur.execute(running, [names])]:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"TimescaleDB jobs {names} still running after {timeout:.0f} s")
+        for pid in pids:
+            cur.execute("SELECT pg_terminate_backend(%s)", [pid])
+        time.sleep(0.05)
+    return job_ids
+
+
+def stop_jobs(conn: psycopg.Connection, job_ids: list[int], timeout: float = 30.0) -> None:
+    """Pauses the TimescaleDB jobs `job_ids` (`pause_jobs`) and deletes them."""
+    for job in pause_jobs(conn, job_ids, timeout):
+        conn.execute("SELECT delete_job(%s)", [job])
+
+
+def _jobs_on(conn: psycopg.Connection, name: str) -> list[int]:
+    """The ids of the TimescaleDB jobs on the hypertable or continuous aggregate `name`, resolved
+    as the drop resolves it (by search_path), not those of a namesake in another schema. (A job on
+    no hypertable has no name: quote_ident keeps it null, where format() would fail.)"""
+    cur = conn.cursor(row_factory=tuple_row)
+    return [
+        job
+        for (job,) in cur.execute(
+            "SELECT job_id FROM timescaledb_information.jobs"
+            " WHERE to_regclass(quote_ident(hypertable_schema) || '.' || quote_ident(hypertable_name))"
+            " = to_regclass(%s)",
+            [name],
+        )
+    ]
 
 
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
