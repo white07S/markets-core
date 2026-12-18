@@ -1,6 +1,10 @@
 """What the explorer asks of the database. A view is one feed, one UTC day and a window in it,
 [start, end). Totals and per-instrument figures come from the per-minute aggregates
 (quotes_1m, trades_1m); rows as published come from the hypertables.
+
+Trade figures are per instrument and currency: an ISIN traded in two currencies is two rows, and
+amounts in different currencies are never added together. A currency argument of "" means trades
+that state none.
 """
 
 from datetime import UTC, date, datetime, time, timedelta
@@ -14,7 +18,10 @@ INTERVALS = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "30m": "3
 
 
 def window(day: date, start: str | None, end: str | None) -> tuple[datetime, datetime]:
-    """A day and "HH:MM" bounds (UTC) to [start, end). No bounds: the whole day."""
+    """A day and "HH:MM" bounds (UTC) to [start, end). No bounds: the whole day. Raises
+    ValueError for the last day of the calendar, which has no next midnight."""
+    if day >= date.max:
+        raise ValueError(f"day {day} is out of range")
     midnight = datetime.combine(day, time(0), UTC)
     s = midnight + _offset(start) if start else midnight
     e = midnight + _offset(end) if end else midnight + timedelta(days=1)
@@ -107,14 +114,13 @@ def instruments(
         extra = """, CASE WHEN a.bid > 0 AND a.offer > 0
                      THEN (a.offer - a.bid) / ((a.offer + a.bid) / 2) * 10000 END AS spread_bps"""
     else:
-        agg = """SELECT isin, sum(trades)::bigint AS trades, sum(qty) AS volume, sum(notional) AS notional,
-                   sum(price_qty) / nullif(sum(qty), 0) AS vwap,
+        agg = """SELECT isin, currency, sum(trades)::bigint AS trades, sum(qty) AS volume,
+                   sum(notional) AS notional, sum(price_qty) / nullif(sum(priced_qty), 0) AS vwap,
                    first(open, first_at) AS first_price, last(close, last_at) AS last_price,
                    min(low) AS low, max(high) AS high,
-                   (array_agg(currency ORDER BY trades DESC))[1] AS currency,
                    string_agg(DISTINCT venue, ' ') AS venues, max(last_at) AS last
                  FROM trades_1m WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s
-                 GROUP BY isin"""
+                 GROUP BY isin, currency"""
         extra = ", (a.last_price - a.first_price) / nullif(a.first_price, 0) * 100 AS change_pct"
     match = "WHERE %(q)s = '' OR a.isin ILIKE %(like)s OR i.name ILIKE %(like)s OR i.ticker ILIKE %(q)s"
     body = f"""WITH a AS ({agg})
@@ -124,24 +130,39 @@ def instruments(
     total = conn.execute(f"SELECT count(*) AS n FROM ({body}) x", p).fetchone()["n"]
     items = conn.execute(
         f"SELECT * FROM ({body}) x ORDER BY {sort} {'DESC' if desc else 'ASC'} NULLS LAST, isin"
-        " LIMIT %(limit)s OFFSET %(offset)s",
+        + (", currency" if feed.kind == "post" else "")
+        + " LIMIT %(limit)s OFFSET %(offset)s",
         p | {"limit": limit, "offset": offset},
     ).fetchall()
     return {"total": total, "items": items}
 
 
 def candles(
-    conn: psycopg.Connection, feed: Feed, isin: str, start: datetime, end: datetime, interval: str
+    conn: psycopg.Connection,
+    feed: Feed,
+    isin: str,
+    currency: str | None,
+    start: datetime,
+    end: datetime,
+    interval: str,
 ) -> list:
-    """OHLC bars: trade prices with their quantity, or the mid of bid and offer for quotes."""
+    """OHLC bars: trade prices in one currency with their quantity, or the mid of bid and offer
+    for quotes (`currency` is then ignored). Trades need a currency."""
     width = INTERVALS.get(interval, "1 minute")
-    view, volume = ("quotes_1m", "sum(updates)::float8") if feed.kind == "pre" else ("trades_1m", "sum(qty)")
+    p = [width, feed.id, isin, start, end]
+    if feed.kind == "pre":
+        view, volume, only = "quotes_1m", "sum(updates)::float8", ""
+    else:
+        if currency is None:
+            raise ValueError("trade candles are per currency")
+        view, volume, only = "trades_1m", "sum(qty)", " AND coalesce(currency, '') = %s"
+        p.append(currency)
     return conn.execute(
         f"""SELECT time_bucket(%s::interval, bucket) AS t, first(open, first_at) AS open, max(high) AS high,
                    min(low) AS low, last(close, last_at) AS close, {volume} AS volume
-            FROM {view} WHERE feed = %s AND isin = %s AND bucket >= %s AND bucket < %s
+            FROM {view} WHERE feed = %s AND isin = %s AND bucket >= %s AND bucket < %s{only}
             GROUP BY 1 HAVING last(close, last_at) IS NOT NULL ORDER BY 1""",
-        [width, feed.id, isin, start, end],
+        p,
     ).fetchall()
 
 
@@ -153,16 +174,20 @@ def rows(
     isin: str | None,
     limit: int,
     offset: int,
+    currency: str | None = None,
 ):
-    """The lines as published, in order, with the total from the aggregates."""
+    """The lines as published, in order, with the total from the aggregates; for trades,
+    optionally only those in one currency."""
     table, at, view, n = (
         ("quotes", "ts", "quotes_1m", "updates")
         if feed.kind == "pre"
         else ("trades", "published", "trades_1m", "trades")
     )
-    where = f"feed = %s AND {at} >= %s AND {at} < %s" + (" AND isin = %s" if isin else "")
-    p = [feed.id, start, end] + ([isin] if isin else [])
-    vwhere = "feed = %s AND bucket >= %s AND bucket < %s" + (" AND isin = %s" if isin else "")
+    by_currency = currency is not None and feed.kind == "post"
+    more = (" AND isin = %s" if isin else "") + (" AND coalesce(currency, '') = %s" if by_currency else "")
+    where = f"feed = %s AND {at} >= %s AND {at} < %s" + more
+    p = [feed.id, start, end] + ([isin] if isin else []) + ([currency] if by_currency else [])
+    vwhere = "feed = %s AND bucket >= %s AND bucket < %s" + more
     total = conn.execute(
         f"SELECT coalesce(sum({n}), 0)::bigint AS n FROM {view} WHERE {vwhere}", p
     ).fetchone()["n"]
@@ -179,11 +204,12 @@ def rows(
 
 def _every_minute(counts: list[dict]) -> list[dict]:
     """Per-minute counts from the first minute with data to the last, a quiet minute as 0, so a
-    line drawn through them does not bridge a gap."""
+    line drawn through them does not bridge a gap. The arithmetic is in UTC: the times arrive in
+    the database session's time zone, where a minute added across a clock change is not a minute."""
     if not counts:
         return []
-    by_t = {r["t"]: r["n"] for r in counts}
-    t, last, out = counts[0]["t"], counts[-1]["t"], []
+    by_t = {r["t"].astimezone(UTC): r["n"] for r in counts}
+    t, last, out = min(by_t), max(by_t), []
     while t <= last:
         out.append({"t": t, "n": by_t.get(t, 0)})
         t += timedelta(minutes=1)

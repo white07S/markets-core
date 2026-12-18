@@ -44,6 +44,7 @@ def test_only_the_configured_feeds_are_listed_and_served(monkeypatch):
 def test_a_bad_window_or_interval_is_refused():
     c = client()
     assert c.get("/api/feeds/lse-pre/summary?day=2026-01-05&start=25:00").status_code == 422
+    assert c.get("/api/feeds/lse-pre/summary?day=9999-12-31").status_code == 422
     assert c.get("/api/feeds/lse-pre/candles?day=2026-01-05&isin=ZZ0000000001&interval=2m").status_code == 400
 
 
@@ -67,3 +68,19 @@ def test_the_explorer_and_a_deployments_theme_are_served(tmp_path):
 def test_the_glossary_explains_flags_and_venues():
     g = client().get("/api/glossary").json()
     assert g["flags"]["CANC"] == "Cancellation" and "XLON" in g["mics"] and g["notes"]
+
+
+def test_trade_candles_are_asked_for_in_one_currency(monkeypatch):
+    seen = []
+    monkeypatch.setattr(queries, "candles", lambda conn, f, isin, ccy, s, e, iv: seen.append(ccy) or [])
+    c = client()
+    base = "/api/feeds/lse-post/candles?day=2026-01-05&isin=ZZ0000000001"
+    assert c.get(base).status_code == 400
+    assert c.get(base + "&currency=EUR").status_code == 200
+    assert c.get(base + "&currency=").status_code == 200  # trades that state no currency
+    assert c.get("/api/feeds/lse-pre/candles?day=2026-01-05&isin=ZZ0000000001").status_code == 200
+    assert seen == ["EUR", "", None]
+
+
+def test_rows_go_no_deeper_than_the_limit_the_explorer_shares():
+    assert client().get("/api/feeds/lse-pre/rows?day=2026-01-05&offset=20001").status_code == 422

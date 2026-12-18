@@ -30,7 +30,7 @@ def test_quotes_keep_an_empty_side_empty():
 
 def test_uk_trades_flags_and_bonds_in_percent():
     parsed = parse(POST_UK, BY_ID["lse-post"], POST_FILE)
-    share, _, bond, _ = (row(TRADE_COLUMNS, r) for r in parsed.rows)
+    share, _, bond, *_ = (row(TRADE_COLUMNS, r) for r in parsed.rows)
     assert (share["price"], share["qty"], share["notional"], share["flags"]) == (10, 100, 1000, "RFPT ALGO")
     assert bond["notional"] == 99.5 / 100 * 2000 and bond["flags"] is None
     assert share["published_estimated"] is False

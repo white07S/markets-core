@@ -1,4 +1,7 @@
 from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
 
 from markets_core.queries import _cells, _every_minute, window
 
@@ -20,3 +23,17 @@ def test_quiet_minutes_count_as_zero():
 
 def test_a_raw_line_becomes_one_cell_per_column():
     assert _cells("a;;c", 4) == ["a", None, "c", None]
+
+
+def test_minutes_are_counted_in_utc_across_a_clock_change():
+    """The database session's zone turns the clocks back between these two UTC minutes."""
+    london = ZoneInfo("Europe/London")
+    before = datetime(2026, 10, 25, 0, 59, tzinfo=UTC).astimezone(london)  # 01:59 BST
+    after = datetime(2026, 10, 25, 1, 0, tzinfo=UTC).astimezone(london)  # 01:00 GMT
+    out = _every_minute([{"t": before, "n": 3}, {"t": after, "n": 4}])
+    assert [(r["t"].astimezone(UTC).strftime("%H:%M"), r["n"]) for r in out] == [("00:59", 3), ("01:00", 4)]
+
+
+def test_the_last_day_of_the_calendar_is_refused():
+    with pytest.raises(ValueError, match="out of range"):
+        window(date.max, None, None)
