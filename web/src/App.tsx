@@ -5,9 +5,10 @@ import { useSearchParams } from "react-router";
 import { ActivityChart } from "./components/ActivityChart";
 import { GuidePanel, InstrumentPanel } from "./components/Panels";
 import { SchemeSwitch } from "./components/SchemeSwitch";
-import { InstrumentTable, RawTable } from "./components/Tables";
+import { InstrumentTable, RawTable, rowKey } from "./components/Tables";
 import { Card, Empty, Pager, Segmented, Stat } from "./components/ui";
 import {
+  MAX_ROWS_OFFSET,
   PAGE,
   useFeeds,
   useGlossary,
@@ -49,6 +50,7 @@ function useView() {
     desc: params.get("desc") !== "0",
     page: Number(params.get("page") ?? 0),
     isin: params.get("isin"),
+    ccy: params.get("ccy"),
     interval: params.get("iv") ?? "5m",
     set,
   };
@@ -111,7 +113,7 @@ export function App() {
                   key={id}
                   type="button"
                   aria-current={feed?.id === id ? "page" : undefined}
-                  onClick={() => view.set({ feed: id, page: null, isin: null, q: null, sort: null, desc: null, tab: null })}
+                  onClick={() => view.set({ feed: id, page: null, isin: null, ccy: null, q: null, sort: null, desc: null, tab: null })}
                   className="flex h-9 w-full cursor-pointer items-center rounded-small px-3 text-left text-sm text-muted transition-colors duration-100 hover:bg-subtle hover:text-ink aria-[current=page]:bg-subtle aria-[current=page]:font-medium aria-[current=page]:text-ink"
                 >
                   {kind === "pre" ? "Quotes" : "Trades"}
@@ -166,7 +168,7 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
           label="Day"
           value={day.day}
           options={feed.days.map((d) => ({ value: d.day, label: dayLabel(d.day) }))}
-          onChange={(d) => view.set({ day: d, page: null, isin: null })}
+          onChange={(d) => view.set({ day: d, page: null, isin: null, ccy: null })}
         />
       </div>
       <WindowBar day={day} view={view} />
@@ -231,14 +233,17 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
   const summary = useSummary(scope);
   const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
   const instruments = useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page });
-  const rows = useRows(scope, null, view.tab === "rows" ? view.page : 0);
+  const rows = useRows(scope, null, null, view.tab === "rows" ? view.page : 0);
+  // A trades instrument is opened in one currency: "" for trades that state none.
+  const currency = feed.kind === "post" && view.isin ? (view.ccy ?? "") : null;
+  const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
   const glossary = useGlossary();
   const [typed, setTyped] = useState(view.q);
 
   if (summary.isPending) return <Card><Empty>Loading {day.day}…</Empty></Card>;
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
 
-  const selected = instruments.data?.items.find((i) => i.isin === view.isin);
+  const selected = instruments.data?.items.find((i) => rowKey(i) === selectedKey);
 
   return (
     <>
@@ -286,7 +291,9 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
           )}
         </div>
         {view.tab === "instruments" ? (
-          instruments.data ? (
+          instruments.isError ? (
+            <Empty>Could not load instruments: {instruments.error.message}</Empty>
+          ) : instruments.data ? (
             instruments.data.items.length === 0 ? (
               <Empty>{view.q ? `No instrument matches “${view.q}” in this window.` : "No instruments in this window."}</Empty>
             ) : (
@@ -296,9 +303,9 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
                   items={instruments.data.items}
                   sort={sort}
                   desc={view.desc}
-                  selected={view.isin}
+                  selected={selectedKey}
                   onSort={(key) => view.set({ sort: key, desc: key === sort && view.desc ? "0" : null, page: null })}
-                  onOpen={(isin) => view.set({ isin })}
+                  onOpen={(isin, ccy) => view.set({ isin, ccy })}
                 />
                 <Pager page={view.page} total={instruments.data.total} size={PAGE} onPage={(p) => view.set({ page: String(p) })} />
               </>
@@ -306,24 +313,33 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
           ) : (
             <Empty>Loading instruments…</Empty>
           )
+        ) : rows.isError ? (
+          <Empty>Could not load rows: {rows.error.message}</Empty>
         ) : rows.data ? (
           <>
             <RawTable data={rows.data} glossary={glossary.data} />
-            <Pager page={view.page} total={rows.data.total} size={200} onPage={(p) => view.set({ page: String(p) })} />
+            <Pager
+              page={view.page}
+              total={rows.data.total}
+              size={200}
+              maxOffset={MAX_ROWS_OFFSET}
+              onPage={(p) => view.set({ page: String(p) })}
+            />
           </>
         ) : (
           <Empty>Loading rows…</Empty>
         )}
       </Card>
       <InstrumentPanel
-        key={view.isin ?? ""}
+        key={selectedKey ?? ""}
         feed={feed}
         scope={scope}
         isin={view.isin}
+        currency={currency}
         row={selected}
         interval={view.interval}
         onInterval={(iv) => view.set({ iv })}
-        onClose={() => view.set({ isin: null })}
+        onClose={() => view.set({ isin: null, ccy: null })}
       />
     </>
   );

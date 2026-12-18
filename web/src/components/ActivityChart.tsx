@@ -2,8 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 import { epoch } from "../lib/format";
-
-const hhmm = (t: number) => new Date(t * 1000).toISOString().slice(11, 16);
+import { hhmm, shownIndex, windowEnd } from "../lib/view";
 
 /**
  * One measure over the day: trades or quote updates per minute, in the theme's chart colour.
@@ -22,6 +21,13 @@ export function ActivityChart({
   const data = useMemo(() => points.map((p) => ({ t: epoch(p.t), v: Number(p.n) })), [points]);
   const [active, setActive] = useState<number | null>(null);
   const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
+  // New points (another window, day or feed) invalidate indices into the old ones.
+  const [seen, setSeen] = useState(points);
+  if (seen !== points) {
+    setSeen(points);
+    setActive(null);
+    setDrag(null);
+  }
 
   if (data.length === 0) {
     return (
@@ -31,7 +37,7 @@ export function ActivityChart({
     );
   }
 
-  const shown = data[active ?? data.length - 1];
+  const shown = data[shownIndex(active, data.length)];
   const ticks = [0, 1 / 3, 2 / 3, 1].map((part) => data[Math.round(part * (data.length - 1))].t);
   const indexAt = (state: { activeTooltipIndex?: unknown }) => {
     const i = Number(state.activeTooltipIndex);
@@ -66,7 +72,7 @@ export function ActivityChart({
             onMouseUp={() => {
               if (drag && drag.from !== drag.to) {
                 const [a, b] = [Math.min(drag.from, drag.to), Math.max(drag.from, drag.to)];
-                onPick(hhmm(data[a].t), hhmm(data[b].t + 60));
+                onPick(hhmm(data[a].t), windowEnd(data[b].t));
               }
               setDrag(null);
             }}
@@ -85,7 +91,7 @@ export function ActivityChart({
             <XAxis dataKey="t" type="number" domain={["dataMin", "dataMax"]} hide />
             <YAxis hide />
             <Tooltip cursor={{ stroke: "var(--faint)", strokeWidth: 1 }} content={() => null} isAnimationActive={false} />
-            {drag && drag.from !== drag.to && (
+            {drag && drag.from !== drag.to && drag.from < data.length && drag.to < data.length && (
               <ReferenceArea x1={data[drag.from].t} x2={data[drag.to].t} fill="var(--faint)" fillOpacity={0.12} strokeOpacity={0} />
             )}
             <Area

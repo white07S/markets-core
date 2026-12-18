@@ -1,5 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 
+import { sameView } from "./view";
+
 export type Kind = "pre" | "post";
 
 export type Day = { day: string; files: number; rows: number; first: string | null; last: string | null };
@@ -67,6 +69,13 @@ function params(s: Scope, more: Record<string, string | number | boolean | null 
   return p.toString();
 }
 
+/** A trade's currency in a query: "" asks for trades that state none, null means not by currency. */
+const withCurrency = (query: string, currency: string | null) =>
+  currency === null ? query : `${query}&currency=${encodeURIComponent(currency)}`;
+
+/** The API's deepest offset for rows as published (python/src/markets_core/api.py, MAX_ROWS_OFFSET). */
+export const MAX_ROWS_OFFSET = 20_000;
+
 // The data of a day still being taken in changes each minute; a past day's does not.
 const live = (day: string) => (day === new Date().toISOString().slice(0, 10) ? 60_000 : false);
 
@@ -78,7 +87,6 @@ export const useSummary = (s: Scope) =>
     queryFn: () => get<Summary>(`/feeds/${s.feed}/summary?${params(s)}`),
     enabled: !!s.day,
     refetchInterval: live(s.day),
-    placeholderData: (previous) => previous,
   });
 
 export type InstrumentQuery = { q: string; sort: string; desc: boolean; page: number };
@@ -91,21 +99,25 @@ export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) =>
       get<Page<T>>(`/feeds/${s.feed}/instruments?${params(s, { q: p.q, sort: p.sort, desc: p.desc, limit: PAGE, offset: p.page * PAGE })}`),
     enabled: !!s.day,
     refetchInterval: live(s.day),
-    placeholderData: (previous) => previous,
+    // The previous page or sort may stand in while the next loads; a new feed, day or window may not.
+    placeholderData: (previous, query) => (sameView(query?.queryKey, ["instruments", s], 2) ? previous : undefined),
   });
 
-export const useRows = (s: Scope, isin: string | null, page: number, size = 200) =>
+/** Rows as published: the whole feed's, or one instrument's (in one currency, for trades). */
+export const useRows = (s: Scope, isin: string | null, currency: string | null, page: number, size = 200) =>
   useQuery({
-    queryKey: ["rows", s, isin, page, size],
-    queryFn: () => get<Rows>(`/feeds/${s.feed}/rows?${params(s, { isin, limit: size, offset: page * size })}`),
+    queryKey: ["rows", s, isin, currency, size, page],
+    queryFn: () =>
+      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, offset: page * size }), currency)}`),
     enabled: !!s.day,
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, query) => (sameView(query?.queryKey, ["rows", s, isin, currency, size], 5) ? previous : undefined),
   });
 
-export const useCandles = (s: Scope, isin: string | null, interval: string) =>
+/** Candles of one instrument; for trades, in one currency. */
+export const useCandles = (s: Scope, isin: string | null, currency: string | null, interval: string) =>
   useQuery({
-    queryKey: ["candles", s, isin, interval],
-    queryFn: () => get<Candle[]>(`/feeds/${s.feed}/candles?${params(s, { isin, interval })}`),
+    queryKey: ["candles", s, isin, currency, interval],
+    queryFn: () => get<Candle[]>(`/feeds/${s.feed}/candles?${withCurrency(params(s, { isin, interval }), currency)}`),
     enabled: !!s.day && !!isin,
     refetchInterval: live(s.day),
   });

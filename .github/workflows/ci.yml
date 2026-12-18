@@ -86,6 +86,8 @@ jobs:
         run: npm ci
       - name: tsc --noEmit
         run: npx tsc --noEmit
+      - name: vitest
+        run: npx vitest run
       - name: vite build
         run: npx vite build
 

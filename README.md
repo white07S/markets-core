@@ -77,13 +77,18 @@ use.
   (with its SHA-256) before loading it; loads each file in one transaction, exactly once.
 - **Normalises** the three layouts the feeds use (pre-trade, UK post-trade, EU post-trade) into
   `quotes` and `trades` hypertables, keeping every original line; a zero price is no order,
-  percentage-quoted bonds get the right notional, trades are placed by publication time.
+  percentage-quoted bonds get the right notional, trades are placed by publication time. What
+  cannot be read as published (a value that is not a number, a missing publication time) is
+  counted per file in `files.problems`, never silently changed; a trade without a publication
+  time is placed at its file's minute and flagged `published_estimated`. An empty or short
+  download is refused and fetched again on the next round.
 - **Aggregates** per minute and instrument in continuous aggregates (`quotes_1m`, `trades_1m`),
   refreshed for the minutes just loaded, so every view reads minutes, not rows.
 - **Names instruments** from [OpenFIGI](https://www.openfigi.com/api), preferring the home market's
   listing, within OpenFIGI's rate limits; unknown ISINs are asked again after a week.
 - **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/instruments`, `…/candles`, `…/rows`,
-  `/api/glossary`, `/healthz`) and the explorer: per feed and UTC day, a window picked by preset,
+  `/api/glossary`, `/healthz`) and the explorer, with trade figures per instrument and currency
+  (amounts in different currencies are never added together): per feed and UTC day, a window picked by preset,
   time or a drag on the activity chart; instruments sortable and searchable by name, ticker or
   ISIN; a panel per instrument with candles (1 minute to 1 hour) and its rows as published; the
   raw rows with flags and venue codes explained; a guide to the data; light and dark schemes.

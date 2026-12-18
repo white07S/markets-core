@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Drawer } from "vaul";
 
-import { useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
+import { MAX_ROWS_OFFSET, useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
 import { bps, compact, count, pct, price } from "../lib/format";
 import { CandleChart, INTERVALS } from "./CandleChart";
 import { RawTable } from "./Tables";
@@ -45,6 +45,7 @@ export function InstrumentPanel({
   feed,
   scope,
   isin,
+  currency,
   row,
   interval,
   onInterval,
@@ -53,17 +54,20 @@ export function InstrumentPanel({
   feed: Feed;
   scope: Scope;
   isin: string | null;
+  /** For trades, the one currency shown ("" for trades that state none); null for quotes. */
+  currency: string | null;
   row: QuoteRow | TradeRow | undefined;
   interval: string;
   onInterval: (interval: string) => void;
   onClose: () => void;
 }) {
-  const candles = useCandles(scope, isin, interval);
+  const candles = useCandles(scope, isin, currency, interval);
   const [page, setPage] = useState(0);
-  const rows = useRows(scope, isin, page, 100);
+  const rows = useRows(scope, isin, currency, page, 100);
   const glossary = useGlossary();
   const title = row?.name ?? isin ?? "";
-  const sub = [row?.name ? isin : null, row?.ticker, row?.security_type, feed.title].filter(Boolean).join(" · ");
+  const shownCurrency = currency === null ? null : currency || "no currency stated";
+  const sub = [row?.name ? isin : null, row?.ticker, row?.security_type, shownCurrency, feed.title].filter(Boolean).join(" · ");
 
   return (
     <Side open={!!isin} onClose={onClose} title={title} sub={sub}>
@@ -102,10 +106,12 @@ export function InstrumentPanel({
         )}
       </div>
       <div className="px-(--page-pad) pt-4 pb-2 text-xs font-medium text-muted">{feed.kind === "pre" ? "Quote updates" : "Trades"} as published</div>
-      {rows.data ? (
+      {rows.isError ? (
+        <Empty>Could not load rows: {rows.error.message}</Empty>
+      ) : rows.data ? (
         <>
           <RawTable data={rows.data} glossary={glossary.data} />
-          <Pager page={page} total={rows.data.total} size={100} onPage={setPage} />
+          <Pager page={page} total={rows.data.total} size={100} maxOffset={MAX_ROWS_OFFSET} onPage={setPage} />
         </>
       ) : (
         <Empty>Loading rows…</Empty>

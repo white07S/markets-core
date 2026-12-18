@@ -36,6 +36,7 @@ uv run pytest
 cd ../web
 npm ci
 npx tsc --noEmit
+npx vitest run
 npx vite build
 ```
 
