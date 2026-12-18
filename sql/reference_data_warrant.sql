@@ -36,6 +36,7 @@ INSERT INTO ref.source_record (source_record_id, source, record_key, retrieved_a
     (1191, 'gleif', 'ZZZZ00XBANK6E8G1J309', '2026-03-10 06:00Z', '{"legal_name":"Example Bank AG","jurisdiction":"DE","entity_status":"ACTIVE","registration_status":"ISSUED"}'),
     (1192, 'nna', 'QZ61804001W2', '2026-03-10 06:30Z', '{"isin":"QZ61804001W2","issuer_lei":"ZZZZ00XBANK6E8G1J309","description":"CALL WTS BRIGHTWATER 50 EUR 2027"}'),
     (1193, 'issuer-docs', 'example-bank/final-terms/QZ61804001W2.pdf', '2026-03-10 07:00Z', '{"isin":"QZ61804001W2","type":"call","style":"american","strike":"50.00","currency":"EUR","ratio":"0.1","expiry":"2027-12-17","settlement":"cash","underlying":"Brightwater Holdings N.V. ordinary shares","first_trading_day":"2026-03-12"}'),
+    (1195, 'venue-a', 'closing-prices:2026-03-09', '2026-03-10 06:45Z', '{"date":"2026-03-09","currency":"EUR","QZ51203311A9":"49.80","QZ51203312B5":"12.10"}'),
     (1194, 'venue-a', 'line:500021', '2026-03-10 07:00Z', '{"line":"500021","isin":"QZ61804001W2","mic":"ZXAB","currency":"EUR","ticker":"ZZBWW","admitted":"2026-03-12","last_trading_day":"2027-12-17"}');
 
 INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version,
@@ -59,7 +60,7 @@ INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_n
 INSERT INTO ref.resolution_evidence (resolution_id, source_record_id, role) VALUES
     (191, 1191, 'input'), (192, 1192, 'input'), (192, 1191, 'support'), (193, 1193, 'input'),
     (194, 1193, 'input'), (194, 1131, 'support'), (194, 1132, 'support'),
-    (195, 1193, 'input'), (195, 1131, 'support'), (195, 1132, 'support'),
+    (195, 1193, 'input'), (195, 1131, 'support'), (195, 1132, 'support'), (195, 1195, 'support'),
     (196, 1194, 'input');
 
 INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES

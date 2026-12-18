@@ -458,7 +458,7 @@ INSERT INTO ref.source_record (source_record_id, source, record_key, retrieved_a
 
     (1151, 'venue-a', 'line:200511', '2025-09-01 07:00Z', '{"line":"200511","isin":"QZ51203311A9","mic":"ZXAB","currency":"EUR","ticker":"ZZBWA","admitted":"2019-04-01"}'),
     (1152, 'venue-a', 'line:200512', '2025-09-01 07:00Z', '{"line":"200512","isin":"QZ51203312B5","mic":"ZXAB","currency":"EUR","ticker":"ZZBWB","admitted":"2019-04-01"}'),
-    (1153, 'venue-a', 'line:300731', '2025-09-01 07:00Z', '{"line":"300731","isin":"QZ73405503F0","mic":"ZXAB","currency":"EUR","notation":"PERC","admitted":"2025-06-12"}'),
+    (1153, 'venue-a', 'line:300731', '2025-09-01 07:00Z', '{"line":"300731","isin":"QZ73405503F0","mic":"ZXAB","currency":"EUR","notation":"PERC","admitted":"2025-06-12","last_trading_day":"2030-06-09"}'),
     (1154, 'venue-a', 'line:400155', '2025-09-01 07:00Z', '{"line":"400155","isin":"QZ90155070E9","mic":"ZXAB","currency":"EUR","ticker":"ZZNEE","admitted":"2021-03-15"}'),
 
     (1161, 'venue-f', 'product:XLC', '2025-09-15 07:00Z', '{"product":"XLC","name":"Example Large Cap 100 Index Futures","underlying_isin":"QZ11007000X2","multiplier":"10","unit":"index point","currency":"EUR","settlement":"cash","clearing_lei":"ZZZZ00XCLRG7B9D1F325","months":"Mar Jun Sep Dec","last_trading_day":"third Friday of the contract month"}'),
@@ -658,7 +658,8 @@ INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, cr
 INSERT INTO ref.listing_period (listing_id, valid, end_reason, known, resolution_id) VALUES
     (411, '[2019-04-01,)', NULL, '[2025-09-01 08:20Z,)', 151),
     (412, '[2019-04-01,)', NULL, '[2025-09-01 08:20Z,)', 152),
-    (413, '[2025-06-12,)', NULL, '[2025-09-01 08:20Z,)', 153),
+    -- The listed notes trade until they mature.
+    (413, '[2025-06-12,2030-06-10)', 'matured', '[2025-09-01 08:20Z,)', 153),
     (414, '[2021-03-15,)', NULL, '[2025-09-01 08:20Z,)', 154),
     -- A derivative's line ends at its expiry, known from the start.
     (415, '[2025-09-15,2026-06-20)', 'matured', '[2025-09-15 08:15Z,)', 165),
@@ -688,7 +689,7 @@ INSERT INTO ref.identifier (scheme, scope, value, entity_id, instrument_id, list
     ('venue_product', 'ZXFA', 'XLC', NULL, 219, NULL, '(,)', '[2025-09-15 08:00Z,)', 161),
     ('venue_line', 'ZXAA', '200511', NULL, NULL, 411, '[2019-04-01,)', '[2025-09-01 08:20Z,)', 151),
     ('venue_line', 'ZXAA', '200512', NULL, NULL, 412, '[2019-04-01,)', '[2025-09-01 08:20Z,)', 152),
-    ('venue_line', 'ZXAA', '300731', NULL, NULL, 413, '[2025-06-12,)', '[2025-09-01 08:20Z,)', 153),
+    ('venue_line', 'ZXAA', '300731', NULL, NULL, 413, '[2025-06-12,2030-06-10)', '[2025-09-01 08:20Z,)', 153),
     ('venue_line', 'ZXAA', '400155', NULL, NULL, 414, '[2021-03-15,)', '[2025-09-01 08:20Z,)', 154),
     ('venue_line', 'ZXFA', 'O-BWA-202606-C40', NULL, NULL, 415, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 165),
     ('venue_line', 'ZXFA', 'O-BWA-202606-C45', NULL, NULL, 416, '[2025-09-15,2026-06-20)', '[2025-09-15 08:15Z,)', 166),

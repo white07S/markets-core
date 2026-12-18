@@ -25,7 +25,8 @@
 --   RD002  a time that contradicts its decision (known, evidence retrieval, supersedes)
 --   RD003  a decision without evidence at commit
 --   RD004  evidence or alternatives added after their decision's transaction
---   RD005  a model deciding what only a rule or a person may (a merge, a contradiction)
+--   RD005  a model deciding what only a rule or a person may (a merge, a contradiction, or
+--          replacing an instrument relationship a rule or a person decided)
 --   RD006  a series link that contradicts the feed's key or reaches outside its listing
 --   RD007  a ticker or trading-line id outside its operating MIC for part of its range
 --   RD008  a decision whose basis omits a decision its facts rely on
@@ -337,6 +338,7 @@ CREATE INDEX IF NOT EXISTS instrument_relationship_related ON ref.instrument_rel
 
 -- Which terms table applies to which instrument class. A new family that shares another's terms
 -- (a warrant has an option's) is a row here, not a new table. Checked at commit (RD010).
+-- Append-only: a mapping is never withdrawn, so terms accepted under it stay valid.
 CREATE TABLE IF NOT EXISTS ref.terms_class (
     terms text NOT NULL CHECK (terms ~ '^[a-z][a-z0-9_]*_terms$'),
     class text NOT NULL REFERENCES ref.instrument_class,
@@ -1023,7 +1025,8 @@ END
 $$;
 
 -- At commit: terms sit only on an instrument of a class they apply to (ref.terms_class). The
--- class of an instrument never changes, so this needs no lock.
+-- class of an instrument never changes, and a terms_class row is never withdrawn (it is
+-- append-only), so what this check read stays true and it needs no lock.
 CREATE OR REPLACE FUNCTION ref.check_terms_class() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE cls text;
@@ -1037,13 +1040,39 @@ BEGIN
 END
 $$;
 
+-- At commit: a model never replaces an instrument relationship that a rule or a person decided.
+-- A relationship published as a model's is refused where, for an overlapping part of its range,
+-- the database already believed another related instrument on a decision that was not a model's
+-- (an underlying resolved by its ISIN, say). A rule or a person may correct it. The lock makes a
+-- concurrent writer's relationship visible to this check before it reads.
+CREATE OR REPLACE FUNCTION ref.check_relationship_override() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE prior bigint;
+BEGIN
+    PERFORM ref.lock_for_check('ref.instrument_relationship:' || NEW.instrument_id || ':' || NEW.kind);
+    IF ref.published_method(NEW.resolution_id) <> 'model' THEN RETURN NULL; END IF;
+    SELECT r.resolution_id INTO prior FROM ref.instrument_relationship r
+     WHERE r.instrument_id = NEW.instrument_id AND r.kind = NEW.kind AND r.related_id <> NEW.related_id
+       AND r.valid && NEW.valid AND lower(r.known) < lower(NEW.known)
+       AND ref.published_method(r.resolution_id) <> 'model'
+     LIMIT 1;
+    IF prior IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = format('instrument %s %s %s: decision %s derives from a model and would replace what decision %s decided',
+                             NEW.instrument_id, NEW.kind, NEW.related_id, NEW.resolution_id, prior);
+    END IF;
+    RETURN NULL;
+END
+$$;
+
 -- Wiring. BEFORE triggers fire in name order; constraint triggers are deferred to commit.
 DO $$
 DECLARE t text;
 BEGIN
     -- Append-only history and anchors.
     FOREACH t IN ARRAY ARRAY['source_record', 'resolution', 'resolution_evidence', 'resolution_alternative',
-                             'resolution_basis', 'legal_entity', 'instrument', 'venue', 'listing', 'series'] LOOP
+                             'resolution_basis', 'legal_entity', 'instrument', 'venue', 'listing', 'series',
+                             'terms_class'] LOOP
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_append_only BEFORE UPDATE OR DELETE ON ref.%I
                         FOR EACH ROW EXECUTE FUNCTION ref.forbid_change()', t);
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_truncate BEFORE TRUNCATE ON ref.%I
@@ -1076,7 +1105,8 @@ BEGIN
             'listing_period:INSERT OR UPDATE:check_listing_fit', 'identifier:INSERT OR UPDATE:check_isin_fit',
             'series_link:INSERT OR UPDATE:check_isin_fit', 'feed_convention:INSERT:check_convention',
             'debt_terms:INSERT:check_terms_class', 'option_terms:INSERT:check_terms_class',
-            'futures_product_terms:INSERT:check_terms_class', 'futures_contract_terms:INSERT:check_terms_class'] LOOP
+            'futures_product_terms:INSERT:check_terms_class', 'futures_contract_terms:INSERT:check_terms_class',
+            'instrument_relationship:INSERT:check_relationship_override'] LOOP
         EXECUTE format('DROP TRIGGER IF EXISTS %I ON ref.%I', 'g90_' || split_part(t, ':', 3), split_part(t, ':', 1));
         EXECUTE format('CREATE CONSTRAINT TRIGGER %I AFTER %s ON ref.%I DEFERRABLE INITIALLY DEFERRED
                         FOR EACH ROW EXECUTE FUNCTION ref.%I()', 'g90_' || split_part(t, ':', 3),
@@ -1126,6 +1156,27 @@ LANGUAGE sql STABLE AS $$
                                  AND isin.valid @> on_date AND isin.known @> known_at
     LEFT JOIN ref.identifier tk ON tk.listing_id = l.listing_id AND tk.scheme = 'ticker'
                                AND tk.valid @> on_date AND tk.known @> known_at
+$$;
+
+-- The option series on market p_mic (the line's MIC or its operating MIC) whose underlying is
+-- p_underlying_id and whose terms, every column of ref.option_terms, equal p_terms on on_date:
+-- the identity rule of an option series (docs, section 11). A term missing from p_terms matches
+-- only a term that is NULL, so a record that lacks a term matches nothing it would need.
+CREATE OR REPLACE FUNCTION ref.option_series_with_terms(p_mic text, p_underlying_id bigint, p_terms jsonb,
+                                                        on_date date, known_at timestamptz)
+RETURNS TABLE (instrument_id bigint)
+LANGUAGE sql STABLE AS $$
+    SELECT t.instrument_id
+    FROM ref.option_terms t
+    JOIN ref.instrument i ON i.instrument_id = t.instrument_id AND i.class = 'option_series'
+    WHERE t.valid @> on_date AND t.known @> known_at
+      AND jsonb_strip_nulls(to_jsonb(t) - 'instrument_id' - 'valid' - 'known' - 'resolution_id' - 'outcome')
+          = jsonb_strip_nulls(p_terms)
+      AND EXISTS (SELECT 1 FROM ref.instrument_relationship r
+                   WHERE r.instrument_id = t.instrument_id AND r.kind = 'has_underlying'
+                     AND r.related_id = p_underlying_id AND r.valid @> on_date AND r.known @> known_at)
+      AND EXISTS (SELECT 1 FROM ref.listings_as_of(on_date, known_at) l
+                   WHERE l.instrument_id = t.instrument_id AND p_mic IN (l.mic, l.operating_mic))
 $$;
 
 -- What each series was, and by which decision; `method` is the published one.
