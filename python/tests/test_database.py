@@ -272,10 +272,52 @@ def test_sizes_without_data_has_no_daily_average_or_raw_estimate(conn):
     for name in ("quotes", "trades"):
         assert report[name]["chunks"] == []
         assert report[name]["sample_rows"] == 0 and report[name]["raw_share_estimate"] is None
+        assert report[name]["before_bytes"] is report[name]["after_bytes"] is None
+
+
+def test_sizes_measures_every_segment_each_day(conn):
+    conn.execute("CALL remove_columnstore_policy('quotes')")
+    # Each day starts with more than 1,000 narrow lines from one segment.
+    # The second segment changes width across days, so a table-wide ratio cannot serve both.
+    for day, width in [("2026-01-05", 200), ("2026-01-08", 1000)]:
+        conn.execute(
+            """INSERT INTO quotes (ts, feed, isin, file, line, raw)
+               SELECT %s::timestamp AT TIME ZONE 'UTC', 'example', CASE WHEN i <= 1200 THEN 'A' ELSE 'B' END,
+                      'quotes.csv', i, repeat('x', CASE WHEN i <= 1200 THEN 10 ELSE %s END)
+               FROM generate_series(1, 2000) i""",
+            [day, width],
+        )
+    chunk = conn.execute(
+        "SELECT show_chunks('quotes', older_than => '2026-01-06 00:00Z'::timestamptz)::text AS name"
+    ).fetchone()["name"]
+    conn.execute("CALL convert_to_columnstore(%s::regclass)", [chunk])
+    quotes = sizes.report(conn)["quotes"]
+    expected = conn.execute(
+        """SELECT (ts AT TIME ZONE 'UTC')::date AS day,
+                  sum(pg_column_size(raw))::float8 / sum(pg_column_size(q)) AS share
+           FROM quotes q GROUP BY ROLLUP (1) ORDER BY day"""
+    ).fetchall()
+    assert quotes["raw_share_estimate"] == pytest.approx(expected[-1]["share"])
+    assert quotes["sample_rows"] == 4000
+    for chunk, actual in zip(quotes["chunks"], expected[:-1], strict=True):
+        assert chunk["day"] == actual["day"].isoformat()
+        assert chunk["sample_rows"] == 2000
+        assert chunk["raw_share_estimate"] == pytest.approx(actual["share"])
+        assert chunk["raw_share_sampling_error"] == 0
+        assert "full scan" in chunk["raw_share_method"]
+        assert "logical row bytes" in chunk["raw_share_method"]
+
+
+def test_sizes_rejects_non_daily_chunks(conn):
+    conn.execute("SELECT set_chunk_time_interval('quotes', INTERVAL '7 days')")
+    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
+    with pytest.raises(ValueError, match="quotes.*UTC day"):
+        sizes.report(conn)
 
 
 def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys):
     conn.execute("CALL remove_columnstore_policy('quotes')")
+    conn.execute("CALL remove_columnstore_policy('trades')")
     store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
     store(conn, BY_ID["lse-post"], POST_FILE, POST_UK)
     refresh(conn)
@@ -309,20 +351,40 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys):
     for key in ("before_bytes", "after_bytes"):
         assert quotes[key] == first[key] > 0
         assert last[key] is None
+    assert first["after_bytes"] < first["before_bytes"]
     for row in [*report.values(), first, last]:
         assert row["total_bytes"] == row["table_bytes"] + row["index_bytes"] + row["toast_bytes"] > 0
         assert row["index_bytes"] > 0 and row["toast_bytes"] >= 0
     for name in ("files", *migrate.RETAINED):
         row = report[name]
         assert row["table_bytes"] > 0
-        assert row["days_held"] == (1 if name.startswith("trades") else 2)
-        assert row["per_day"]["total_bytes"] == row["total_bytes"] / row["days_held"]
+        days = 1 if name.startswith("trades") else 2
+        assert row["days_held"] == days
+        assert row["per_day"]["total_bytes"] == row["total_bytes"] / days
     assert quotes["sample_rows"] == 6 and report["trades"]["sample_rows"] == 5
     for name in ("quotes", "trades"):
-        assert 0 < report[name]["raw_share_estimate"] < 1
+        row = report[name]
+        assert sum(c["total_bytes"] for c in row["chunks"]) <= row["total_bytes"]
+        share = conn.execute(
+            f"SELECT sum(pg_column_size(raw))::float8 / sum(pg_column_size(t)) AS share FROM {name} t"
+        ).fetchone()["share"]
+        assert row["raw_share_estimate"] == pytest.approx(share)
+        assert row["raw_share_sampling_error"] == 0
+        if name == "trades":
+            assert row["chunks"][0]["raw_share_estimate"] == pytest.approx(share)
+    assert report["trades"]["before_bytes"] is report["trades"]["after_bytes"] is None
 
     monkeypatch.setattr(sys, "argv", ["markets-sizes"])
     sizes.main()
     text = capsys.readouterr().out
     assert "quotes_1m" in text and "1 compressed  1 uncompressed" in text
-    assert "raw share estimate" in text and "2026-01-08" in text
+    assert "aggregates use source days" in text
+    assert "compressed chunks only" in text
+    assert "full scan" in text and "logical row bytes" in text and "sampling error 0%" in text.lower()
+    assert "on-disk" in text.lower()
+    lines = text.splitlines()
+    index = next(i for i, line in enumerate(lines) if line.startswith("quotes "))
+    assert lines[index + 1].split()[:4] == ["average", "per", "day", f"{quotes['total_bytes'] / 2:,.0f}"]
+    daily = next(line for line in lines if line.startswith("2026-01-08"))
+    assert daily.split()[:3] == ["2026-01-08", "no", f"{last['total_bytes']:,}"]
+    assert daily.split()[-1] == f"{last['raw_share_estimate']:.1%}"
