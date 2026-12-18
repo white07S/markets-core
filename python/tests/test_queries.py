@@ -1,9 +1,9 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from markets_core.queries import _cells, _every_minute, window
+from markets_core.queries import _cells, _every_minute, coverage_of, window
 
 
 def test_a_window_is_the_whole_day_unless_bounded():
@@ -37,3 +37,32 @@ def test_minutes_are_counted_in_utc_across_a_clock_change():
 def test_the_last_day_of_the_calendar_is_refused():
     with pytest.raises(ValueError, match="out of range"):
         window(date.max, None, None)
+
+
+def test_a_day_without_gaps_expects_its_first_to_its_last_file():
+    c = coverage_of({time(8, 0): True, time(8, 1): False, time(8, 2): True})
+    assert c == {
+        "first": time(8, 0),
+        "last": time(8, 2),
+        "expected": 3,
+        "seen": 2,
+        "empty": 1,
+        "missing": 0,
+        "gaps": [],
+    }
+
+
+def test_runs_of_missing_minutes_are_gaps_and_counted():
+    c = coverage_of({time(7, 58): True, time(8, 0): True, time(8, 4): False, time(8, 5): True})
+    assert c["gaps"] == [{"from": time(7, 59), "to": time(7, 59)}, {"from": time(8, 1), "to": time(8, 3)}]
+    assert (c["expected"], c["seen"], c["empty"], c["missing"]) == (8, 3, 1, 4)
+    assert c["seen"] + c["empty"] + c["missing"] == c["expected"]
+
+
+def test_a_gap_can_run_across_the_hour_and_a_day_may_have_one_file_or_none():
+    c = coverage_of({time(23, 58): True, time(0, 0): True})
+    assert c["gaps"] == [{"from": time(0, 1), "to": time(23, 57)}] and c["missing"] == 23 * 60 + 57
+    assert coverage_of({time(12, 0): False})["expected"] == 1
+    assert coverage_of({}) == {
+        "first": None, "last": None, "expected": 0, "seen": 0, "empty": 0, "missing": 0, "gaps": []
+    }  # fmt: skip

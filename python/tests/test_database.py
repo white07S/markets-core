@@ -380,6 +380,36 @@ def test_a_changed_definition_is_rebuilt_and_a_newer_schema_refused(conn, caplog
         migrate.migrate(conn, None)
 
 
+def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn, store):
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    header_only = PRE.splitlines()[0] + "\n"
+    for minute, text in (("10_00", PRE), ("10_01", header_only), ("10_04", PRE), ("10_07", PRE)):
+        store(conn, pre, f"XLON-pre-2026-01-05T{minute}.csv", text)
+    # Another feed, and the same feed on another day, fill none of these gaps.
+    store(conn, post, "XLON-post-2026-01-05T10_02.csv", POST_UK)
+    store(conn, pre, "XLON-pre-2026-01-06T10_02.csv", PRE)
+
+    c = queries.coverage(conn, pre, date(2026, 1, 5))
+    assert (c["first"].isoformat(), c["last"].isoformat()) == ("10:00:00", "10:07:00")
+    assert (c["expected"], c["seen"], c["empty"], c["missing"]) == (8, 3, 1, 4)
+    assert [(g["from"].isoformat(), g["to"].isoformat()) for g in c["gaps"]] == [
+        ("10:02:00", "10:03:00"),
+        ("10:05:00", "10:06:00"),
+    ]
+    assert queries.coverage(conn, pre, date(2026, 1, 7))["expected"] == 0
+
+
+def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn, store):
+    pre = BY_ID["lse-pre"]
+    header, line = PRE.splitlines()[:2]
+    no_isin = line.rsplit(";", 1)[0] + ";"  # the line without its ISIN: skipped and counted
+    store(conn, pre, "XLON-pre-2026-01-05T10_00.csv", header + "\n")
+    assert len(store(conn, pre, "XLON-pre-2026-01-05T10_01.csv", f"{header}\n{no_isin}\n").rows) == 0
+
+    c = queries.coverage(conn, pre, date(2026, 1, 5))
+    assert (c["expected"], c["seen"], c["empty"], c["missing"]) == (2, 1, 1, 0)
+
+
 def test_open_and_close_follow_priced_trades_across_venues(conn, store):
     """Within one minute: venue A trades at 10, venue B at 12, then A reports a trade without a
     price. The close is 12, the last priced trade, not A's 10 because A's last report is later."""

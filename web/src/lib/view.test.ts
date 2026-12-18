@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { endAfter, lastMinuteOf, outcome, pageCount, sameView, shownIndex, windowEnd } from "./view";
+import { chartDomain, coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, windowEnd } from "./view";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -73,5 +73,81 @@ describe("outcome", () => {
   it("shows loading until there is data, then the data", () => {
     expect(outcome({ isError: false, error: null, data: undefined })).toEqual({ state: "loading" });
     expect(outcome({ isError: false, error: null, data: 1 })).toEqual({ state: "ready", data: 1 });
+  });
+});
+
+describe("gaps", () => {
+  const spans = gapSpans("2026-01-05", [
+    { from: "10:02:00", to: "10:03:00" },
+    { from: "10:06:00", to: "10:06:00" },
+  ]);
+
+  it("reads the API's gaps as minutes of the day, in UTC", () => {
+    expect(spans).toEqual([
+      { from: at("2026-01-05T10:02:00Z"), to: at("2026-01-05T10:03:00Z") },
+      { from: at("2026-01-05T10:06:00Z"), to: at("2026-01-05T10:06:00Z") },
+    ]);
+  });
+
+  it("shades each missing minute half a minute either side, so a single one shows", () => {
+    expect(gapAreas(spans, at("2026-01-05T10:00:00Z"), at("2026-01-05T10:10:00Z"))).toEqual([
+      { x1: at("2026-01-05T10:01:30Z"), x2: at("2026-01-05T10:03:30Z") },
+      { x1: at("2026-01-05T10:05:30Z"), x2: at("2026-01-05T10:06:30Z") },
+    ]);
+  });
+
+  it("cuts gaps to the chart's span and leaves out those outside it", () => {
+    expect(gapAreas(spans, at("2026-01-05T10:03:00Z"), at("2026-01-05T10:05:00Z"))).toEqual([
+      { x1: at("2026-01-05T10:03:00Z"), x2: at("2026-01-05T10:03:30Z") },
+    ]);
+    expect(gapAreas(spans, at("2026-01-05T11:00:00Z"), at("2026-01-05T12:00:00Z"))).toEqual([]);
+  });
+
+  it("gives a chart of one minute an area with width", () => {
+    const t = at("2026-01-05T10:06:00Z");
+    expect(gapAreas(spans, t, t)).toEqual([{ x1: t - 30, x2: t + 30 }]);
+    expect(chartDomain(t, t)).toEqual([t - 30, t + 30]);
+    expect(chartDomain(t, t + 60)).toEqual([t, t + 60]);
+  });
+
+  it("knows which minutes had no file", () => {
+    expect(missingAt(spans, at("2026-01-05T10:03:00Z"))).toBe(true);
+    expect(missingAt(spans, at("2026-01-05T10:04:00Z"))).toBe(false);
+    expect(missingAt([], at("2026-01-05T10:03:00Z"))).toBe(false);
+  });
+});
+
+describe("coverageNote", () => {
+  it("says how many minutes are missing, and empty ones when there are any", () => {
+    expect(coverageNote({ expected: 600, empty: 0, missing: 3 })).toBe("3 minutes missing");
+    expect(coverageNote({ expected: 600, empty: 1, missing: 1 })).toBe("1 minute missing · 1 minute empty");
+    expect(coverageNote({ expected: 1440, empty: 0, missing: 1200 })).toBe("1,200 minutes missing");
+  });
+  it("says so when nothing is missing, and nothing for a day without files", () => {
+    expect(coverageNote({ expected: 600, empty: 2, missing: 0 })).toBe("no minutes missing · 2 minutes empty");
+    expect(coverageNote({ expected: 0, empty: 0, missing: 0 })).toBe("");
+  });
+});
+
+describe("sessionSpan", () => {
+  const session = { first: "08:00:00", last: "16:30:00" };
+  it("is the session for the whole day, and the window cut to it otherwise", () => {
+    expect(sessionSpan("2026-01-05", "", "", session)).toEqual({ from: at("2026-01-05T08:00:00Z"), to: at("2026-01-05T16:30:00Z") });
+    expect(sessionSpan("2026-01-05", "07:00", "09:00", session)).toEqual({ from: at("2026-01-05T08:00:00Z"), to: at("2026-01-05T08:59:00Z") });
+    expect(sessionSpan("2026-01-05", "16:00", "24:00", session)).toEqual({ from: at("2026-01-05T16:00:00Z"), to: at("2026-01-05T16:30:00Z") });
+  });
+  it("is nothing outside the session or without one", () => {
+    expect(sessionSpan("2026-01-05", "17:00", "18:00", session)).toBeNull();
+    expect(sessionSpan("2026-01-05", "", "", { first: null, last: null })).toBeNull();
+  });
+});
+
+describe("everyMinute", () => {
+  const p = (hhmm: string, v: number) => ({ t: at(`2026-01-05T${hhmm}:00Z`), v });
+  it("covers the span where no point falls, and keeps points outside it", () => {
+    const span = { from: p("10:00", 0).t, to: p("10:02", 0).t };
+    expect(everyMinute([p("10:01", 4), p("10:03", 2)], span)).toEqual([p("10:00", 0), p("10:01", 4), p("10:02", 0), p("10:03", 2)]);
+    expect(everyMinute([], span)).toEqual([p("10:00", 0), p("10:01", 0), p("10:02", 0)]);
+    expect(everyMinute([], null)).toEqual([]);
   });
 });
