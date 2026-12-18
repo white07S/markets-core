@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-18
+
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,
   the schema step, the collector and the API with the explorer (on `localhost:7100`) from one
   image (`Dockerfile`), with an optional S3-compatible store under the profile `s3` (Versity S3
