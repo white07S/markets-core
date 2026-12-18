@@ -42,12 +42,17 @@ docker compose up --detach
 
 and open <http://localhost:7100>. That builds the image, starts TimescaleDB, applies the schema,
 then starts the collector and the API with the explorer. On first start the collector takes in
-the two days the source keeps, oldest first, so the explorer fills as it goes. Edit
-`markets.toml` to choose the feeds and the rest (see [Configuration](#configuration)), then
-`docker compose up --detach` again. `docker compose logs -f collector` shows what it takes in;
-`docker compose down` stops everything and keeps the data, `docker compose down --volumes`
-deletes it. [Deployment](#deployment) has the services, a database of your own and the S3
-store.
+the two days the source keeps, oldest first, so the explorer fills as it goes.
+`docker compose logs -f collector` shows what it takes in; `docker compose down` stops
+everything and keeps the data, `docker compose down --volumes` deletes it.
+[Deployment](#deployment) has the services, a database of your own and the S3 store.
+
+`markets.toml` chooses the feeds and the rest (see [Configuration](#configuration)). Every
+program reads it once, when it starts. After editing `markets.toml`, apply it with:
+
+```sh
+docker compose up --detach
+```
 
 ### Without Docker
 
