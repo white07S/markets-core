@@ -4,7 +4,7 @@ import { sameView } from "./view";
 
 export type Kind = "pre" | "post";
 
-/** A day taken in: its minute files, how many of them the per-minute aggregates cover yet, its rows and session. */
+/** A UTC day on which the feed holds rows: the minute files with rows held that day, how many of them the per-minute aggregates cover yet, their rows, the first and last minute. */
 export type Day = { day: string; files: number; aggregated: number; rows: number; first: string | null; last: string | null };
 
 export type Feed = { id: string; title: string; kind: Kind; venue: string; region: string; days: Day[] };
@@ -66,7 +66,8 @@ export type TradeRow = Named & {
 };
 
 export type Page<T> = { total: number; items: T[] };
-export type Rows = { total: number; columns: string[]; rows: (string | null)[][] };
+/** Lines as published. A part is a run of lines whose files share a header: each keeps its own columns. */
+export type Rows = { total: number; parts: { columns: string[]; rows: (string | null)[][] }[] };
 export type Candle = { t: string; open: number; high: number; low: number; close: number; volume: number | null };
 export type Glossary = { flags: Record<string, string>; mics: Record<string, string>; notes: string[] };
 

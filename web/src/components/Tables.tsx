@@ -130,59 +130,60 @@ export function InstrumentTable({
 const FLAG_COLUMNS = new Set(["mifidFlags", "Flags"]);
 const MIC_COLUMNS = new Set(["venueOfExecution", "Venue of execution", "venueOfPublication", "Venue of Publication", "Venue of publication"]);
 
-/** The file's own columns and values, as published. Flags and venue codes explain themselves on hover. */
+/** Each file's own columns and values, as published: when a file's header differs from the line
+ * before, its lines start under a header row of their own. Flags and venue codes explain themselves on hover. */
 export function RawTable({ data, glossary }: { data: Rows; glossary?: Glossary }) {
   return (
     <div className="max-h-[70vh] overflow-auto">
       <table className="border-separate border-spacing-0">
-        <thead>
-          <tr>
-            {data.columns.map((c) => (
-              <th key={c} scope="col" className={th}>
-                {c}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {data.rows.map((row, i) => (
-            <tr key={i} className="hover:bg-subtle">
-              {row.map((v, j) => {
-                const column = data.columns[j];
-                if (v && FLAG_COLUMNS.has(column)) {
-                  const flags = v.split(",").filter(Boolean);
-                  return (
-                    <td key={j} className={td}>
-                      {flags.length === 0 ? (
-                        <span className="text-faint">none</span>
-                      ) : (
-                        flags.map((f) => (
-                          <abbr key={f} title={glossary?.flags[f] ?? "See LSEG's GTP specification"} className="mr-1.5 no-underline">
-                            {f}
-                          </abbr>
-                        ))
-                      )}
-                    </td>
-                  );
-                }
-                if (v && MIC_COLUMNS.has(column)) {
-                  return (
-                    <td key={j} className={td}>
-                      <abbr title={glossary?.mics[v] ?? v} className="no-underline">
-                        {v}
-                      </abbr>
-                    </td>
-                  );
-                }
-                return (
-                  <td key={j} className={td}>
-                    {v === null || v === "" ? <span className="text-faint">–</span> : v}
-                  </td>
-                );
-              })}
+        {data.parts.map((part, p) => (
+          <tbody key={p}>
+            <tr>
+              {part.columns.map((c, j) => (
+                <th key={j} scope="col" className={th}>
+                  {c}
+                </th>
+              ))}
             </tr>
-          ))}
-        </tbody>
+            {part.rows.map((row, i) => (
+              <tr key={i} className="hover:bg-subtle">
+                {row.map((v, j) => {
+                  const column = part.columns[j];
+                  if (v && FLAG_COLUMNS.has(column)) {
+                    const flags = v.split(",").filter(Boolean);
+                    return (
+                      <td key={j} className={td}>
+                        {flags.length === 0 ? (
+                          <span className="text-faint">none</span>
+                        ) : (
+                          flags.map((f) => (
+                            <abbr key={f} title={glossary?.flags[f] ?? "See LSEG's GTP specification"} className="mr-1.5 no-underline">
+                              {f}
+                            </abbr>
+                          ))
+                        )}
+                      </td>
+                    );
+                  }
+                  if (v && MIC_COLUMNS.has(column)) {
+                    return (
+                      <td key={j} className={td}>
+                        <abbr title={glossary?.mics[v] ?? v} className="no-underline">
+                          {v}
+                        </abbr>
+                      </td>
+                    );
+                  }
+                  return (
+                    <td key={j} className={td}>
+                      {v === null || v === "" ? <span className="text-faint">–</span> : v}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        ))}
       </table>
     </div>
   );

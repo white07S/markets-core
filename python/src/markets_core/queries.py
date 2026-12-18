@@ -38,12 +38,23 @@ def _offset(hhmm: str) -> timedelta:
 
 
 def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
-    """Per feed, the days taken in, with the minute files of each, how many of those the per-minute
-    aggregates cover yet (`aggregated`), and their span."""
+    """Per feed, the UTC days on which it holds rows, newest first: the minute files with rows
+    held that day, how many of those the per-minute aggregates cover yet (`aggregated`), how many
+    rows, and the minutes of the first and last of them.
+
+    A day is that of the rows' partition time, the same day a window reads, so a file published
+    just before midnight can count on the next day. Rows are held while the chunk they went into
+    exists (table file_days): retention drops whole chunks, and a chunk made again for a later
+    file is a new one, so a day comes back only with the rows of files loaded since. Header-only
+    files hold no rows and are not counted."""
     out: dict[str, list[dict]] = {}
     for r in conn.execute(
-        "SELECT feed, day, count(*) AS files, count(aggregated_at) AS aggregated, sum(rows) AS rows,"
-        " min(minute) AS first, max(minute) AS last FROM files GROUP BY feed, day ORDER BY feed, day DESC"
+        """SELECT d.feed, d.day, count(*) AS files, count(f.aggregated_at) AS aggregated, sum(d.rows) AS rows,
+                  date_trunc('minute', min(d.first_at) AT TIME ZONE 'UTC')::time AS first,
+                  date_trunc('minute', max(d.last_at) AT TIME ZONE 'UTC')::time AS last
+           FROM file_days d JOIN files f USING (feed, name)
+           WHERE d.chunk IN (SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks)
+           GROUP BY d.feed, d.day ORDER BY d.feed, d.day DESC"""
     ):
         out.setdefault(r["feed"], []).append(
             {k: r[k] for k in ("day", "files", "aggregated", "rows", "first", "last")}
@@ -264,7 +275,8 @@ def rows(
     currency: str | None = None,
 ):
     """The lines as published, in order, with the total from the aggregates; for trades,
-    optionally only those in one currency."""
+    optionally only those in one currency. Each line is read with the header of the file it came
+    from: `parts` are runs of consecutive lines whose files share a header, each with its columns."""
     table, at, view, n = (
         ("quotes", "ts", "quotes_1m", "updates")
         if feed.kind == "pre"
@@ -278,15 +290,21 @@ def rows(
     total = conn.execute(
         f"SELECT coalesce(sum({n}), 0)::bigint AS n FROM {view} WHERE {vwhere}", p
     ).fetchone()["n"]
+    # Every row's file is in `files`: both are written in one transaction (ingest.store).
     lines = conn.execute(
-        f"SELECT raw FROM {table} WHERE {where} ORDER BY {at}, file, line LIMIT %s OFFSET %s",
-        p + [limit, offset],
+        f"""SELECT x.raw, f.header
+            FROM (SELECT raw, file, {at} AS at, line FROM {table} WHERE {where}
+                  ORDER BY {at}, file, line LIMIT %s OFFSET %s) x
+            JOIN files f ON f.feed = %s AND f.name = x.file
+            ORDER BY x.at, x.file, x.line""",
+        p + [limit, offset, feed.id],
     ).fetchall()
-    header = conn.execute(
-        "SELECT header FROM files WHERE feed = %s ORDER BY day DESC, minute DESC LIMIT 1", [feed.id]
-    ).fetchone()
-    columns = header["header"] if header else []
-    return {"total": total, "columns": columns, "rows": [_cells(r["raw"], len(columns)) for r in lines]}
+    parts: list[dict] = []
+    for r in lines:
+        if not parts or parts[-1]["columns"] != r["header"]:
+            parts.append({"columns": r["header"], "rows": []})
+        parts[-1]["rows"].append(_cells(r["raw"], len(r["header"])))
+    return {"total": total, "parts": parts}
 
 
 def _every_minute(counts: list[dict]) -> list[dict]:

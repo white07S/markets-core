@@ -47,6 +47,19 @@ no stable API: a minor version may change any public item, and the entry says ho
   recomputes days from the rows. Schema version 4: run `markets-migrate`, which builds the
   summaries of every day held, before restarting the collector and the API.
 
+- `/api/feeds` lists the UTC days on which each feed still holds rows, by the rows' partition
+  time (the day a window reads), with the files, rows and first and last minute held that day.
+  A day dropped by `retention.days` is no longer offered, and a file loaded later for an
+  expired day brings back only its own rows. Days with only header-only files are not listed.
+  New table `file_days` (schema version 5): `markets-migrate` fills it once from the rows
+  already held, which reads every row and can take minutes on a large database.
+
+- Breaking: `GET /api/feeds/{feed}/rows` returns `{"total", "parts": [{"columns", "rows"}]}`
+  instead of `{"total", "columns", "rows"}`. Each line is shown under the header of the file it
+  came from; a part is a run of lines whose files share a header, so a column the feed added,
+  removed or moved no longer mislabels older lines. The explorer starts a new header row where
+  the header changes.
+
 ## [0.1.0] - 2026-12-18
 
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,

@@ -46,7 +46,7 @@ const INSTRUMENT: TradeRow = {
 };
 const INSTRUMENTS: Page<TradeRow> = { total: 1, items: [INSTRUMENT] };
 
-const ROWS: Rows = { total: 450, columns: ["isin", "price"], rows: [[INSTRUMENT.isin, "10"]] };
+const ROWS: Rows = { total: 450, parts: [{ columns: ["isin", "price"], rows: [[INSTRUMENT.isin, "10"]] }] };
 
 /**
  * The answers the stand-in gives at once. A path not listed (or deleted by a test) is held: it

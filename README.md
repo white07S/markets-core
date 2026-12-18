@@ -167,7 +167,7 @@ use.
   (amounts in different currencies are never added together): per feed and UTC day, a window picked by preset,
   time or a drag on the activity chart; instruments sortable and searchable by name, ticker or
   ISIN; each day's coverage (below); a panel per instrument with candles (1 minute to 1 hour) and its rows as published; the
-  raw rows with flags and venue codes explained; a guide to the data; light and dark schemes.
+  raw rows under each file's own header, with flags and venue codes explained; a guide to the data; light and dark schemes.
 
 - **Reports coverage** per feed and UTC day (`/api/feeds/{feed}/coverage?day=YYYY-MM-DD`). No
   feed publishes its schedule, so the minutes expected are its observed session: every minute

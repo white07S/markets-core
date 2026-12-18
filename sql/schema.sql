@@ -37,6 +37,23 @@ CREATE INDEX IF NOT EXISTS files_day ON files (feed, day);
 CREATE INDEX IF NOT EXISTS files_pending_upload ON files (feed, name)
     WHERE uploaded_at IS NULL AND sha256 IS NOT NULL;
 
+-- Where each file's rows are held: per UTC day of their partition time (a minute file's rows can
+-- fall on the next day), how many, their first and last time, and the chunk they went into.
+-- Retention drops whole chunks and leaves this table alone; an entry is held while its chunk
+-- exists. A chunk dropped and made again for a later file has a new name, so the old entries
+-- stay gone. Header-only files hold no rows and have no entry.
+CREATE TABLE IF NOT EXISTS file_days (
+    feed     text        NOT NULL,
+    name     text        NOT NULL,
+    day      date        NOT NULL,
+    rows     integer     NOT NULL,
+    first_at timestamptz NOT NULL,
+    last_at  timestamptz NOT NULL,
+    chunk    text        NOT NULL,          -- schema.name of the hypertable chunk
+    PRIMARY KEY (feed, name, day),
+    FOREIGN KEY (feed, name) REFERENCES files (feed, name)
+);
+
 -- Changed resends await review here. Version 1 is the published row in files.
 -- The first resend of a legacy file can have an unknown predecessor digest.
 CREATE TABLE IF NOT EXISTS file_versions (
@@ -117,6 +134,27 @@ CREATE TABLE IF NOT EXISTS trades (
 );
 SELECT create_hypertable('trades', by_range('published', INTERVAL '1 day'), if_not_exists => true);
 ALTER TABLE trades ADD COLUMN IF NOT EXISTS published_estimated boolean NOT NULL DEFAULT false;
+
+-- Upgrading to file_days: describe the rows already held, once. This reads every row; later
+-- runs find entries and skip it. Rows without a files record are not described.
+INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)
+SELECT r.feed, r.file, r.day, r.n, r.first_at, r.last_at, format('%I.%I', c.chunk_schema, c.chunk_name)
+FROM (
+    SELECT 'quotes' AS tbl, feed, file, (ts AT TIME ZONE 'UTC')::date AS day,
+           count(*) AS n, min(ts) AS first_at, max(ts) AS last_at
+    FROM quotes GROUP BY 1, 2, 3, 4
+    UNION ALL
+    SELECT 'trades', feed, file, (published AT TIME ZONE 'UTC')::date,
+           count(*), min(published), max(published)
+    FROM trades GROUP BY 1, 2, 3, 4
+) r
+JOIN files f ON f.feed = r.feed AND f.name = r.file
+JOIN timescaledb_information.chunks c
+    ON format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = r.tbl::regclass
+   AND c.range_start <= r.day::timestamp AT TIME ZONE 'UTC'
+   AND c.range_end > r.day::timestamp AT TIME ZONE 'UTC'
+WHERE NOT EXISTS (SELECT FROM file_days)
+ON CONFLICT DO NOTHING;
 
 -- One instrument's rows in time order, before a chunk is compressed (compressed chunks are
 -- already segmented by feed and ISIN).

@@ -70,7 +70,7 @@ def empty(c: psycopg.Connection) -> None:
             c.execute(f"DROP MATERIALIZED VIEW {name} CASCADE")
     c.execute("DROP SCHEMA IF EXISTS serving CASCADE")
     c.execute(
-        "DROP TABLE IF EXISTS unloaded_originals, file_versions, files, quotes, trades, instruments, name_queue, name_lookups,"
+        "DROP TABLE IF EXISTS unloaded_originals, file_versions, file_days, files, quotes, trades, instruments, name_queue, name_lookups,"
         " schema_version, aggregate_definitions CASCADE"
     )
 
@@ -201,7 +201,130 @@ def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn, stor
     )
 
     page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10, 0)
-    assert page["total"] == 2 and len(page["rows"]) == 2 and page["rows"][0][-1] == "ZZ0000000001"
+    [part] = page["parts"]
+    assert page["total"] == 2 and len(part["rows"]) == 2 and part["rows"][0][-1] == "ZZ0000000001"
+    assert part["columns"][0] == "distributionTime"
+
+
+def listed(conn) -> dict[str, list[tuple[date, int, int]]]:
+    """Per feed, (day, files, rows) as /api/feeds offers them."""
+    return {f: [(d["day"], d["files"], d["rows"]) for d in ds] for f, ds in queries.days(conn).items()}
+
+
+def drop_before(conn, table: str, day: str) -> None:
+    """What a retention policy runs: drop the daily chunks that end before a horizon."""
+    conn.execute(f"SELECT drop_chunks('{table}', older_than => '{day}T00:00:00Z'::timestamptz)")
+
+
+def pre_on(day: str) -> str:
+    return PRE.replace("2026-01-05", day)
+
+
+def test_a_day_dropped_by_retention_is_no_longer_listed(conn, store):
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    store(conn, pre, PRE_FILE, PRE)
+    store(conn, pre, "XLON-pre-2026-01-06T10_00.csv", pre_on("2026-01-06"))
+    store(conn, pre, "XLON-pre-2026-01-06T10_01.csv", PRE.splitlines()[0] + "\n")  # header only: no rows
+    store(conn, post, POST_FILE, POST_UK)
+    assert listed(conn) == {
+        "lse-pre": [(date(2026, 1, 6), 1, 3), (date(2026, 1, 5), 1, 3)],
+        "lse-post": [(date(2026, 1, 5), 1, 5)],
+    }
+    assert queries.days(conn)["lse-pre"][0]["first"].isoformat() == "10:00:00"
+
+    drop_before(conn, "quotes", "2026-01-06")
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 6), 1, 3)], "lse-post": [(date(2026, 1, 5), 1, 5)]}
+    drop_before(conn, "quotes", "2026-01-07")
+    assert listed(conn) == {"lse-post": [(date(2026, 1, 5), 1, 5)]}
+
+
+def test_a_file_loaded_after_retention_brings_back_only_its_own_rows(conn, store):
+    """A late file for an expired day makes that day's chunk again. Neither the expired files of
+    that day, nor other expired days, nor another feed's expired rows come back with it."""
+    pre, other = BY_ID["lse-pre"], BY_ID["trq-uk-pre"]
+    for feed in (pre, other):
+        store(conn, feed, PRE_FILE, PRE)
+        store(conn, feed, "XLON-pre-2026-01-06T10_00.csv", pre_on("2026-01-06"))
+    drop_before(conn, "quotes", "2026-01-07")
+    assert listed(conn) == {}
+
+    late = PRE.replace("10:00:", "10:05:")
+    store(conn, pre, "XLON-pre-2026-01-05T10_05.csv", "\n".join(late.splitlines()[:2]) + "\n")
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 5), 1, 1)]}
+    assert queries.days(conn)["lse-pre"][0]["first"].isoformat() == "10:05:00"
+
+
+def test_a_trade_published_after_midnight_is_listed_on_its_own_day(conn, store):
+    """Days are those of the partition time, as windows read them: a file of 23:59 with a trade
+    published at 00:00:01 holds a row on the next day, which outlives the file's own day."""
+    post = BY_ID["lse-post"]
+    header, first = POST_UK.splitlines()[:2]
+    store(conn, post, POST_FILE, POST_UK)
+    late = first.replace("2026-01-05T10:01:00", "2026-01-06T00:00:01")
+    store(
+        conn,
+        post,
+        "XLON-post-2026-01-05T23_59.csv",
+        f"{header}\n{first.replace('10:01:00', '23:59:59')}\n{late}\n",
+    )
+    assert listed(conn) == {"lse-post": [(date(2026, 1, 6), 1, 1), (date(2026, 1, 5), 2, 6)]}
+
+    drop_before(conn, "trades", "2026-01-06")
+    assert listed(conn) == {"lse-post": [(date(2026, 1, 6), 1, 1)]}
+    rows = queries.rows(conn, post, *queries.window(date(2026, 1, 6), None, None), None, 10, 0)
+    assert [len(part["rows"]) for part in rows["parts"]] == [1]
+
+
+def test_upgrading_describes_the_rows_already_held(conn, store):
+    """A database from before file_days: migrating describes the rows it holds, once."""
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    store(conn, pre, PRE_FILE, PRE)
+    store(conn, pre, "XLON-pre-2026-01-06T10_00.csv", pre_on("2026-01-06"))
+    store(conn, post, POST_FILE, POST_UK)
+    before = conn.execute("SELECT * FROM file_days ORDER BY feed, name, day").fetchall()
+    assert len(before) == 3
+
+    drop_before(conn, "quotes", "2026-01-06")
+    conn.execute("DELETE FROM file_days")
+    migrate.migrate(conn, None)
+    assert conn.execute("SELECT * FROM file_days ORDER BY feed, name, day").fetchall() == [
+        r for r in before if r["day"] != date(2026, 1, 5) or r["feed"] != "lse-pre"
+    ]
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 6), 1, 3)], "lse-post": [(date(2026, 1, 5), 1, 5)]}
+
+
+def test_raw_rows_are_shown_under_the_header_of_their_own_file(conn, store):
+    pre = BY_ID["lse-pre"]
+    header, *lines = PRE.splitlines()
+    store(conn, pre, PRE_FILE, PRE)
+    # The next minute the feed adds a column in the middle and moves the ISIN to the front.
+    moved = "instrumentIdentificationCode;" + header.replace(
+        ";orderBookType;instrumentIdentificationCode", ";extra;orderBookType"
+    )
+    later = [
+        "ZZ0000000001;" + line.replace("10:00:", "10:01:").replace(";3;ZZ0000000001", ";x;3")
+        for line in lines
+        if line.endswith("ZZ0000000001")
+    ]
+    store(conn, pre, "XLON-pre-2026-01-05T10_01.csv", "\n".join([moved, *later]) + "\n")
+    refresh(conn)
+
+    page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10, 0)
+    assert page["total"] == 4
+    first, second = page["parts"]
+    assert first["columns"] == header.split(";") and len(first["rows"]) == 2
+    assert all(
+        dict(zip(first["columns"], r, strict=True))["instrumentIdentificationCode"] == "ZZ0000000001"
+        for r in first["rows"]
+    )
+    assert second["columns"] == moved.split(";") and len(second["rows"]) == 2
+    for r in second["rows"]:
+        cells = dict(zip(second["columns"], r, strict=True))
+        assert (cells["instrumentIdentificationCode"], cells["extra"], cells["orderBookType"]) == (
+            "ZZ0000000001",
+            "x",
+            "3",
+        )
 
 
 def test_upgrade_preserves_existing_names_and_retry_dates(bare):

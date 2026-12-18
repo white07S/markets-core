@@ -208,6 +208,25 @@ def _record_resend(cur: psycopg.Cursor, original: Original) -> bool:
     return True
 
 
+def _record_days(cur: psycopg.Cursor, feed: str, name: str, table: str, batch: str) -> None:
+    """Where one file's rows are held (table file_days): per UTC day of their partition time, the
+    count, first and last time and the chunk. Run after the rows of `batch` went into `table`,
+    so the chunks exist; retention cannot drop them before commit (serving.LOCK is held)."""
+    at = "ts" if table == "quotes" else "published"
+    cur.execute(
+        f"""INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)
+            SELECT %s, %s, r.day, r.n, r.first_at, r.last_at, format('%%I.%%I', c.chunk_schema, c.chunk_name)
+            FROM (SELECT ({at} AT TIME ZONE 'UTC')::date AS day, count(*) AS n, min({at}) AS first_at,
+                         max({at}) AS last_at
+                  FROM {batch} GROUP BY 1) r
+            JOIN timescaledb_information.chunks c
+              ON format('%%I.%%I', c.hypertable_schema, c.hypertable_name)::regclass = %s::regclass
+             AND c.range_start <= r.day::timestamp AT TIME ZONE 'UTC'
+             AND c.range_end > r.day::timestamp AT TIME ZONE 'UTC'""",
+        (feed, name, table),
+    )
+
+
 def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
     """Publish the first version, its rows and their serving summaries atomically. A resend
     leaves published rows alone and returns None, even when its bytes have changed."""
@@ -245,6 +264,7 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
             for row in parsed.rows:
                 copy.write_row(row)
         serving.publish(cur, table, "batch", feed.id, ref.name)
+        _record_days(cur, feed.id, ref.name, table, "batch")
         isin = columns.index("isin")
         names.enqueue(conn, {row[isin] for row in parsed.rows})
     return parsed
