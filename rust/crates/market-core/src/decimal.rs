@@ -180,11 +180,26 @@ impl Decimal {
     /// sum does not fit.
     pub fn checked_add(self, other: Self) -> Result<Self, DecimalError> {
         let scale = self.scale.max(other.scale);
-        let sum = Self::rescaled(self.mantissa, self.scale, scale)
-            .zip(Self::rescaled(other.mantissa, other.scale, scale))
-            .and_then(|(a, b)| a.checked_add(b))
-            .ok_or(DecimalError::TooManyDigits)?;
-        Self::fit(sum, scale)
+        // Both operands at the common scale, exactly: below 10^56, so the wide form holds them.
+        let a = Wide::aligned(self, scale);
+        let b = Wide::aligned(other, scale);
+        let sum = if a.negative == b.negative {
+            Wide {
+                negative: a.negative,
+                magnitude: a.magnitude.add(b.magnitude),
+            }
+        } else if a.magnitude >= b.magnitude {
+            Wide {
+                negative: a.negative,
+                magnitude: a.magnitude.sub(b.magnitude),
+            }
+        } else {
+            Wide {
+                negative: b.negative,
+                magnitude: b.magnitude.sub(a.magnitude),
+            }
+        };
+        sum.fit(scale)
     }
 
     /// The exact difference `self - other`. The result's scale is the larger of the two.
@@ -202,16 +217,12 @@ impl Decimal {
     /// [`DecimalError::TooManyDigits`] or [`DecimalError::TooManyFractionDigits`] when the exact
     /// product does not fit.
     pub fn checked_mul(self, other: Self) -> Result<Self, DecimalError> {
-        let mantissa = self
-            .mantissa
-            .checked_mul(other.mantissa)
-            .ok_or(DecimalError::TooManyDigits)?;
-        // Both scales are at most 28, so the sum fits a u8.
-        let scale = self
-            .scale
-            .checked_add(other.scale)
-            .ok_or(DecimalError::TooManyFractionDigits)?;
-        Self::fit(mantissa, scale)
+        let product = Wide {
+            negative: self.is_negative() != other.is_negative(),
+            magnitude: U256::product(self.mantissa.unsigned_abs(), other.mantissa.unsigned_abs()),
+        };
+        // Both scales are at most 28, so the sum (at most 56) fits a u8.
+        product.fit(self.scale.saturating_add(other.scale))
     }
 
     /// The value with its sign reversed; always exact.
@@ -232,23 +243,6 @@ impl Decimal {
         to.checked_sub(from)
             .and_then(pow10)
             .and_then(|factor| mantissa.checked_mul(factor))
-    }
-
-    /// Brings an exact intermediate within the limits by dropping trailing zeros only.
-    fn fit(mut mantissa: i128, mut scale: u8) -> Result<Self, DecimalError> {
-        while (mantissa.unsigned_abs() > MAX_MANTISSA.unsigned_abs() || scale > MAX_SCALE)
-            && scale > 0
-            && mantissa.checked_rem(10) == Some(0)
-        {
-            match (mantissa.checked_div(10), scale.checked_sub(1)) {
-                (Some(m), Some(s)) => (mantissa, scale) = (m, s),
-                (None, _) | (_, None) => break,
-            }
-        }
-        if scale > MAX_SCALE {
-            return Err(DecimalError::TooManyFractionDigits);
-        }
-        Self::from_parts(mantissa, scale)
     }
 
     /// The integer part and the fraction scaled to `to`, both with the value's sign. Comparing
@@ -315,5 +309,142 @@ impl fmt::Display for Decimal {
         } else {
             write!(f, "{sign}{whole}.{fraction}")
         }
+    }
+}
+
+/// An exact intermediate result: a sign and a 256-bit magnitude. Every sum of two aligned
+/// operands (below 2 × 10^56) and every product of two mantissas (below 10^56) fits, so no
+/// intermediate overflows before trailing zeros can be dropped.
+#[derive(Debug, Clone, Copy)]
+struct Wide {
+    negative: bool,
+    magnitude: U256,
+}
+
+impl Wide {
+    /// `value` re-expressed at the scale `to`, which is at least its own.
+    fn aligned(value: Decimal, to: u8) -> Self {
+        let factor = to
+            .checked_sub(value.scale)
+            .and_then(pow10)
+            .unwrap_or(1)
+            .unsigned_abs();
+        Self {
+            negative: value.is_negative(),
+            magnitude: U256::product(value.mantissa.unsigned_abs(), factor),
+        }
+    }
+
+    /// The decimal with this mantissa at `scale`, dropping trailing zeros only while the mantissa
+    /// or the scale is over its limit.
+    fn fit(self, mut scale: u8) -> Result<Decimal, DecimalError> {
+        let limit = U256::from(MAX_MANTISSA.unsigned_abs());
+        let mut magnitude = self.magnitude;
+        while (magnitude > limit || scale > MAX_SCALE) && scale > 0 {
+            let (quotient, remainder) = magnitude.div_rem_10();
+            if remainder != 0 {
+                break;
+            }
+            magnitude = quotient;
+            scale = scale.saturating_sub(1);
+        }
+        if scale > MAX_SCALE {
+            return Err(DecimalError::TooManyFractionDigits);
+        }
+        if magnitude > limit {
+            return Err(DecimalError::TooManyDigits);
+        }
+        let unsigned = i128::try_from(magnitude.low).map_err(|_| DecimalError::TooManyDigits)?;
+        let mantissa = if self.negative {
+            unsigned.checked_neg().ok_or(DecimalError::TooManyDigits)?
+        } else {
+            unsigned
+        };
+        Decimal::from_parts(mantissa, scale)
+    }
+}
+
+/// An unsigned 256-bit integer, as two 128-bit halves. Ordering compares `high` first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct U256 {
+    high: u128,
+    low: u128,
+}
+
+impl From<u128> for U256 {
+    fn from(low: u128) -> Self {
+        Self { high: 0, low }
+    }
+}
+
+const LOW_64: u128 = u64::MAX as u128;
+
+/// The upper and lower 64 bits of `value`.
+const fn halves(value: u128) -> (u128, u128) {
+    (value.wrapping_shr(64), value & LOW_64)
+}
+
+impl U256 {
+    /// `a × b`, exactly.
+    fn product(a: u128, b: u128) -> Self {
+        let ((a1, a0), (b1, b0)) = (halves(a), halves(b));
+        // Each partial product of two 64-bit halves fits a u128.
+        let (low_low, cross_a, cross_b, high_high) = (
+            a0.wrapping_mul(b0),
+            a0.wrapping_mul(b1),
+            a1.wrapping_mul(b0),
+            a1.wrapping_mul(b1),
+        );
+        let (cross, cross_carry) = cross_a.overflowing_add(cross_b);
+        let (cross_high, cross_low) = halves(cross);
+        let (low, low_carry) = low_low.overflowing_add(cross_low.wrapping_shl(64));
+        let high = high_high
+            .wrapping_add(cross_high)
+            .wrapping_add(u128::from(low_carry))
+            .wrapping_add(if cross_carry { 1_u128.wrapping_shl(64) } else { 0 });
+        Self { high, low }
+    }
+
+    /// `self + other`; the callers' values are far below 2^256.
+    fn add(self, other: Self) -> Self {
+        let (low, carry) = self.low.overflowing_add(other.low);
+        Self {
+            high: self.high.wrapping_add(other.high).wrapping_add(u128::from(carry)),
+            low,
+        }
+    }
+
+    /// `self - other` for `self >= other`.
+    fn sub(self, other: Self) -> Self {
+        let (low, borrow) = self.low.overflowing_sub(other.low);
+        Self {
+            high: self
+                .high
+                .wrapping_sub(other.high)
+                .wrapping_sub(u128::from(borrow)),
+            low,
+        }
+    }
+
+    /// The quotient and remainder of division by ten, by long division over 64-bit limbs.
+    fn div_rem_10(self) -> (Self, u128) {
+        let (h1, h0) = halves(self.high);
+        let (l1, l0) = halves(self.low);
+        let mut remainder: u128 = 0;
+        let mut quotient = [0_u128; 4];
+        for (limb, out) in [h1, h0, l1, l0].into_iter().zip(quotient.iter_mut()) {
+            // remainder < 10, so this is below 10 × 2^64 and fits.
+            let current = remainder.wrapping_shl(64) | limb;
+            *out = current.checked_div(10).unwrap_or(0);
+            remainder = current.checked_rem(10).unwrap_or(0);
+        }
+        let [q3, q2, q1, q0] = quotient;
+        (
+            Self {
+                high: q3.wrapping_shl(64) | q2,
+                low: q1.wrapping_shl(64) | q0,
+            },
+            remainder,
+        )
     }
 }

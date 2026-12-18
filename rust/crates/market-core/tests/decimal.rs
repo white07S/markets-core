@@ -223,3 +223,40 @@ fn the_largest_values_print_and_parse() {
     assert_eq!(Decimal::parse(&max.to_string()).unwrap().mantissa(), NINES_28);
     assert_eq!(max.negated().to_string(), "-0.9999999999999999999999999999");
 }
+
+/// Review finding: exact results whose intermediate overflows `i128` before trailing zeros can be
+/// dropped.
+#[test]
+fn removable_zeros_never_cause_overflow() {
+    let x = Decimal::from_parts(10_i128.pow(23), 0).unwrap();
+    let one = Decimal::from_parts(10_i128.pow(16), 16).unwrap();
+    let zero = Decimal::from_parts(0, 16).unwrap();
+    assert_eq!(x.checked_mul(one), Ok(x));
+    assert_eq!(x.checked_add(zero), Ok(x));
+    let max = Decimal::from_parts(NINES_28, 0).unwrap();
+    assert_eq!(max.checked_add(Decimal::from_parts(0, 28).unwrap()), Ok(max));
+    assert_eq!(
+        max.checked_mul(Decimal::from_parts(10_i128.pow(27), 27).unwrap()),
+        Ok(max)
+    );
+    // 2^93 × 5^40 = 2^53 × 10^40: the mantissas' product overflows i128, the value is 2^53.
+    let twos = Decimal::from_parts(2_i128.pow(93), 20).unwrap();
+    let fives = Decimal::from_parts(5_i128.pow(40), 20).unwrap();
+    assert_eq!(
+        twos.checked_mul(fives),
+        Ok(Decimal::from_parts(2_i128.pow(53), 0).unwrap())
+    );
+}
+
+proptest! {
+    #[test]
+    fn identities_hold_on_any_value(a in any_decimal(), scale in 0_u8..=27, zero_scale in 0_u8..=28) {
+        let one = Decimal::from_parts(10_i128.pow(u32::from(scale)), scale).unwrap();
+        let zero = Decimal::from_parts(0, zero_scale).unwrap();
+        prop_assert_eq!(a.checked_mul(one), Ok(a));
+        prop_assert_eq!(one.checked_mul(a), Ok(a));
+        prop_assert_eq!(a.checked_add(zero), Ok(a));
+        prop_assert_eq!(a.checked_sub(zero), Ok(a));
+        prop_assert_eq!(a.checked_sub(a).map(Decimal::is_zero), Ok(true));
+    }
+}
