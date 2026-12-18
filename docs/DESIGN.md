@@ -31,6 +31,8 @@ In priority order:
 4. **History beyond the local disk.** Storage grows in an archive, not on the database's disk.
 5. **Research access.** Event-level and aggregated history directly from Python and Rust.
 6. **Simple operation.** Two long-running processes and scheduled jobs; no message broker.
+   Anyone can run their own with `docker compose up` and one configuration file
+   ([section 12](#12-operating-limits-and-failure-behaviour)).
 
 The platform is the product; an explorer is its first client.
 
@@ -291,6 +293,24 @@ the lake catalog, versioned originals, and a restore exercised before the first 
 Watch: discovery lag, per-feed gaps, rejections, queue bytes, I − Q, Q − B, free disk runway, WAL
 archive age, last successful restore, query p95.
 
+### Running it: Docker Compose
+
+The supported deployment for someone starting their own is the `compose.yaml` at the root:
+`db` (PostgreSQL with TimescaleDB), a one-shot `migrate`, `collector`, `api` (which also serves
+the explorer) and, under the profile `s3`, an S3-compatible store. One image runs every program
+with a different command; it is built and smoke-tested in CI and published for each release tag.
+
+- **Everything per deployment is configuration**, in one validated file: which feeds, where the
+  database and the bucket are, where originals land, retention (default: keep everything),
+  limits. The `db` and `s3` services are conveniences; a deployment that has its own database or
+  bucket leaves them out and names its own.
+- **Data lives in volumes or external stores, never in the image.** Upgrading is pulling a newer
+  tag; `migrate` brings the schema forward and refuses to start on a schema newer than itself.
+- **The explorer's look is a theme**, a CSS file of design tokens with a neutral default; a
+  deployment mounts its own to restyle it without rebuilding.
+- **Secrets** (database password, bucket keys, a reference data API key) are read from the
+  environment variables the configuration names.
+
 ## 13. Open questions
 
 - **Open:** how APA cancellations and amendments reference the original report, per feed.
@@ -300,3 +320,4 @@ archive age, last successful restore, query p95.
 - **Open:** price scales and units per feed and notation.
 - **Open:** exactly which fields define a series per feed.
 - **Open:** segment-by choice for sparse series in the columnstore.
+- **Open:** which S3-compatible store the `s3` profile runs (licence, image upkeep, footprint).
