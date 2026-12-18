@@ -14,11 +14,13 @@ CREATE TABLE IF NOT EXISTS files (
     header    text[]      NOT NULL,
     rows      integer     NOT NULL,
     sha256    text,                          -- of the original bytes, as kept on arrival
+    problems  jsonb,                         -- what could not be read as published, counted by kind
     loaded_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (feed, name)
 );
 -- A database made before the column existed gets it too.
 ALTER TABLE files ADD COLUMN IF NOT EXISTS sha256 text;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS problems jsonb;
 CREATE INDEX IF NOT EXISTS files_day ON files (feed, day);
 
 -- Top of book: one row per change, as published. A price of 0 in the file is stored as NULL:
@@ -39,8 +41,10 @@ SELECT create_hypertable('quotes', by_range('ts', INTERVAL '1 day'), if_not_exis
 
 -- Published trades. The time that partitions them is the publication time: late reports of
 -- older trades arrive with today's files, and a window over the day means "published then".
+-- A row without a publication time is placed at its file's minute, with published_estimated set.
 CREATE TABLE IF NOT EXISTS trades (
     published timestamptz NOT NULL,
+    published_estimated boolean NOT NULL DEFAULT false,
     ts        timestamptz,
     feed      text        NOT NULL,
     isin      text        NOT NULL,
@@ -57,6 +61,7 @@ CREATE TABLE IF NOT EXISTS trades (
     raw       text        NOT NULL
 );
 SELECT create_hypertable('trades', by_range('published', INTERVAL '1 day'), if_not_exists => true);
+ALTER TABLE trades ADD COLUMN IF NOT EXISTS published_estimated boolean NOT NULL DEFAULT false;
 
 -- One instrument's rows in time order, before a chunk is compressed (compressed chunks are
 -- already segmented by feed and ISIN).

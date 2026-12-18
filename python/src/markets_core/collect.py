@@ -14,7 +14,7 @@ import httpx
 import psycopg
 
 from markets_core import db, dmd, names, originals
-from markets_core.dmd import Client, FileRef
+from markets_core.dmd import Client, DownloadError, FileRef
 from markets_core.feeds import Feed
 from markets_core.ingest import store
 from markets_core.settings import Settings, load_or_exit
@@ -35,8 +35,14 @@ def take(settings: Settings, client: Client, feed: Feed, ref: FileRef) -> None:
     content = client.content(ref)
     _, sha256 = originals.keep(settings.originals_dir, feed.id, ref.date, ref.name, content)
     with db.connect(settings.database_url) as conn:
-        n = store(conn, feed, ref.name, dmd.text(ref, content), sha256)
-    log.info("%s %s: %s", feed.id, ref.name, "already in" if n < 0 else f"{n} rows")
+        parsed = store(conn, feed, ref.name, dmd.text(ref, content), sha256)
+    if parsed is None:
+        log.info("%s %s: already in", feed.id, ref.name)
+    elif parsed.problems:
+        found = ", ".join(f"{kind} x{n}" for kind, n in sorted(parsed.problems.items()))
+        log.warning("%s %s: %d rows; %s", feed.id, ref.name, len(parsed.rows), found)
+    else:
+        log.info("%s %s: %d rows", feed.id, ref.name, len(parsed.rows))
 
 
 def refresh(conn: psycopg.Connection, done: list[tuple[Feed, FileRef]]) -> None:
@@ -69,6 +75,8 @@ def files_loop(settings: Settings, stop: threading.Event) -> None:
                         try:
                             f.result()
                             done.append((feed, ref))
+                        except DownloadError as e:  # happens now and then; no traceback needed
+                            log.warning("%s; it is tried again on the next round", e)
                         except Exception:
                             log.exception(
                                 "%s %s failed; it is tried again on the next round", feed.id, ref.name

@@ -1,8 +1,10 @@
 import gzip
+import traceback
 
 import httpx
+import pytest
 
-from markets_core.dmd import Client, FileRef, text
+from markets_core.dmd import Client, DownloadError, FileRef, text
 from markets_core.feeds import BY_ID
 
 CATALOGUE = {
@@ -58,3 +60,36 @@ def test_a_file_is_fetched_through_its_signed_link_and_read_without_bom():
 def test_an_archive_is_decompressed():
     ref = FileRef("XLON-pre-2026-01-04.csv.gz", "k3", "2026-01-04", None)
     assert text(ref, gzip.compress(b"h;i\n")) == "h;i\n"
+
+
+def site_answering(download: httpx.Response):
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/download"):
+            signed = "https://files.example.com/k1?X-Amz-Signature=s3cr3t-signature&X-Amz-Expires=60"
+            return httpx.Response(200, json={"result": {"preSignedUrl": signed}})
+        return download
+
+    return Client(httpx.Client(transport=httpx.MockTransport(answer)))
+
+
+REF = FileRef("XLON-pre-2026-01-05T10_00.csv", "k1", "2026-01-05", "10:00")
+
+
+@pytest.mark.parametrize(
+    "download, reason",
+    [
+        (httpx.Response(200, content=b""), "empty"),
+        (httpx.Response(200, headers={"Content-Length": "100"}, content=b"h;i\n1;2\n"), "of 100"),
+    ],
+)
+def test_an_empty_or_short_download_is_refused(download, reason):
+    with pytest.raises(DownloadError, match=reason):
+        site_answering(download).content(REF)
+
+
+def test_a_failed_download_never_shows_the_signed_link():
+    with pytest.raises(DownloadError) as caught:
+        site_answering(httpx.Response(503)).content(REF)
+    shown = "".join(traceback.format_exception(caught.value))
+    assert "503" in shown and "files.example.com/k1" in shown
+    assert "s3cr3t" not in shown and "X-Amz" not in shown
