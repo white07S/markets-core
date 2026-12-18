@@ -62,13 +62,21 @@ export const gapSpans = (day: string, gaps: readonly { from: string; to: string 
 /**
  * The areas a chart shades for gaps, in its x units (seconds): each missing minute's point plus
  * half a minute either side, so that a single missing minute is visible too, cut to the chart's
- * span [first, last]. Gaps wholly outside the span are left out.
+ * domain (`chartDomain`). Gaps wholly outside [first, last] are left out.
  */
 export function gapAreas(spans: readonly GapSpan[], first: number, last: number) {
+  const [lo, hi] = chartDomain(first, last);
   return spans
     .filter((g) => g.to >= first && g.from <= last)
-    .map((g) => ({ x1: Math.max(first, g.from - 30), x2: Math.min(last, g.to + 30) }));
+    .map((g) => ({ x1: Math.max(lo, g.from - 30), x2: Math.min(hi, g.to + 30) }));
 }
+
+/**
+ * The x range of a chart whose points run from `first` to `last`: those, or half a minute either
+ * side of a single minute, which would otherwise have no width to draw in.
+ */
+export const chartDomain = (first: number, last: number): [number, number] =>
+  first === last ? [first - 30, last + 30] : [first, last];
 
 /**
  * The minutes a chart of the window covers, first and last (seconds since the epoch): the window
