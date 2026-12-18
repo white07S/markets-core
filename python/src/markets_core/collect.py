@@ -5,11 +5,15 @@ and names ISINs from OpenFIGI on the side.
 Run with `markets-collect`; it runs until stopped.
 """
 
+import json
 import logging
+import os
+import tempfile
 import threading
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import psycopg
@@ -26,6 +30,40 @@ ROUND = 400  # files per round, so that a backfill shows up as it goes
 
 
 type FileKey = tuple[str, str]  # feed id, logical name
+
+
+def _resume(path: Path) -> FileKey:
+    """A missing or unreadable position must never hold up new files."""
+    try:
+        if path.parent.is_symlink():
+            raise OSError("originals directory is a symbolic link")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+            match json.load(f):
+                case [str(feed), str(name)]:
+                    return feed, name
+                case _:
+                    raise ValueError("expected a feed and file name")
+    except FileNotFoundError:
+        pass  # first start
+    except (OSError, ValueError) as e:
+        log.warning("cannot resume rechecks from %s (%s), starting over", path, e)
+    return "", ""
+
+
+def _save_position(path: Path, after: FileKey) -> None:
+    """Replace the last completed round's position atomically."""
+    if path.parent.is_symlink() or path.is_symlink():
+        raise OSError(f"{path}: refusing a symbolic link")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".recheck-", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(after, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def discover(
@@ -124,13 +162,14 @@ def refresh_logged(conn: psycopg.Connection) -> None:
 
 def files_loop(settings: Settings, stop: threading.Event) -> None:
     client = Client(dmd.http_client(settings.user_agent), settings.dmd_url)
-    after = ("", "")
+    position = settings.originals_dir / ".recheck.json"
+    after = _resume(position)
     with ThreadPoolExecutor(settings.concurrency) as pool:
         while not stop.is_set():
             try:
                 with db.connect(settings.database_url) as conn:
                     refresh_logged(conn)  # also what an earlier round failed to refresh
-                    todo, after = discover(conn, client, settings, datetime.now(UTC).date(), after)
+                    todo, last = discover(conn, client, settings, datetime.now(UTC).date(), after)
                 for i in range(0, len(todo), ROUND):
                     batch = todo[i : i + ROUND]
                     log.info("%d files to take in, %d in this round", len(todo) - i, len(batch))
@@ -147,6 +186,13 @@ def files_loop(settings: Settings, stop: threading.Event) -> None:
                     if done:
                         with db.connect(settings.database_url) as conn:
                             refresh_logged(conn)
+                # Advance past individual failures so one bad file cannot stall the rotation.
+                if last != after:
+                    after = last
+                    try:
+                        _save_position(position, after)
+                    except OSError:
+                        log.exception("cannot save recheck position to %s", position)
             except Exception:
                 log.exception("the round failed")
             stop.wait(settings.round_seconds)

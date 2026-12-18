@@ -204,7 +204,8 @@ def _record_resend(cur: psycopg.Cursor, original: Original) -> bool:
         (feed, name, version + 1, digest, len(original.content), original.kept_at, previous),
     ).fetchone()
     if added:
-        log.warning("%s %s: changed original, version %d awaits review", feed, name, version + 1)
+        reason = "unknown predecessor digest" if previous is None else "changed original"
+        log.warning("%s %s: %s, version %d awaits review", feed, name, reason, version + 1)
     return True
 
 

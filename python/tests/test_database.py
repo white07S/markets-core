@@ -1061,7 +1061,7 @@ def test_discovery_keeps_corrections_for_review_without_publishing_twice(conn, t
     assert collect.discover(conn, client, settings, date(2026, 1, 7), after)[0] == []
 
 
-def test_upgrading_leaves_unknown_original_metadata_unset(bare, store):
+def test_upgrading_leaves_unknown_original_metadata_unset(bare, store, caplog):
     migrate.apply_schema(bare, (Path(__file__).parent / "sql" / "schema_before_versions.sql").read_text())
     bare.execute(
         "INSERT INTO files (feed, name, day, header, rows) VALUES ('lse-pre', %s, '2026-01-05', '{}', 0)",
@@ -1069,6 +1069,11 @@ def test_upgrading_leaves_unknown_original_metadata_unset(bare, store):
     )
     migrate.migrate(bare, None)
     assert store(bare, BY_ID["lse-pre"], PRE_FILE, PRE) is None
+    assert "unknown predecessor digest, version 2 awaits review" in caplog.text
+    assert "changed original" not in caplog.text
+    caplog.clear()
+    assert store(bare, BY_ID["lse-pre"], PRE_FILE, PRE) is None
+    assert "awaits review" not in caplog.text
     migrate.migrate(bare, None)
     assert bare.execute("SELECT sha256, bytes, kept_at FROM files").fetchone() == {
         "sha256": None,
@@ -1079,6 +1084,8 @@ def test_upgrading_leaves_unknown_original_metadata_unset(bare, store):
     assert (
         version["replaces_sha256"] is None and version["sha256"] == hashlib.sha256(PRE.encode()).hexdigest()
     )
+    assert store(bare, BY_ID["lse-pre"], PRE_FILE, PRE + "\n") is None
+    assert "changed original, version 3 awaits review" in caplog.text
     assert count(bare, "SELECT count(*) AS n FROM quotes") == 0
 
 

@@ -129,19 +129,32 @@ use.
 
 - **Collects** every minute file of the configured DMD feeds as it appears, checking the
   catalogue every 30 seconds with four downloads at a time (both configurable). It saves the
-  original bytes before parsing, then commits the SHA-256, byte count (`files.bytes`) and UTC
-  time of storage (`files.kept_at`) together with the parsed rows. Older records keep nulls
-  for unknown metadata.
+  original bytes before parsing, then commits the SHA-256, byte count (`files.bytes`) and
+  `files.kept_at` together with the parsed rows. In both `files` and `file_versions`, `kept_at`
+  is the UTC time when the attempt that recorded the version wrote or found the bytes on disk.
+  An earlier attempt may already have stored them. Older records keep nulls for unknown metadata.
+  Use real directories and files for originals. The collector refuses symbolic links at the
+  originals directory, feed, date and either filename.
 - **Checks for corrections** after new files. Each round downloads up to eight previously
   claimed minute files from today and yesterday (UTC), rotating across all configured feeds.
-  Tune `collector.recheck_days` and `collector.rechecks_per_round` to fit the feed and bandwidth.
-  Checks depend on the catalogue still listing the file. The rotation restarts on process start.
-  A matching SHA-256 does nothing. Different bytes, even of the same size, land beside the
-  first copy as `<name>.<sha256>`. Look up either path by digest if a prior load failed.
-  The collector records each new digest in `file_versions` with its size, time and the previous
-  digest (`replaces_sha256`). Version 1 stays in `files`. A legacy file with no digest has an
-  unknown predecessor digest on its first recheck. Corrections await review and do not change
-  published counts or prices. The prototype has no approval command yet.
+  After each round the collector saves the last recheck's feed and filename in `.recheck.json`
+  under `originals.dir` and resumes there on restart. An interrupted round can repeat.
+  A failed download gets another chance on the next pass.
+
+  Detection is best effort. A correction must still be listed and available at the next
+  successful recheck, before the file leaves the `collector.recheck_days` window. By default
+  a Monday file drops out at 00:00 UTC on Wednesday. For 4,800 eligible files, eight checks
+  per round and a 30-second pause between rounds mean 600 rounds, about five hours plus
+  processing time. A change late on Tuesday can be missed. Adjust `collector.rechecks_per_round`
+  and `collector.round_seconds` to fit the feed and bandwidth.
+- **Records each distinct digest once** per feed and filename. Version 1 stays in `files`.
+  Different bytes land beside the first copy as `<name>.<sha256>`. Look up either path by
+  digest if a prior load failed. Each new digest in `file_versions` links to the previous
+  distinct digest (`replaces_sha256`). For A → B → A → C, the return to A creates no entry
+  and C names B as its predecessor. If version 1 has no digest, the first recheck records
+  version 2 with a null predecessor and warns that the predecessor digest is unknown.
+  This does not establish that the bytes changed. Review items leave published counts and
+  prices unchanged. The prototype has no approval command yet.
 - **Backs up originals to S3** when configured. A separate collector loop uploads pending
   files, including corrections and failed loads, without removing local copies. See
   [Verifying originals](#verifying-originals).

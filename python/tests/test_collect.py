@@ -1,7 +1,8 @@
 import gzip
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -55,6 +56,71 @@ def test_each_catalogue_round_prioritises_new_files_then_rotates_recent_claims()
     for expected in [[yesterday], [new, today], [yesterday]]:
         todo, after = collect.discover(conn, client, settings, date(2026, 1, 6), after)
         assert todo == [(feed, ref) for ref in expected]
+
+
+def test_rechecks_resume_across_feeds_after_restart(tmp_path, monkeypatch):
+    feeds = (BY_ID["lse-pre"], BY_ID["trq-uk-pre"])
+    settings = replace(
+        load(ROOT / "examples" / "minimal.toml", {}),
+        originals_dir=tmp_path,
+        feeds=feeds,
+        rechecks_per_round=1,
+    )
+    day = datetime.now(UTC).date().isoformat()
+    refs = [FileRef(f"{mic}-pre-{day}T10_00.csv", "key", day, "10:00") for mic in ("XLON", "TRQX")]
+    items = list(zip(feeds, refs, strict=True))
+    client = Mock()
+    client.catalogue.return_value = {feed.title: [ref] for feed, ref in items}
+    monkeypatch.setattr(collect.dmd, "http_client", Mock())
+    monkeypatch.setattr(collect, "Client", Mock(return_value=client))
+    conn = MagicMock()
+    cur = conn.cursor.return_value.__enter__.return_value
+    cur.execute.return_value = [(feed.id, ref.name) for feed, ref in items]
+    monkeypatch.setattr(collect.db, "connect", lambda url: nullcontext(conn))
+    monkeypatch.setattr(collect, "refresh_logged", Mock())
+    take = Mock(side_effect=[collect.DownloadError("failed"), False, False])
+    monkeypatch.setattr(collect, "take", take)
+
+    for feed, ref in [*items, items[0]]:
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        collect.files_loop(settings, stop)
+        take.assert_called_once_with(settings, client, feed, ref)
+        take.reset_mock()
+
+
+def test_invalid_recheck_position_warns_and_starts_over(tmp_path, caplog):
+    path = tmp_path / ".recheck.json"
+    path.write_text('["lse-pre", 1]')
+    assert collect._resume(path) == ("", "")
+    assert "cannot resume rechecks" in caplog.text
+
+
+def test_failed_position_write_preserves_the_previous_round(tmp_path, monkeypatch):
+    path = tmp_path / ".recheck.json"
+    previous = ("lse-pre", "minute.csv")
+    collect._save_position(path, previous)
+
+    def fail(fd):
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(collect.os, "fsync", fail)
+    with pytest.raises(OSError, match="sync failed"):
+        collect._save_position(path, ("lse-post", "minute.csv"))
+    assert collect._resume(path) == previous
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_recheck_position_never_follows_a_symlink(tmp_path, caplog):
+    target = tmp_path / "other"
+    target.write_text('["lse-pre", "minute.csv"]')
+    path = tmp_path / ".recheck.json"
+    path.symlink_to(target)
+    assert collect._resume(path) == ("", "")
+    assert "cannot resume rechecks" in caplog.text
+    with pytest.raises(OSError, match="symbolic link"):
+        collect._save_position(path, ("lse-post", "minute.csv"))
+    assert path.is_symlink() and target.read_text() == '["lse-pre", "minute.csv"]'
 
 
 def test_an_archive_lands_compressed_before_any_attempt_to_load_it(tmp_path, monkeypatch):

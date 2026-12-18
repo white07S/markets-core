@@ -38,6 +38,53 @@ def test_a_catalogue_field_cannot_lead_outside_the_directory(tmp_path, feed, dat
     assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
 
 
+@pytest.mark.parametrize("alternate", [False, True])
+@pytest.mark.parametrize("dangling", [False, True])
+def test_neither_original_name_can_be_a_symlink(tmp_path, alternate, dangling):
+    args = (tmp_path, "lse-pre", "2026-01-05", "minute.csv")
+    if alternate:
+        keep(*args, b"first")
+    path, digest = keep(*args, b"same bytes")
+    target = path.with_name("other.csv")
+    path.rename(target)
+    if dangling:
+        target.unlink()
+    path.symlink_to(target)
+    with pytest.raises(OSError, match="symbolic link"):
+        keep(*args, b"same bytes")
+    with pytest.raises(OSError, match="symbolic link"):
+        originals.locate(*args, digest)
+    assert path.is_symlink()
+
+
+@pytest.mark.parametrize("level", ["root", "feed", "day"])
+def test_original_directories_cannot_redirect_to_another_folder(tmp_path, level):
+    root = tmp_path / "originals"
+    args = (root, "lse-pre", "2026-01-05", "minute.csv")
+    path, digest = keep(*args, b"first")
+    directory = {"root": root, "feed": path.parent.parent, "day": path.parent}[level]
+    target = directory.rename(directory.with_name("other"))
+    directory.symlink_to(target, target_is_directory=True)
+    with pytest.raises(UnsafePath, match="symbolic link"):
+        keep(*args, b"changed")
+    with pytest.raises(UnsafePath, match="symbolic link"):
+        originals.locate(*args, digest)
+
+
+def test_a_symlink_that_wins_the_link_race_is_never_read(tmp_path, monkeypatch):
+    target = tmp_path / "other.csv"
+    target.write_bytes(b"same bytes")
+
+    def race(source, path):
+        path.symlink_to(target)
+        raise FileExistsError
+
+    monkeypatch.setattr(originals.os, "link", race)
+    with pytest.raises(OSError):
+        keep(tmp_path, "lse-pre", "2026-01-05", "minute.csv", b"same bytes")
+    assert not list(tmp_path.rglob("*.part"))
+
+
 def test_a_racing_writer_never_replaces_another_version(tmp_path, monkeypatch):
     """Another writer lands different bytes under the same new name while this one is writing:
     both versions survive."""

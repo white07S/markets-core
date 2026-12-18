@@ -6,8 +6,8 @@ exists: a version, once there, is never replaced, even by a writer racing this o
 identical file is a no-op; one whose bytes differ is kept beside the first as `<name>.<sha256>`.
 
 The three parts of the path come from the feed's catalogue, so each is checked: a feed id or a
-file name is one plain path component, a date is YYYY-MM-DD, and the result must lie under the
-directory.
+file name is one plain path component, a date is YYYY-MM-DD, and neither the directories
+nor the originals may be symbolic links.
 """
 
 import hashlib
@@ -27,16 +27,15 @@ class UnsafePath(ValueError):
 def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[Path, str]:
     """Keeps `content` durably; returns where it is and its SHA-256 (hex)."""
     digest = hashlib.sha256(content).hexdigest()
-    folder = _folder(root, feed, date, name)
+    path, alternate = _paths(root, feed, date, name, digest)
+    folder = path.parent
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / name
     # A routine recheck should never write even a temporary copy. A previous attempt
     # might have stopped between the link and the directory sync.
-    alternate = folder / f"{name}.{digest}"
-    if path.exists() and _sha256(path) == digest:
+    if path.exists(follow_symlinks=False) and _sha256(path) == digest:
         _fsync_dir(folder)
         return path, digest
-    if alternate.exists():
+    if alternate.exists(follow_symlinks=False):
         _verify(alternate, digest)
         _fsync_dir(folder)
         return alternate, digest
@@ -58,34 +57,39 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
 
 def locate(root: Path, feed: str, day: str, name: str, digest: str) -> Path:
     """Find a recorded digest even if another version landed first or failed to load."""
-    folder = _folder(root, feed, day, name)
-    if not re.fullmatch("[0-9a-f]{64}", digest):
-        raise ValueError(f"{name}: invalid SHA-256")
-    alternate = folder / f"{name}.{digest}"
-    path = alternate if alternate.exists() else folder / name
+    path, alternate = _paths(root, feed, day, name, digest)
+    if alternate.exists(follow_symlinks=False):
+        path = alternate
     _verify(path, digest)
     return path
 
 
 def _verify(path: Path, digest: str) -> None:
-    if path.is_symlink() or _sha256(path) != digest:
+    if _sha256(path) != digest:
         raise OSError(f"{path}: existing file does not match its digest")
 
 
-def _folder(root: Path, feed: str, date: str, name: str) -> Path:
+def _paths(root: Path, feed: str, date: str, name: str, digest: str) -> tuple[Path, Path]:
     for label, part in (("feed", feed), ("file name", name)):
-        if not COMPONENT.match(part) or ".." in part:
+        if not COMPONENT.fullmatch(part) or ".." in part:
             raise UnsafePath(f"{label} {part!r} is not a plain file name")
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError(f"{name}: invalid SHA-256")
     try:
         if Date.fromisoformat(date).isoformat() != date:
             raise ValueError
     except ValueError:
         raise UnsafePath(f"date {date!r} is not YYYY-MM-DD") from None
-    base = root.resolve()
-    folder = (base / feed / date).resolve()
-    if not folder.is_relative_to(base) or not (folder / name).resolve().is_relative_to(base):
-        raise UnsafePath(f"{feed}/{date}/{name} would land outside {base}")
-    return folder
+    root = root.absolute()
+    folder = root / feed / date
+    for directory in (root, root / feed, folder):
+        if directory.is_symlink():
+            raise UnsafePath(f"{directory}: refusing a symbolic link")
+    path, alternate = folder / name, folder / f"{name}.{digest}"
+    for candidate in (path, alternate):
+        if candidate.is_symlink():
+            raise OSError(f"{candidate}: refusing a symbolic link")
+    return path, alternate
 
 
 def _link(source: str, target: Path) -> bool:
@@ -99,14 +103,15 @@ def _link(source: str, target: Path) -> bool:
 
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
-    with path.open("rb") as f:
+    # A link can appear after validation, including when another writer wins _link.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
 
 
 def _fsync_dir(folder: Path) -> None:
-    fd = os.open(folder, os.O_RDONLY)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:

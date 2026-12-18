@@ -6,6 +6,9 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- The Python collector resumes correction checks after a restart, distinguishes unknown
+  predecessor digests from confirmed changes and refuses symbolic links in original paths.
+
 ## [0.2.1] - 2026-12-19
 
 - `GET /api/feeds/{feed}/day?day=YYYY-MM-DD` answers a whole day's summary, coverage and first
