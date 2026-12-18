@@ -12,8 +12,11 @@
 --   4. roles:                       none new; the issuing bank is the `issuer`;
 --   5. identity:                    an ISIN names one warrant whatever market lists it, so two
 --                                   records with the same ISIN are one instrument, as for a
---                                   share class; without an ISIN, the issuer, underlying, type,
---                                   strike, expiry and ratio must all agree (section 11).
+--                                   share class; without an ISIN, the issuer, the underlying and
+--                                   every option term must agree: put or call, exercise style,
+--                                   strike and its currency, expiry, ratio (multiplier and
+--                                   deliverable) and settlement. ref.warrants_with_terms, below,
+--                                   is that rule (section 11).
 -- Everything else is reused: the instrument, its details and parties, identifiers, the listing
 -- and its ticker, the underlying as an instrument_relationship, and the resolution record. No
 -- existing row changes, so every existing id and query result stays as it was (tested in
@@ -96,6 +99,25 @@ INSERT INTO ref.identifier (scheme, scope, value, entity_id, instrument_id, list
     ('isin', '', 'QZ61804001W2', NULL, 231, NULL, '(,)', '[2026-03-10 08:10Z,)', 192),
     ('venue_line', 'ZXAA', '500021', NULL, NULL, 421, '[2026-03-12,2027-12-18)', '[2026-03-10 08:20Z,)', 196),
     ('ticker', 'ZXAA', 'ZZBWW', NULL, NULL, 421, '[2026-03-12,2027-12-18)', '[2026-03-10 08:20Z,)', 196);
+
+-- The identity rule of a warrant without an ISIN: the warrants of issuer p_issuer_id on
+-- underlying p_underlying_id whose option terms, every column, equal p_terms on on_date.
+CREATE OR REPLACE FUNCTION ref.warrants_with_terms(p_issuer_id bigint, p_underlying_id bigint, p_terms jsonb,
+                                                   on_date date, known_at timestamptz)
+RETURNS TABLE (instrument_id bigint)
+LANGUAGE sql STABLE AS $$
+    SELECT t.instrument_id
+    FROM ref.option_terms t
+    JOIN ref.instrument i ON i.instrument_id = t.instrument_id AND i.class = 'warrant'
+    WHERE t.valid @> on_date AND t.known @> known_at
+      AND ref.option_terms_key(t) = jsonb_strip_nulls(p_terms)
+      AND EXISTS (SELECT 1 FROM ref.instrument_party p
+                   WHERE p.instrument_id = t.instrument_id AND p.role = 'issuer' AND p.entity_id = p_issuer_id
+                     AND p.valid @> on_date AND p.known @> known_at)
+      AND EXISTS (SELECT 1 FROM ref.instrument_relationship r
+                   WHERE r.instrument_id = t.instrument_id AND r.kind = 'has_underlying'
+                     AND r.related_id = p_underlying_id AND r.valid @> on_date AND r.known @> known_at)
+$$;
 
 DO $$
 BEGIN

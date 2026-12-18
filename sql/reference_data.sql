@@ -1158,6 +1158,13 @@ LANGUAGE sql STABLE AS $$
                                AND tk.valid @> on_date AND tk.known @> known_at
 $$;
 
+-- The terms of one option_terms row that identify it: every column but the instrument and the
+-- fact's own bookkeeping, NULLs left out. A column added to option_terms joins the identity.
+CREATE OR REPLACE FUNCTION ref.option_terms_key(t ref.option_terms) RETURNS jsonb
+LANGUAGE sql STABLE AS $$
+    SELECT jsonb_strip_nulls(to_jsonb(t) - 'instrument_id' - 'valid' - 'known' - 'resolution_id' - 'outcome')
+$$;
+
 -- The option series on market p_mic (the line's MIC or its operating MIC) whose underlying is
 -- p_underlying_id and whose terms, every column of ref.option_terms, equal p_terms on on_date:
 -- the identity rule of an option series (docs, section 11). A term missing from p_terms matches
@@ -1170,8 +1177,7 @@ LANGUAGE sql STABLE AS $$
     FROM ref.option_terms t
     JOIN ref.instrument i ON i.instrument_id = t.instrument_id AND i.class = 'option_series'
     WHERE t.valid @> on_date AND t.known @> known_at
-      AND jsonb_strip_nulls(to_jsonb(t) - 'instrument_id' - 'valid' - 'known' - 'resolution_id' - 'outcome')
-          = jsonb_strip_nulls(p_terms)
+      AND ref.option_terms_key(t) = jsonb_strip_nulls(p_terms)
       AND EXISTS (SELECT 1 FROM ref.instrument_relationship r
                    WHERE r.instrument_id = t.instrument_id AND r.kind = 'has_underlying'
                      AND r.related_id = p_underlying_id AND r.valid @> on_date AND r.known @> known_at)
