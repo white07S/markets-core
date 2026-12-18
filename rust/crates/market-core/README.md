@@ -53,7 +53,7 @@ All instants are `UtcNanos`: integer nanoseconds since 1970 in UTC (`i64`, about
 | `AvailableAt` | The earliest time a strategy could have used the row, with its `Availability`. |
 | `Availability` | `Observed` (the first catalogue response listing the file, an upper bound on the listing) or `Estimated(EstimateRule)`. |
 | `EstimateRule` | A named, versioned estimate: `DmdMinutePlusDelayV1` is `dmd-minute-plus-delay` v1. |
-| `DmdMinute` | A minute file of a delayed feed: `estimate()` is the end of the minute plus the feed's delay; `classify(listed)` places an observed listing as `ListingTiming::BeforeDelay`, `Expected` or `AfterEstimate` (the last two are alerts). |
+| `DmdMinute` | A minute file of a delayed feed: `estimate()` is the end of the minute plus the feed's delay; `classify(listed)` places an observed listing as `ListingTiming::BeforeDelay`, `Expected` or `AfterEstimate`; `BeforeDelay` and `AfterEstimate` raise an alert, `Expected` does not. |
 | `TimeError` | Out of range, or not the start of a minute. |
 
 A minute with no file is unknown, not empty; that is for coverage, not for these types.
@@ -91,10 +91,11 @@ it travels on every event.
 
 | Type | What it is |
 |---|---|
-| `QuoteEvent` | A change of a book's best bid and offer: source row, series key, optional instrument identifier, distribution time, optional sequence, and each side as an optional `BookLevel` (price and size). An absent side is `None`, never a zero. |
-| `TradeEvent` | A published trade report, built by `TradeEvent::new(TradeFields)`: source row, series key, instrument identifier, `Lifecycle`, execution, publication and distribution times, sequence, `TradePrice`, quantity, notional, MIC of execution, transaction id and `TradeFlags`. It refuses a report with neither a publication nor an execution time, and a correction without a transaction id (`EventError`). |
+| `QuoteEvent`, `QuoteFields` | A change of a book's best bid and offer, built by `QuoteEvent::new(QuoteFields)`: source row, series key, optional instrument identifier, distribution time, optional sequence, and each side as an optional `BookLevel` (price and size). An absent side is `None`, never a zero. It refuses a quote that contradicts its series key (`EventError::KeyMismatch`). |
+| `TradeEvent` | A published trade report, built by `TradeEvent::new(TradeFields)`: source row, series key, instrument identifier, `Lifecycle`, execution, publication and distribution times, sequence, `TradePrice`, quantity, notional, MIC of execution, transaction id and `TradeFlags`. It refuses a report with neither a publication nor an execution time; a report that contradicts its series key; a lifecycle that contradicts the `CANC` or `AMND` flag; and a correction without a transaction id (`EventError`). |
 | `Lifecycle` | `New`, `Cancel` (`CANC`), `Amend` (`AMND`), `Supplement` (deferred full details of a report first published with details omitted). Which earlier report a correction applies to is decided by the engine's lifecycle rule, not here. |
 | `TradeFlags` | The flags as a set, deferral flags included. |
+| `EventError` | Why an event was refused. `KeyMismatch(part)`: for an instrument-keyed series, the event's instrument identifier, MIC of execution, or a price's unit differs from the key (a price must be in the key's currency). A book-keyed series states no instrument, MIC or currency, so those are checked against reference data instead. `LifecycleFlags`: a cancellation must carry `CANC` and not `AMND`, an amendment `AMND` and not `CANC`, a new report or a supplement neither. |
 | `OrderingKey` | The deterministic order: original timestamp (quotes: distribution time; trades: publication time, else execution time), then the source sequence (absent first), then file version and line. No two events of a stream tie. |
 
 ## Not here

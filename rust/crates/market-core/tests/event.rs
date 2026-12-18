@@ -10,9 +10,9 @@
 
 use market_core::{
     BookLevel, Currency, Decimal, DistributedAt, EventError, EventTime, FeedId, FileVersionId, FlagCode,
-    IdScheme, KeyFields, Lifecycle, LineNumber, MissingPriceReason, Notation, Price, PriceError, PriceUnit,
-    PublishedAt, Quantity, QuoteEvent, SeriesKeyRule, SourceRow, SourceSequence, TradeEvent, TradeFields,
-    TradeFlags, TradePrice, TransactionId, UtcNanos,
+    IdScheme, KeyFields, KeyPart, Lifecycle, LineNumber, MissingPriceReason, Notation, Price, PriceError,
+    PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, SeriesKeyRule, SourceRow, SourceSequence,
+    TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
 use proptest::prelude::*;
 
@@ -76,12 +76,22 @@ fn a_trade_needs_a_time_to_be_ordered_by() {
 
 #[test]
 fn a_correction_names_its_transaction() {
-    for lifecycle in [Lifecycle::Cancel, Lifecycle::Amend, Lifecycle::Supplement] {
+    for (lifecycle, mark) in [
+        (Lifecycle::Cancel, "CANC"),
+        (Lifecycle::Amend, "AMND"),
+        (Lifecycle::Supplement, ""),
+    ] {
+        let flags = TradeFlags::new(FlagCode::parse(mark).ok());
+        let unnamed = TradeFields {
+            flags: flags.clone(),
+            ..trade(lifecycle)
+        };
         assert_eq!(
-            TradeEvent::new(trade(lifecycle)),
+            TradeEvent::new(unnamed),
             Err(EventError::NoTransactionId(lifecycle))
         );
         let named = TradeFields {
+            flags,
             transaction_id: Some(TransactionId::parse("T1").unwrap()),
             ..trade(lifecycle)
         };
@@ -140,7 +150,7 @@ fn quote(at: i64, sequence: Option<u64>, file_version: i64, line: u32) -> QuoteE
         },
         size: Quantity::new("5".parse().unwrap()).unwrap(),
     };
-    QuoteEvent {
+    QuoteEvent::new(QuoteFields {
         source: source(file_version, line),
         series: SeriesKeyRule::VenueBook
             .key(&FeedId::parse("example-pre").unwrap(), &fields)
@@ -150,7 +160,8 @@ fn quote(at: i64, sequence: Option<u64>, file_version: i64, line: u32) -> QuoteE
         sequence: sequence.map(SourceSequence::new),
         bid: Some(level),
         offer: None,
-    }
+    })
+    .unwrap()
 }
 
 #[test]
@@ -192,4 +203,145 @@ proptest! {
         prop_assert!(forward.windows(2).all(|pair| pair[0] < pair[1]));
         prop_assert!(forward.windows(2).all(|pair| pair[0].at <= pair[1].at));
     }
+}
+
+/// Review finding: a trade must agree with the identity its series key states.
+#[test]
+fn a_trade_agrees_with_its_series_key() {
+    let other_isin = TradeFields {
+        instrument: Some(market_core::InstrumentCode::Isin(
+            market_core::Isin::parse("GB0002634946").unwrap(),
+        )),
+        ..trade(Lifecycle::New)
+    };
+    assert_eq!(
+        TradeEvent::new(other_isin),
+        Err(EventError::KeyMismatch(KeyPart::Instrument))
+    );
+    let gbp = TradeFields {
+        price: TradePrice::Reported(Price {
+            value: "99.5".parse().unwrap(),
+            notation: Some(Notation::Percentage),
+            unit: PriceUnit::Currency(Currency::parse("GBP").unwrap()),
+        }),
+        ..trade(Lifecycle::New)
+    };
+    assert_eq!(
+        TradeEvent::new(gbp),
+        Err(EventError::KeyMismatch(KeyPart::Currency))
+    );
+    let elsewhere = TradeFields {
+        execution_venue: Some(market_core::Mic::parse("SINT").unwrap()),
+        ..trade(Lifecycle::New)
+    };
+    assert_eq!(
+        TradeEvent::new(elsewhere),
+        Err(EventError::KeyMismatch(KeyPart::Mic))
+    );
+    // Fields that agree with the key, and a missing price, pass.
+    let agreeing = TradeFields {
+        instrument: Some(market_core::InstrumentCode::Isin(
+            market_core::Isin::parse("US0378331005").unwrap(),
+        )),
+        execution_venue: Some(market_core::Mic::parse("XOFF").unwrap()),
+        ..trade(Lifecycle::New)
+    };
+    assert!(TradeEvent::new(agreeing).is_ok());
+    let pending = TradeFields {
+        price: TradePrice::Missing(MissingPriceReason::Pending),
+        ..trade(Lifecycle::New)
+    };
+    assert!(TradeEvent::new(pending).is_ok());
+}
+
+/// Review finding: the lifecycle and the correction flags cannot disagree.
+#[test]
+fn lifecycle_and_correction_flags_agree() {
+    let flags = |codes: &[&str]| TradeFlags::new(codes.iter().map(|code| FlagCode::parse(code).unwrap()));
+    let tid = || Some(TransactionId::parse("T1").unwrap());
+    for (lifecycle, codes) in [
+        (Lifecycle::New, &["CANC"][..]),
+        (Lifecycle::New, &["AMND"][..]),
+        (Lifecycle::Supplement, &["CANC"][..]),
+        (Lifecycle::Cancel, &[][..]),
+        (Lifecycle::Cancel, &["AMND"][..]),
+        (Lifecycle::Amend, &["CANC"][..]),
+        (Lifecycle::Amend, &["CANC", "AMND"][..]),
+    ] {
+        let fields = TradeFields {
+            flags: flags(codes),
+            transaction_id: tid(),
+            ..trade(lifecycle)
+        };
+        assert_eq!(
+            TradeEvent::new(fields),
+            Err(EventError::LifecycleFlags(lifecycle)),
+            "{codes:?}"
+        );
+    }
+    for (lifecycle, codes) in [
+        (Lifecycle::New, &["LRGS"][..]),
+        (Lifecycle::Cancel, &["CANC"][..]),
+        (Lifecycle::Amend, &["AMND", "ALGO"][..]),
+        (Lifecycle::Supplement, &[][..]),
+    ] {
+        let fields = TradeFields {
+            flags: flags(codes),
+            transaction_id: tid(),
+            ..trade(lifecycle)
+        };
+        assert!(TradeEvent::new(fields).is_ok(), "{lifecycle:?} with {codes:?}");
+    }
+}
+
+/// Review finding, for quotes: an instrument-keyed quote agrees with its key.
+#[test]
+fn a_quote_agrees_with_its_series_key() {
+    let fields = KeyFields {
+        source_venue: "",
+        book: "",
+        scheme: IdScheme::Isin,
+        instrument: "US0378331005",
+        mic: "XLON",
+        currency: "GBP",
+    };
+    let series = SeriesKeyRule::InstrumentMicCurrency
+        .key(&FeedId::parse("example-pre").unwrap(), &fields)
+        .unwrap();
+    let level = |unit: PriceUnit| BookLevel {
+        price: Price {
+            value: "10".parse().unwrap(),
+            notation: None,
+            unit,
+        },
+        size: Quantity::new("5".parse().unwrap()).unwrap(),
+    };
+    let quote = |offer: PriceUnit| QuoteFields {
+        source: source(1, 1),
+        series: series.clone(),
+        instrument: None,
+        distributed: DistributedAt::new(UtcNanos::from_nanos(0)),
+        sequence: None,
+        bid: Some(level(PriceUnit::Currency(Currency::parse("GBP").unwrap()))),
+        offer: Some(level(offer)),
+    };
+    assert!(QuoteEvent::new(quote(PriceUnit::Currency(Currency::parse("GBP").unwrap()))).is_ok());
+    assert_eq!(
+        QuoteEvent::new(quote(PriceUnit::Currency(Currency::parse("GBX").unwrap()))),
+        Err(EventError::KeyMismatch(KeyPart::Currency))
+    );
+    assert_eq!(
+        QuoteEvent::new(quote(PriceUnit::BookUnit)),
+        Err(EventError::KeyMismatch(KeyPart::Currency))
+    );
+    let other = QuoteFields {
+        instrument: Some(market_core::InstrumentCode::Isin(
+            market_core::Isin::parse("GB0002634946").unwrap(),
+        )),
+        ..quote(PriceUnit::Currency(Currency::parse("GBP").unwrap()))
+    };
+    assert_eq!(
+        QuoteEvent::new(other),
+        Err(EventError::KeyMismatch(KeyPart::Instrument))
+    );
 }

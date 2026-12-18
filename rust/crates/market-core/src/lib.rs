@@ -21,7 +21,8 @@ pub use codes::{
 };
 pub use decimal::{Decimal, DecimalError, MAX_DIGITS, MAX_SCALE};
 pub use event::{
-    BookLevel, EventError, Lifecycle, OrderingKey, QuoteEvent, TradeEvent, TradeFields, TradeFlags,
+    BookLevel, EventError, Lifecycle, OrderingKey, QuoteEvent, QuoteFields, TradeEvent, TradeFields,
+    TradeFlags,
 };
 pub use ids::{
     BatchId, EntityId, FeedId, FileVersionId, IdError, InstrumentId, ListingId, MAX_FEED_ID_LEN, SeriesId,

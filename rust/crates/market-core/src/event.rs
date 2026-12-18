@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::codes::{FlagCode, InstrumentCode, Mic, TransactionId};
-use crate::price::{Notional, Price, Quantity, TradePrice};
-use crate::series::SeriesKey;
+use crate::price::{Notional, Price, PriceUnit, Quantity, TradePrice};
+use crate::series::{KeyPart, SeriesKey};
 use crate::source::{SourceRow, SourceSequence};
 use crate::time::{DistributedAt, EventTime, PublishedAt, UtcNanos};
 
@@ -17,6 +17,13 @@ pub enum EventError {
     /// A cancellation, amendment or supplement has no transaction id, so it cannot name the
     /// report it changes.
     NoTransactionId(Lifecycle),
+    /// A field the event repeats from its series key says something else: the instrument
+    /// identifier, the MIC of execution, or a price's currency (a price of an
+    /// instrument-keyed series must be in the key's currency).
+    KeyMismatch(KeyPart),
+    /// The lifecycle contradicts the correction flags: a cancellation carries `CANC` and not
+    /// `AMND`, an amendment `AMND` and not `CANC`, any other report neither.
+    LifecycleFlags(Lifecycle),
 }
 
 impl fmt::Display for EventError {
@@ -25,6 +32,10 @@ impl fmt::Display for EventError {
             Self::NoTime => f.write_str("trade report has neither a publication nor an execution time"),
             Self::NoTransactionId(lifecycle) => {
                 write!(f, "{lifecycle:?} report has no transaction id")
+            }
+            Self::KeyMismatch(part) => write!(f, "the event's {part} differs from its series key"),
+            Self::LifecycleFlags(lifecycle) => {
+                write!(f, "{lifecycle:?} report contradicts its CANC or AMND flag")
             }
         }
     }
@@ -56,12 +67,48 @@ pub struct BookLevel {
     pub size: Quantity,
 }
 
-/// A change of the best bid and offer of one book.
+/// Checks the fields an event repeats from its series key. A book-keyed series names no
+/// instrument, MIC or currency, so there is nothing to compare; its attributes are checked
+/// against reference data when the series is resolved.
+fn check_key<'a>(
+    series: &SeriesKey,
+    instrument: Option<&InstrumentCode>,
+    venue: Option<&Mic>,
+    units: impl IntoIterator<Item = &'a PriceUnit>,
+) -> Result<(), EventError> {
+    match series {
+        SeriesKey::VenueBook { .. } => Ok(()),
+        SeriesKey::InstrumentMicCurrency {
+            instrument: key_instrument,
+            mic,
+            currency,
+            ..
+        } => {
+            if instrument.is_some_and(|given| given != key_instrument) {
+                return Err(EventError::KeyMismatch(KeyPart::Instrument));
+            }
+            if venue.is_some_and(|given| given != mic) {
+                return Err(EventError::KeyMismatch(KeyPart::Mic));
+            }
+            let in_key_currency = |unit: &PriceUnit| match unit {
+                PriceUnit::Currency(given) => given == currency,
+                PriceUnit::BookUnit | PriceUnit::NotReported => false,
+            };
+            if units.into_iter().all(in_key_currency) {
+                Ok(())
+            } else {
+                Err(EventError::KeyMismatch(KeyPart::Currency))
+            }
+        }
+    }
+}
+
+/// Everything a quote carries, for [`QuoteEvent::new`] to check.
 ///
 /// A side with no order is `None`; how a feed marks that (a zero price, a blank field) is the
 /// parser's to read, so a zero never stands for an absent side here.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct QuoteEvent {
+pub struct QuoteFields {
     /// The row it came from.
     pub source: SourceRow,
     /// The series it belongs to.
@@ -79,14 +126,46 @@ pub struct QuoteEvent {
     pub offer: Option<BookLevel>,
 }
 
+/// A change of the best bid and offer of one book. Built only by [`QuoteEvent::new`], so it
+/// agrees with its series key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QuoteEvent(QuoteFields);
+
 impl QuoteEvent {
+    /// Checks a quote.
+    ///
+    /// # Errors
+    /// [`EventError::KeyMismatch`] when the instrument identifier or a side's price unit differs
+    /// from what the series key states.
+    pub fn new(fields: QuoteFields) -> Result<Self, EventError> {
+        let units = fields
+            .bid
+            .iter()
+            .chain(fields.offer.iter())
+            .map(|level| &level.price.unit);
+        check_key(&fields.series, fields.instrument.as_ref(), None, units)?;
+        Ok(Self(fields))
+    }
+
+    /// The quote's fields.
+    #[must_use]
+    pub const fn fields(&self) -> &QuoteFields {
+        &self.0
+    }
+
+    /// Gives the fields back.
+    #[must_use]
+    pub fn into_fields(self) -> QuoteFields {
+        self.0
+    }
+
     /// The quote's place in the deterministic order: by distribution time.
     #[must_use]
     pub const fn ordering_key(&self) -> OrderingKey {
         OrderingKey {
-            at: self.distributed.utc(),
-            sequence: self.sequence,
-            source: self.source,
+            at: self.0.distributed.utc(),
+            sequence: self.0.sequence,
+            source: self.0.source,
         }
     }
 }
@@ -173,7 +252,8 @@ pub struct TradeFields {
 }
 
 /// A published trade report. Built only by [`TradeEvent::new`], so every report has a time to be
-/// ordered by and every correction names a transaction.
+/// ordered by, agrees with its series key and its flags, and every correction names a
+/// transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TradeEvent {
     fields: TradeFields,
@@ -186,14 +266,35 @@ impl TradeEvent {
     ///
     /// # Errors
     /// [`EventError::NoTime`] without a publication or execution time;
-    /// [`EventError::NoTransactionId`] for a cancellation, amendment or supplement without a
-    /// transaction id.
+    /// [`EventError::KeyMismatch`] when the instrument identifier, the MIC of execution or the
+    /// price's unit differs from what the series key states; [`EventError::LifecycleFlags`] when
+    /// the lifecycle contradicts the `CANC` or `AMND` flag; [`EventError::NoTransactionId`] for a
+    /// cancellation, amendment or supplement without a transaction id.
     pub fn new(fields: TradeFields) -> Result<Self, EventError> {
         let at = match (fields.published, fields.executed) {
             (Some(published), _) => published.utc(),
             (None, Some(executed)) => executed.utc(),
             (None, None) => return Err(EventError::NoTime),
         };
+        let units = match &fields.price {
+            TradePrice::Reported(price) => Some(&price.unit),
+            TradePrice::Missing(_) => None,
+        };
+        check_key(
+            &fields.series,
+            fields.instrument.as_ref(),
+            fields.execution_venue.as_ref(),
+            units,
+        )?;
+        let marks = (fields.flags.contains("CANC"), fields.flags.contains("AMND"));
+        let expected = match fields.lifecycle {
+            Lifecycle::New | Lifecycle::Supplement => (false, false),
+            Lifecycle::Cancel => (true, false),
+            Lifecycle::Amend => (false, true),
+        };
+        if marks != expected {
+            return Err(EventError::LifecycleFlags(fields.lifecycle));
+        }
         match fields.lifecycle {
             Lifecycle::New => {}
             Lifecycle::Cancel | Lifecycle::Amend | Lifecycle::Supplement => {
