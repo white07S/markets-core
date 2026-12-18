@@ -6,7 +6,7 @@ use std::fmt;
 use crate::codes::{FlagCode, InstrumentCode, Mic, TransactionId};
 use crate::price::{Notional, Price, PriceUnit, Quantity, TradePrice};
 use crate::series::{KeyPart, SeriesKey};
-use crate::source::{SourceRow, SourceSequence};
+use crate::source::{LineNumber, SourceRow, SourceSequence};
 use crate::time::{DistributedAt, EventTime, PublishedAt, UtcNanos};
 
 /// Why an event was refused.
@@ -324,6 +324,50 @@ impl TradeEvent {
             at: self.at,
             sequence: self.fields.sequence,
             source: self.fields.source,
+        }
+    }
+}
+
+/// One event of either stream, as a file's parser produces and a store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A pre-trade row.
+    Quote(QuoteEvent),
+    /// A post-trade row.
+    Trade(TradeEvent),
+}
+
+impl Event {
+    /// The row it came from.
+    #[must_use]
+    pub const fn source(&self) -> SourceRow {
+        match self {
+            Self::Quote(quote) => quote.fields().source,
+            Self::Trade(trade) => trade.fields().source,
+        }
+    }
+
+    /// The line it was read from.
+    #[must_use]
+    pub const fn line(&self) -> LineNumber {
+        self.source().line
+    }
+
+    /// The series it belongs to.
+    #[must_use]
+    pub const fn series(&self) -> &SeriesKey {
+        match self {
+            Self::Quote(quote) => &quote.fields().series,
+            Self::Trade(trade) => &trade.fields().series,
+        }
+    }
+
+    /// Its place in its stream's deterministic order.
+    #[must_use]
+    pub const fn ordering_key(&self) -> OrderingKey {
+        match self {
+            Self::Quote(quote) => quote.ordering_key(),
+            Self::Trade(trade) => trade.ordering_key(),
         }
     }
 }

@@ -15,11 +15,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use market_core::{
-    BookLevel, CodeError, Currency, Decimal, DecimalError, DistributedAt, EventError, EventTime, FeedId,
-    FileVersionId, FlagCode, IdScheme, InstrumentCode, KeyFields, Lifecycle, LineNumber, Mic, MissingPrice,
-    MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, PublishedAt, Quantity, QuoteEvent,
-    QuoteFields, SeriesKey, SeriesKeyError, SeriesKeyRule, SourceRow, TradeEvent, TradeFields, TradeFlags,
-    TradePrice, TransactionId, UtcNanos,
+    BookLevel, CodeError, Currency, Decimal, DecimalError, DistributedAt, Event, EventError, EventTime,
+    FeedId, FileVersionId, FlagCode, IdScheme, InstrumentCode, KeyFields, Lifecycle, LineNumber, Mic,
+    MissingPrice, MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, PublishedAt,
+    Quantity, QuoteEvent, QuoteFields, SeriesKey, SeriesKeyError, SeriesKeyRule, SourceRow, TradeEvent,
+    TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
 
 use crate::layout::{Column, Columns, HeaderError, Kind};
@@ -35,26 +35,6 @@ pub struct Feed {
     pub kind: Kind,
     /// The series key the feed declares.
     pub key: SeriesKeyRule,
-}
-
-/// One event read from a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Event {
-    /// A pre-trade row.
-    Quote(QuoteEvent),
-    /// A post-trade row.
-    Trade(TradeEvent),
-}
-
-impl Event {
-    /// The line it was read from.
-    #[must_use]
-    pub const fn line(&self) -> LineNumber {
-        match self {
-            Self::Quote(quote) => quote.fields().source.line,
-            Self::Trade(trade) => trade.fields().source.line,
-        }
-    }
 }
 
 /// Why a row was refused. The row stays in the original file; nothing of it is stored as an
