@@ -119,7 +119,8 @@ def test_an_instrument_in_two_currencies_is_two_rows_never_one_sum(conn):
     assert (gbp["trades"], gbp["notional"], eur["trades"], eur["notional"]) == (3, 1600, 1, 330)
     # VWAP counts priced trades only: the GBP trade without a price adds to neither side.
     assert gbp["vwap"] == pytest.approx((10 * 100 + 12 * 50) / 150) and eur["vwap"] == pytest.approx(11)
-    assert gbp["change_pct"] == pytest.approx(20)
+    # The unpriced GBP trade comes last: the last price is still the last priced one.
+    assert (gbp["last_price"], gbp["change_pct"]) == (12, pytest.approx(20))
 
     bars = queries.candles(conn, post, "ZZ0000000001", "GBP", *WHOLE, "5m")
     assert [(b["open"], b["high"], b["low"], b["close"]) for b in bars] == [(10, 12, 10, 12)]

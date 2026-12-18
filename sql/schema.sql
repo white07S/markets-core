@@ -84,10 +84,12 @@ SELECT feed, isin, time_bucket(INTERVAL '1 minute', ts) AS bucket,
        last(bid_size, ts)           AS bid_size,
        last(offer, ts)              AS offer,
        last(offer_size, ts)         AS offer_size,
-       first((bid + offer) / 2, ts) AS open,
+       -- Prices of a minute come from rows that have one: a one-sided quote or an unpriced trade
+       -- never makes a minute's open or close missing.
+       first((bid + offer) / 2, ts) FILTER (WHERE bid IS NOT NULL AND offer IS NOT NULL) AS open,
        max((bid + offer) / 2)       AS high,
        min((bid + offer) / 2)       AS low,
-       last((bid + offer) / 2, ts)  AS close
+       last((bid + offer) / 2, ts) FILTER (WHERE bid IS NOT NULL AND offer IS NOT NULL) AS close
 FROM quotes
 GROUP BY feed, isin, bucket
 WITH NO DATA;
@@ -101,10 +103,10 @@ SELECT feed, isin, venue, currency, time_bucket(INTERVAL '1 minute', published) 
        sum(qty) FILTER (WHERE price IS NOT NULL) AS priced_qty,  -- VWAP's denominator
        min(published)          AS first_at,
        max(published)          AS last_at,
-       first(price, published) AS open,
+       first(price, published) FILTER (WHERE price IS NOT NULL) AS open,
        max(price)              AS high,
        min(price)              AS low,
-       last(price, published)  AS close
+       last(price, published) FILTER (WHERE price IS NOT NULL) AS close
 FROM trades
 GROUP BY feed, isin, venue, currency, bucket
 WITH NO DATA;
