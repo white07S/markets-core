@@ -6,7 +6,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
-import type { Coverage, Feed, Page, Summary, TradeRow } from "./lib/api";
+import type { Coverage, Feed, Page, Rows, Summary, TradeRow } from "./lib/api";
 
 // What the explorer asks the API for, with a stand-in for fetch: no request leaves the test.
 
@@ -46,7 +46,12 @@ const INSTRUMENT: TradeRow = {
 };
 const INSTRUMENTS: Page<TradeRow> = { total: 1, items: [INSTRUMENT] };
 
-/** The answers the stand-in gives; a path not listed never answers, until it is aborted. */
+const ROWS: Rows = { total: 450, columns: ["isin", "price"], rows: [[INSTRUMENT.isin, "10"]] };
+
+/**
+ * The answers the stand-in gives at once. A path not listed (or deleted by a test) is held: it
+ * answers only when the test calls `answer`, or fails when it is aborted.
+ */
 const ANSWERS: Record<string, unknown> = {
   "/api/feeds": FEEDS,
   "/api/feeds/acme-post/summary": SUMMARY,
@@ -54,20 +59,38 @@ const ANSWERS: Record<string, unknown> = {
   "/api/feeds/acme-post/instruments": INSTRUMENTS,
 };
 
-type Request = { path: string; signal: AbortSignal | undefined };
+type Request = {
+  path: string;
+  signal: AbortSignal | undefined;
+  answered: boolean;
+  /** Answers a held request, even one already aborted (the stand-in for a late answer). */
+  answer: (body: unknown) => void;
+};
+let answers: Record<string, unknown>;
 let requests: Request[];
 let root: Root;
 let container: HTMLElement;
 
 beforeEach(() => {
+  answers = { ...ANSWERS };
   requests = [];
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
     const path = url.split("?")[0];
-    requests.push({ path, signal: init?.signal ?? undefined });
-    if (path in ANSWERS) return Promise.resolve(new Response(JSON.stringify(ANSWERS[path])));
-    return new Promise((_, reject) =>
-      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
-    );
+    const signal = init?.signal ?? undefined;
+    return new Promise<Response>((resolve, reject) => {
+      const request: Request = {
+        path,
+        signal,
+        answered: false,
+        answer: (body) => {
+          request.answered = true;
+          resolve(new Response(JSON.stringify(body)));
+        },
+      };
+      requests.push(request);
+      if (path in answers) request.answer(answers[path]);
+      else signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
   });
   container = document.createElement("div");
   document.body.append(container);
@@ -101,6 +124,11 @@ async function open(address: string) {
 
 const paths = () => requests.map((r) => r.path).sort();
 const requestOf = (path: string) => requests.find((r) => r.path === path);
+const requestsOf = (path: string) => requests.filter((r) => r.path === path);
+/** The requests still waiting for an answer that nobody aborted: what the page is asking for now. */
+const live = () => requests.filter((r) => !r.answered && !r.signal?.aborted).map((r) => r.path).sort();
+/** Lets timers and answers run for a while, so a request started late would be seen. */
+const pause = () => act(() => new Promise((done) => setTimeout(done, 50)));
 
 /** Clicks the button, or the table row, showing `label`. */
 async function click(label: string) {
@@ -132,12 +160,64 @@ describe("the rows as published", () => {
     expect(requestOf("/api/glossary")).toBeDefined();
   });
 
-  it("are no longer asked for once their tab is left", async () => {
+  it("opened directly, ask for no instruments", async () => {
+    await open("/?tab=rows");
+    await pause();
+    expect(paths()).toEqual([
+      "/api/feeds",
+      "/api/feeds/acme-post/coverage",
+      "/api/feeds/acme-post/rows",
+      "/api/feeds/acme-post/summary",
+      "/api/glossary",
+    ]);
+  });
+
+  it("paged, ask for no instruments", async () => {
+    answers["/api/feeds/acme-post/rows"] = ROWS;
+    await open("/?tab=rows");
+    await until(() => expect(container.textContent).toContain("Next"));
+    await click("Next");
+    await until(() => expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(2));
+    await pause();
+    expect(requestsOf("/api/feeds/acme-post/instruments")).toHaveLength(0);
+  });
+
+  it("are no longer asked for once their tab is left, and nothing replaces them", async () => {
     await open("/?tab=rows");
     const rows = requestOf("/api/feeds/acme-post/rows");
     expect(rows?.signal?.aborted).toBe(false);
     await click("By instrument");
     await until(() => expect(rows?.signal?.aborted).toBe(true));
+    await pause();
+    expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(1);
+    expect(live()).toEqual([]);
+  });
+
+  it("answering after their tab was left, are not shown and lead to no other request", async () => {
+    await open("/?tab=rows");
+    const rows = requestOf("/api/feeds/acme-post/rows")!;
+    await click("By instrument");
+    await until(() => expect(container.textContent).toContain("Example plc"));
+    const before = requests.length;
+    await act(async () => rows.answer(ROWS));
+    await pause();
+    expect(container.textContent).not.toContain("450");
+    expect(requests).toHaveLength(before);
+    expect(live()).toEqual([]);
+  });
+});
+
+describe("the instruments", () => {
+  it("are no longer asked for once the rows are shown instead, and nothing replaces them", async () => {
+    delete answers["/api/feeds/acme-post/instruments"];
+    await open("/");
+    const instruments = requestOf("/api/feeds/acme-post/instruments");
+    expect(instruments?.signal?.aborted).toBe(false);
+    await click("Rows as published");
+    await until(() => expect(instruments?.signal?.aborted).toBe(true));
+    await pause();
+    expect(requestsOf("/api/feeds/acme-post/instruments")).toHaveLength(1);
+    expect(live()).toEqual(["/api/feeds/acme-post/rows", "/api/glossary"]);
   });
 });
 
@@ -151,7 +231,7 @@ describe("an instrument's panel", () => {
     expect(requestOf("/api/feeds/acme-post/rows")).toBeDefined();
   });
 
-  it("stops asking once closed", async () => {
+  it("stops asking once closed, and nothing replaces its requests", async () => {
     await open(`/?isin=${INSTRUMENT.isin}&ccy=EUR`);
     const candles = requestOf("/api/feeds/acme-post/candles");
     const rows = requestOf("/api/feeds/acme-post/rows");
@@ -162,5 +242,19 @@ describe("an instrument's panel", () => {
       expect(candles?.signal?.aborted).toBe(true);
       expect(rows?.signal?.aborted).toBe(true);
     });
+    await pause();
+    expect(requestsOf("/api/feeds/acme-post/candles")).toHaveLength(1);
+    expect(requestsOf("/api/feeds/acme-post/rows")).toHaveLength(1);
+    expect(live()).toEqual([]);
+  });
+
+  it("closes, and stops asking, when the rows as published are shown instead", async () => {
+    await open(`/?isin=${INSTRUMENT.isin}&ccy=EUR`);
+    const candles = requestOf("/api/feeds/acme-post/candles");
+    await click("Rows as published");
+    await until(() => expect(candles?.signal?.aborted).toBe(true));
+    await pause();
+    expect(requestsOf("/api/feeds/acme-post/candles")).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("Trade price");
   });
 });

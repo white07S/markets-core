@@ -269,11 +269,6 @@ function CoverageNote({ coverage }: { coverage: Outcome<Coverage> }) {
 
 function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Scope; day: Day; coverage: Coverage | undefined; view: View }) {
   const summary = useSummary(scope);
-  const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
-  const instruments = useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page });
-  // A trades instrument is opened in one currency: "" for trades that state none.
-  const currency = feed.kind === "post" && view.isin ? (view.ccy ?? "") : null;
-  const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
   const [typed, setTyped] = useState(view.q);
   const gaps = useMemo(() => gapSpans(day.day, coverage?.gaps ?? []), [day.day, coverage]);
   const span = useMemo(
@@ -283,9 +278,6 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
 
   if (summary.isPending) return <Card><Empty>Loading {day.day}…</Empty></Card>;
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
-
-  const shownInstruments = outcome(instruments);
-  const selected = shownInstruments.state === "ready" ? shownInstruments.data.items.find((i) => rowKey(i) === selectedKey) : undefined;
 
   return (
     <>
@@ -308,7 +300,8 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
               { value: "instruments", label: "By instrument" },
               { value: "rows", label: "Rows as published" },
             ]}
-            onChange={(tab) => view.set({ tab: tab === "instruments" ? null : tab, page: null })}
+            // The instrument panel belongs to the list: leaving the list closes it.
+            onChange={(tab) => view.set({ tab: tab === "instruments" ? null : tab, page: null, isin: null, ccy: null })}
           />
           {view.tab === "instruments" && (
             <form
@@ -335,32 +328,49 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
           )}
         </div>
         {view.tab === "instruments" ? (
-          shownInstruments.state === "error" ? (
-            <Empty>Could not load instruments: {shownInstruments.message}</Empty>
-          ) : shownInstruments.state === "ready" ? (
-            shownInstruments.data.items.length === 0 ? (
-              <Empty>{view.q ? `No instrument matches “${view.q}” in this window.` : "No instruments in this window."}</Empty>
-            ) : (
-              <>
-                <InstrumentTable
-                  kind={feed.kind}
-                  items={shownInstruments.data.items}
-                  sort={sort}
-                  desc={view.desc}
-                  selected={selectedKey}
-                  onSort={(key) => view.set({ sort: key, desc: key === sort && view.desc ? "0" : null, page: null })}
-                  onOpen={(isin, ccy) => view.set({ isin, ccy })}
-                />
-                <Pager page={view.page} total={shownInstruments.data.total} size={PAGE} onPage={(p) => view.set({ page: String(p) })} />
-              </>
-            )
-          ) : (
-            <Empty>Loading instruments…</Empty>
-          )
+          <InstrumentsView feed={feed} scope={scope} view={view} />
         ) : (
           <RowsView scope={scope} page={view.page} onPage={(p) => view.set({ page: String(p) })} />
         )}
       </Card>
+    </>
+  );
+}
+
+/**
+ * The window's instruments, one page, and the panel of the one opened; asked for only while this
+ * tab is shown.
+ */
+function InstrumentsView({ feed, scope, view }: { feed: Feed; scope: Scope; view: View }) {
+  const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
+  const instruments = outcome(useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page }));
+  // A trades instrument is opened in one currency: "" for trades that state none.
+  const currency = feed.kind === "post" && view.isin ? (view.ccy ?? "") : null;
+  const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
+  const selected = instruments.state === "ready" ? instruments.data.items.find((i) => rowKey(i) === selectedKey) : undefined;
+
+  return (
+    <>
+      {instruments.state === "error" ? (
+        <Empty>Could not load instruments: {instruments.message}</Empty>
+      ) : instruments.state === "loading" ? (
+        <Empty>Loading instruments…</Empty>
+      ) : instruments.data.items.length === 0 ? (
+        <Empty>{view.q ? `No instrument matches “${view.q}” in this window.` : "No instruments in this window."}</Empty>
+      ) : (
+        <>
+          <InstrumentTable
+            kind={feed.kind}
+            items={instruments.data.items}
+            sort={sort}
+            desc={view.desc}
+            selected={selectedKey}
+            onSort={(key) => view.set({ sort: key, desc: key === sort && view.desc ? "0" : null, page: null })}
+            onOpen={(isin, ccy) => view.set({ isin, ccy })}
+          />
+          <Pager page={view.page} total={instruments.data.total} size={PAGE} onPage={(p) => view.set({ page: String(p) })} />
+        </>
+      )}
       <InstrumentPanel
         key={selectedKey ?? ""}
         feed={feed}
