@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/white07S/markets-core"
+
+[workspace.dependencies]
+market-core = { path = "crates/market-core" }
+market-ingest = { path = "crates/market-ingest" }
+market-store = { path = "crates/market-store" }
+market-engine = { path = "crates/market-engine" }
+market-query = { path = "crates/market-query" }
+
+# Declared once, inherited by every member (`[lints] workspace = true`).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"                     # no unwrap outside tests
+expect_used = "deny"                     # no expect outside tests (clippy.toml allows it there)
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"         # prices and quantities use checked arithmetic
+float_arithmetic = "deny"                # statistics crates opt out with a stated reason
+wildcard_enum_match_arm = "deny"
+allow_attributes_without_reason = "deny" # every opt-out says why
+disallowed_methods = "deny"              # clippy.toml: time is an argument, no detached tasks

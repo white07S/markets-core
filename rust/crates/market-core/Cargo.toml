@@ -1,0 +1,15 @@
+[package]
+name = "market-core"
+description = "Identities, clocks, exact prices and quantities, units, and quote and trade events, with no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true

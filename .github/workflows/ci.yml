@@ -1,0 +1,47 @@
+# What every pull request and every release must pass: formatting, clippy with warnings as
+# errors, the tests (doc-tests included), and no tracked build output. The toolchain is the one
+# rust/rust-toolchain.toml names.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version && cargo clippy --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  no-build-output:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: No build output is tracked
+        run: |
+          if git ls-files | grep -E '(^|/)(target|__pycache__|dist|\.venv)/|\.(pyc|so)$'; then
+            echo "::error::build output is tracked (above); remove it and rely on .gitignore"; exit 1
+          fi

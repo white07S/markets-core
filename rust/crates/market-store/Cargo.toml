@@ -1,0 +1,15 @@
+[package]
+name = "market-store"
+description = "PostgreSQL with TimescaleDB: schema, bulk COPY, the batch ledger and the serving tables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+market-core.workspace = true
+
+[lints]
+workspace = true

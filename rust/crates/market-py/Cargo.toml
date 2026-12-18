@@ -1,0 +1,15 @@
+[package]
+name = "market-py"
+description = "Python bindings for research: latest, bars, events, snapshot and replay, returning Arrow."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+market-query.workspace = true
+
+[lints]
+workspace = true

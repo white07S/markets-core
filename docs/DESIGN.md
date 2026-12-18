@@ -1,0 +1,302 @@
+# Design
+
+This is the design markets-core implements: what it must guarantee, how data moves from a feed
+file to an answer, how it is stored, and how research reads it. It is written before most of the
+code, and changes by pull request like the code. Sections marked **Open** are decisions not yet
+taken.
+
+## Contents
+
+1. [Objectives](#1-objectives)
+2. [What a feed delivers](#2-what-a-feed-delivers)
+3. [Identity, clocks and numbers](#3-identity-clocks-and-numbers)
+4. [From a file to a visible batch](#4-from-a-file-to-a-visible-batch)
+5. [Storage](#5-storage)
+6. [Two views of the same market](#6-two-views-of-the-same-market)
+7. [What interactive reads use](#7-what-interactive-reads-use)
+8. [The request model and routing](#8-the-request-model-and-routing)
+9. [The archive: publish, verify, then evict](#9-the-archive-publish-verify-then-evict)
+10. [Research from Python and Rust](#10-research-from-python-and-rust)
+11. [Crates and dependency rules](#11-crates-and-dependency-rules)
+12. [Operating limits and failure behaviour](#12-operating-limits-and-failure-behaviour)
+13. [Open questions](#13-open-questions)
+
+## 1. Objectives
+
+In priority order:
+
+1. **Correctness.** Keep every observation, correction, cancellation and source revision.
+2. **Low latency for common reads.** A dashboard's cost does not grow with the size of history.
+3. **Point-in-time correctness.** Rebuild exactly what a strategy could have known at a moment.
+4. **History beyond the local disk.** Storage grows in an archive, not on the database's disk.
+5. **Research access.** Event-level and aggregated history directly from Python and Rust.
+6. **Simple operation.** Two long-running processes and scheduled jobs; no message broker.
+
+The platform is the product; an explorer is its first client.
+
+## 2. What a feed delivers
+
+A feed publishes files, usually one per minute. **A file is a transport batch; a row is an
+observation.** Both matter: the file is the unit of retrieval, retry and audit; the row is the
+unit of analysis.
+
+The first adapter reads LSEG Delayed Market Data (DMD), which publishes, per venue:
+
+- **pre-trade** files: one row per change of the best bid and offer, with prices and sizes, and a
+  price of zero meaning no order on that side;
+- **post-trade** files: one row per published trade report, with execution and publication
+  times, price, quantity, currency, venue, a transaction identifier and MiFID flags.
+
+Facts about that source the design depends on:
+
+- Files appear about 15 minutes after the minute they cover, and the catalogue keeps about two
+  days. **The original bytes must be kept on arrival**, or they are lost.
+- Layouts differ by venue group: field names, timestamp precision (nanoseconds in some files,
+  microseconds in others) and how a missing price is reported.
+- Reports may be published long after execution: an approved publication arrangement (APA) can
+  publish a trade days, months or years late.
+- Cancellations and amendments arrive as further reports with flags; in this source they come
+  from APA feeds, not from the exchanges' own lit order books.
+
+## 3. Identity, clocks and numbers
+
+### Securities, listings and series
+
+- `instrument_id`: the economic security.
+- `listing_id`: the security on one venue, in one currency, over a validity range.
+- `series_id`: the stream actually observed: one quote book or one trade-reporting source, with
+  its feed, venue, currency and price notation.
+
+Every event references a numeric `series_id`. Identifiers that cannot be resolved get a
+provisional identity and a work item, never a guess. Reference data records both when a mapping
+was valid and when the system learned it.
+
+### Source identity
+
+- A **file version** is (feed, logical name, SHA-256 of the bytes). A resent identical file is a
+  no-op; a changed file is a new version, linked to the one it replaces after review.
+- A **source row** is (file version, line number).
+- An **economic trade** has its own key, the provider's transaction identifier scoped by the
+  feed's rules. Ambiguous links stay unresolved until a reliable rule exists.
+
+### Clocks
+
+| Clock | Meaning |
+|---|---|
+| event time | when the trade executed, or when the quote changed |
+| publication time | when the venue or APA published the report |
+| distribution time | when the source distributed the row |
+| received time | when this system first held the bytes |
+| available time (`available_at`) | the earliest time a strategy could have used the row |
+
+An absent publication time stays unknown; an estimate is labelled as one. Original timestamps are
+kept as integer UTC nanoseconds; a microsecond `timestamptz` derived by flooring is used for
+partitioning and predicates.
+
+**Ordering** is deterministic: original timestamp, then a source sequence where the feed has one,
+then file version and line. A tie-break makes replay reproducible; it cannot recover an exchange
+order the source never published.
+
+### Numbers
+
+Prices and quantities are parsed straight into exact decimals or scaled integers with a declared
+unit, range checks and checked arithmetic. The original text and notation are kept. A
+percentage-quoted price (bonds) gives a cash amount only with a compatible nominal quantity. A
+missing price keeps its reason. Floats are for statistics and indicators, never for stored
+prices, quantities or amounts.
+
+## 4. From a file to a visible batch
+
+```text
+discover ─▶ keep bytes ─▶ parse + validate ─▶ COPY + commit (batch n, head I) ─▶ project (head Q)
+```
+
+1. **Discover.** Reconcile the feed's catalogue with the ledger. New files go first; backfills
+   get a bounded share of the queue.
+2. **Keep the bytes.** Write to a temporary file, check the length, compute SHA-256, fsync, rename
+   atomically on the same filesystem, fsync the directory. Copy to independent storage; keep the
+   local copy until the remote checksum is verified.
+3. **Parse and validate.** Header, identity, UTC fields, counts, identifiers, units, null rules.
+   An incompatible layout is quarantined with the reason. Rejections are counted per reason.
+4. **Commit.** Binary COPY into a session-local staging table, then one transaction under a writer
+   lock: claim the file version, take the next batch number, route rows by the sealed-time cutoff
+   (§6), write lineage, affected ranges and a projection work item, and advance the ingestion head
+   **I**. An aborted transaction advances nothing.
+5. **Project.** Apply the batch to a private copy of the engine's state, write the changed serving
+   rows and advance the visible head **Q** in one transaction, then swap the in-memory state. A
+   crash after the commit reloads from the database.
+
+**Gaps are explicit.** Batch numbers can be contiguous while a vendor file is missing, so coverage
+is tracked per feed: expected sessions, files seen, files confirmed empty, gaps. Readers see
+incomplete intervals; strict research requests refuse them.
+
+**Backpressure.** Queues are bounded in bytes as well as files. Backfills slow first. New work is
+refused before the landing area fills. Retries back off with jitter, and an alert fires while the
+upstream's recovery window is still open.
+
+## 5. Storage
+
+Three levels, plus the original files:
+
+| Level | Where | Holds |
+|---|---|---|
+| Hot | PostgreSQL rowstore and engine memory | the current day's events, latest state, open aggregates |
+| Warm | TimescaleDB columnstore on local disk | recent events (initially 60 days), minute bars, summaries |
+| Cold | DuckLake: Parquet (ZSTD) on S3-compatible storage, catalog in PostgreSQL | all history, versioned |
+| Originals | object storage, independent of the above | every file version's bytes |
+
+### PostgreSQL schemas
+
+- `reference`: feeds, venues, currencies, instruments, listings, series, identifiers, calendars,
+  corporate actions. Bitemporal where it matters.
+- `ingestion`: `file_versions`, `batches`, `feed_coverage`, `processing_errors`,
+  `unresolved_identifiers`, `projection_work`.
+- `market`: `quote_events` (hypertable on distribution time), `trade_reports` (hypertable on
+  publication time, execution time kept), `late_events` (partitioned by receipt).
+- `serving`: `latest_quote`, `latest_trade`, `quote_minute`, `trade_minute`, `feed_minute`,
+  `feed_day`, `instrument_day`, `venue_day`, `currency_day`.
+
+### Physical choices
+
+- One-day chunks to start. Complete chunks convert to the columnstore after a day.
+- Indexes to benchmark: `(series_id, time, source key)` for instrument reads; `(feed_id, time,
+  source key)` for browsing a feed. Columnstore segments by series, against a coarser grouping for
+  sparse feeds.
+- No global unique index on events: TimescaleDB unique keys must include the partitioning column.
+  Replay safety comes from the file-version claim and unique staged line numbers; cross-time
+  trade identity lives in a relational mapping.
+- A sparse map from (execution day, series) to later report batches lets an execution-time query
+  find a correction published months later without scanning everything in between.
+- The raw source line is kept on event rows only until retrieval from the originals is proven;
+  then rows carry (file version, line) and a bounded local cache serves interactive inspection.
+
+## 6. Two views of the same market
+
+**As published.** Quotes by distribution time, reports by publication time, cancellations and
+amendments included, counted as reports. One file version is chosen per published view so a
+replacement never doubles volume.
+
+**Effective.** Trade chains resolved within the provider's identity scope, in revision order,
+at a knowledge cutoff. A replacement that moves a trade's time or instrument removes it from its
+old bucket and adds it to the new one. Unknown references are reported and excluded from
+certified totals.
+
+**Quote state.** A zero or withdrawn side clears that side. A window may be seeded with the last
+valid quote before it, when the session allows. Time-weighted spread integrates over valid
+intervals only; a gap, a closure or a stale period is never carried through.
+
+**Prices and volume.** OHLC from eligible events in the chosen order. VWAP is
+Σ(price × eligible quantity) / Σ(eligible quantity); a missing price adds to neither. Cash
+turnover is reported apart from price-weighted quantity.
+
+**Late corrections.** Each stream has a sealed cutoff, advanced under the writer lock. Rows older
+than the cutoff go to `late_events`; a report published today with an old execution time still
+belongs to today's publication chunk. Affected cold results are rebuilt from the verified
+release plus newer events, and marked pending until then.
+
+## 7. What interactive reads use
+
+| Read | Source |
+|---|---|
+| latest quote or trade | one row per series in `serving.latest_*`, with its age and status |
+| a day | `feed_day`, `feed_minute` and the first page of `instrument_day`, in one response |
+| a window [start, end) | minute rows inside; raw events at partial edges; distinct counts as unions |
+| a chart | one ordered series of minute bars; longer bars rolled up from minutes |
+| raw rows | on demand only, cursor-paged by (time, source key), with file version and header |
+
+Every serving row is written by exactly one owner. Responses carry the visible batch, the
+coverage, pending corrections and the last available time, so a cache key is (scope, revision),
+never just the day.
+
+Targets, p95 on a warm cache during ingestion: latest quote 10 ms, chart 50 ms, a day's dashboard
+or a raw page 100 ms, an arbitrary window ranking 250 ms; a file visible within 10 s of discovery.
+
+## 8. The request model and routing
+
+A request names: series or universe, a half-open UTC range, columns, resolution, time basis,
+knowledge cutoff, adjustment policy, rule and calendar versions, and completeness requirements.
+
+Three progress markers: **I** (highest contiguous committed batch), **Q** (highest contiguous
+projected batch), **B** (highest batch in the verified release). Always B ≤ Q ≤ I.
+
+| Route | When | Reads |
+|---|---|---|
+| A, recent | everything needed, corrections and lookback included, is local | PostgreSQL |
+| B, release | a pinned, reproducible run | the verified release only |
+| C, through now | history plus the latest data | the release, plus batches B+1 … Q from PostgreSQL |
+
+For route C the query captures the release and Q in one database snapshot, takes a lease that
+keeps the release's files from cleanup, stages the tail, then releases the guard before the long
+scan. Corrections and lookback are resolved over the combined inputs before windows are computed
+and the output is trimmed. A missing file or release fails a strict request; an older release is
+never silently mixed with an arbitrary newer tail.
+
+## 9. The archive: publish, verify, then evict
+
+1. **Publish** nightly: all batches B+1 … U for a fixed U ≤ Q, corrections to archived periods
+   included, in one DuckLake transaction tagged with a deterministic release id.
+2. **Verify** the snapshot by id: counts, keys or ordered digests per day and feed, null counts,
+   scales, time ranges, object readability, source coverage.
+3. **Point** to it: under the archive guard, check the previous B, then atomically record the new
+   release and U. Readers use only this pointer.
+4. **Recover**: a crash after the lake commit finds the release id in snapshot metadata and
+   re-verifies it; a failed verification blocks newer releases.
+5. **Evict** a chunk only when it is outside warm retention, sealed, covered by a verified release
+   for at least the overlap period, backed up, free of open reconciliation defects, and not
+   leased by a reader. Drop and advance the local coverage floor together.
+
+The database transaction and the lake snapshot are separate commits even on one server; the
+release log bridges them.
+
+## 10. Research from Python and Rust
+
+The Python package exposes `latest`, `bars`, `events`, `snapshot` and `replay`. Bulk results are
+Arrow record batches; the Rust side releases the interpreter during heavy work on owned buffers.
+Every run records its release, tail identity, knowledge rules, series, coverage, corrections,
+calendar, code revision and output digest, so the same inputs give the same result. A corrected
+release is a new input, not an edit of an old result.
+
+A backtest decision at time t uses only rows with `available_at` ≤ t. With a 15-minute delayed
+feed, a trade at the open can be an outcome of an open-time decision, never an input to it.
+
+## 11. Crates and dependency rules
+
+```text
+market-py ─▶ market-query ─▶ market-engine ─▶ market-core
+                 │                 ▲
+                 └─▶ market-store ─┘─▶ market-core
+market-ingest ─▶ market-core
+```
+
+- `market-core` depends on no I/O, database client, clock or runtime. Time is an argument.
+- Adapters depend on the core through narrow ports, never the reverse.
+- One rule, one owner: a calculation lives in one crate and every consumer calls it.
+- Workspace lints forbid `unsafe`, `unwrap`, panics, unchecked arithmetic and float arithmetic in
+  amount code; a crate that needs an exception states the reason at the allow.
+
+## 12. Operating limits and failure behaviour
+
+Conservative starting limits, to be measured: four concurrent downloads, two parse workers, one
+commit coordinator, one projector; one heavy analytical job at a time, with DuckDB at two threads
+and a memory setting, plus a process limit (DuckDB's setting does not bound every allocation).
+
+Separate database roles for ingestion, API reads, archive publication and eviction; only the
+eviction role can drop chunks. Off-host base backups with continuous WAL archiving, backups of
+the lake catalog, versioned originals, and a restore exercised before the first eviction.
+
+- Archive unavailable: ingestion and warm reads continue; eviction stops.
+- Database unavailable: verified bytes wait in the landing area up to its limit.
+- After a restart: recover the committed state before reporting freshness.
+
+Watch: discovery lag, per-feed gaps, rejections, queue bytes, I − Q, Q − B, free disk runway, WAL
+archive age, last successful restore, query p95.
+
+## 13. Open questions
+
+- **Open:** how APA cancellations and amendments reference the original report, per feed.
+- **Open:** whether a feed ever replaces a published file, and how often.
+- **Open:** whether the source exposes a per-file publication time to set `available_at` exactly,
+  or only a lower bound from the delay.
+- **Open:** price scales and units per feed and notation.
+- **Open:** exactly which fields define a series per feed.
+- **Open:** segment-by choice for sparse series in the columnstore.

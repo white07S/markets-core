@@ -1,0 +1,17 @@
+[package]
+name = "market-query"
+description = "One request model routed across the recent store and the archive, with knowledge cutoffs and releases."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+market-core.workspace = true
+market-store.workspace = true
+market-engine.workspace = true
+
+[lints]
+workspace = true

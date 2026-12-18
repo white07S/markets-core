@@ -1,0 +1,7 @@
+# Build output, at any depth. CI fails if any of it is tracked.
+target/
+__pycache__/
+*.pyc
+.venv/
+dist/
+*.so

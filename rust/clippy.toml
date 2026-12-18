@@ -1,0 +1,15 @@
+# Tests may unwrap, expect, panic and index; the workspace lints forbid all four elsewhere.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+# Decision code takes `now` as an argument; only an adapter's clock reads the time, so replay is
+# deterministic. A task is spawned only into an owned JoinSet, so its end and its panic reach an
+# owner.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "take the time as an argument; only a clock adapter reads it" },
+    { path = "std::time::Instant::now", reason = "take the time as an argument; only a clock adapter reads it" },
+    { path = "tokio::time::Instant::now", reason = "take the time as an argument; only a clock adapter reads it" },
+    { path = "tokio::spawn", reason = "spawn into an owned JoinSet that joins or aborts the task" },
+    { path = "tokio::task::spawn", reason = "spawn into an owned JoinSet that joins or aborts the task" },
+]
