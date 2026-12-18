@@ -581,6 +581,65 @@ def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
     }
 
 
+def together(*statements: str) -> None:
+    """Runs each statement on a connection of its own, all released at once; a statement's error
+    (a deadlock, say) fails the test."""
+    start = threading.Barrier(len(statements), timeout=20)
+    errors: list[Exception] = []
+
+    def run(statement: str) -> None:
+        try:
+            with connect() as c:
+                start.wait()
+                c.execute(statement)
+        except Exception as e:  # noqa: BLE001 - re-raised on the joining thread
+            start.abort()
+            errors.append(e)
+
+    threads = [threading.Thread(target=run, args=(s,), daemon=True) for s in statements]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not any(t.is_alive() for t in threads), "a statement did not finish"
+    if errors:
+        raise ExceptionGroup("concurrent statements failed", errors)
+
+
+def compression_jobs(conn) -> list[int]:
+    """The jobs that convert chunks of quotes and trades to the columnstore."""
+    return [
+        r["job_id"]
+        for r in conn.execute(
+            "SELECT job_id FROM timescaledb_information.jobs WHERE proc_name = 'policy_compression'"
+            " AND hypertable_name IN ('quotes', 'trades') ORDER BY job_id"
+        )
+    ]
+
+
+def test_retention_and_compression_at_the_same_time_cannot_deadlock(conn, store):
+    """The retention job and the jobs that compress chunks, started together over three days of
+    rows not yet compressed, twenty rounds: both finish every time and the old rows are gone."""
+    quiet(conn)  # only the runs below
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    header, first = POST_UK.splitlines()[:2]
+    jobs = compression_jobs(conn)
+    assert jobs
+    for round in range(20):
+        for day in ("2026-01-05", "2026-01-06", "2026-01-07"):
+            store(conn, pre, f"XLON-pre-{day}T10_{round:02d}.csv", pre_on(day))
+            trade = first.replace("2026-01-05", day)
+            store(conn, post, f"XLON-post-{day}T10_{round:02d}.csv", f"{header}\n{trade}\n")
+        together(
+            "CALL serving.drop_old_days(0, '{\"days\": 1}')",
+            *(f"CALL run_job({job})" for job in jobs),
+        )
+        assert count(conn, "SELECT count(*) AS n FROM quotes") == 0
+        assert count(conn, "SELECT count(*) AS n FROM trades") == 0
+        assert count(conn, "SELECT count(*) AS n FROM serving.quotes_day") == 0
+        assert count(conn, "SELECT count(*) AS n FROM serving.trades_day") == 0
+
+
 def _rebuild(conn, name: str) -> None:
     """Forgets the definition `name` was built from, so the next migrate rebuilds it."""
     conn.execute("DELETE FROM aggregate_definitions WHERE name = %s", [name])
