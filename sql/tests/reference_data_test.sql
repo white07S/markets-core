@@ -4,10 +4,13 @@
 --   psql -v ON_ERROR_STOP=1 -f sql/tests/reference_data_test.sql
 --
 -- Each block raises an error when an assertion fails. Everything runs in one transaction that
--- is rolled back, so the tests leave the database as they found it.
+-- is rolled back, so the tests leave the database as they found it. The guards' checks are
+-- deferred to commit; here they run at the end of each statement (SET CONSTRAINTS ALL
+-- IMMEDIATE), so a statement that breaks a rule fails where it stands.
 
 BEGIN;
 SET LOCAL plpgsql.check_asserts = on;
+SET CONSTRAINTS ALL IMMEDIATE;
 
 -- Helpers for the tests only.
 
@@ -28,25 +31,39 @@ $$;
 CREATE FUNCTION pg_temp.fails_with(stmt text, state text) RETURNS boolean
 LANGUAGE sql AS $$ SELECT pg_temp.fails_with(ARRAY[stmt], state) $$;
 
--- A new decision made now, citing one source record; returns its id.
+-- A new decision made now, with one source record as evidence, in one statement; returns its id.
 CREATE FUNCTION pg_temp.decide(p_method text, p_outcome text DEFAULT 'linked', p_evidence bigint DEFAULT 1084,
                                p_supersedes bigint DEFAULT NULL, p_held text DEFAULT NULL) RETURNS bigint
-LANGUAGE plpgsql AS $$
-DECLARE id bigint;
-BEGIN
-    INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, model_id,
-                                program_version, input_sha256, raw_output, decided_by, outcome,
-                                held_because, supersedes, decided_at)
-    VALUES ('series', '{"test":true}', p_method,
-            CASE WHEN p_method = 'rule' THEN 'test-rule' END, CASE WHEN p_method = 'rule' THEN '1' END,
-            CASE WHEN p_method = 'model' THEN 'test-model' END, CASE WHEN p_method = 'model' THEN 'v1' END,
-            CASE WHEN p_method = 'model' THEN repeat('0', 64) END, CASE WHEN p_method = 'model' THEN '{}' END,
-            CASE WHEN p_method = 'manual' THEN 'tester@example.org' END,
-            p_outcome, p_held, p_supersedes, now())
-    RETURNING resolution_id INTO id;
-    INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) VALUES (id, p_evidence);
-    RETURN id;
-END
+LANGUAGE sql AS $$
+    WITH r AS (
+        INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, model_id,
+                                    program_version, input_sha256, raw_output, decided_by, outcome,
+                                    held_because, supersedes, decided_at)
+        VALUES ('series', '{"test":true}', p_method,
+                CASE WHEN p_method = 'rule' THEN 'test-rule' END, CASE WHEN p_method = 'rule' THEN '1' END,
+                CASE WHEN p_method = 'model' THEN 'test-model' END, CASE WHEN p_method = 'model' THEN 'v1' END,
+                CASE WHEN p_method = 'model' THEN repeat('0', 64) END, CASE WHEN p_method = 'model' THEN '{}' END,
+                CASE WHEN p_method = 'manual' THEN 'tester@example.org' END,
+                p_outcome, p_held, p_supersedes, now())
+        RETURNING resolution_id),
+    e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id)
+          SELECT resolution_id, p_evidence FROM r)
+    SELECT resolution_id FROM r
+$$;
+
+-- A new series of the feed `test-feed` (or another), keyed as given; returns its id.
+CREATE FUNCTION pg_temp.series(p_isin text, p_mic text, p_currency text, p_notation text,
+                               p_feed text DEFAULT 'test-feed') RETURNS bigint
+LANGUAGE sql AS $$
+    INSERT INTO ref.series (feed, isin, mic, currency, notation)
+    VALUES (p_feed, p_isin, p_mic, p_currency, p_notation) RETURNING series_id
+$$;
+
+-- A series link insert, as text for fails_with.
+CREATE FUNCTION pg_temp.link(p_series bigint, p_instrument bigint, p_listing bigint, p_valid text, p_decision bigint)
+RETURNS text LANGUAGE sql AS $$
+    SELECT format('INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id) VALUES (%s, %s, %s, %L, %s)',
+                  p_series, p_instrument, coalesce(p_listing::text, 'NULL'), p_valid, p_decision)
 $$;
 
 -- 1. One share class on two venues: one instrument, two listings -----------------------------
@@ -164,6 +181,10 @@ BEGIN
     ASSERT jsonb_path_exists(w, '$.evidence[*] ? (@.source == "venue-b" && @.record == "notice:2025-06-02/currency-reporting" && @.role == "support")'),
         'the rule cites the venue''s published convention';
     ASSERT jsonb_path_exists(w, '$.alternatives[*] ? (@.kind == "listing" && @.id == 406)'), 'the USD line was considered';
+    -- The convention the rule relied on is a fact of its own, decided from the same notice.
+    ASSERT (SELECT array_agg((feed, field, reported, means, resolution_id)::text) FROM ref.feed_convention
+             WHERE known @> now()) = ARRAY['(venue-b-trades,currency,GBP,GBX,79)'];
+    ASSERT jsonb_path_exists(ref.why(79), '$.evidence[*] ? (@.record == "notice:2025-06-02/currency-reporting")');
 
     -- CIK 0099990004: the model's belief on 2024-01-12, the person's now.
     ASSERT (SELECT object_id FROM ref.identifier_holder('cik', '0099990004', '2024-01-12', '2024-01-12')) = 111;
@@ -261,7 +282,7 @@ BEGIN
                                 VALUES ('lei', 'ZZZZ00UNUSED0LEI0173', 405, 56)$q$, '23503');
     -- A ticker needs the operating MIC that scopes it.
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, value, listing_id, resolution_id)
-                                VALUES ('ticker', 'ZZCX', 405, 56)$q$, 'RD007');
+                                VALUES ('ticker', 'ZZCX', 405, 56)$q$, '23514');
     -- Identifiers keep their leading zeros as text.
     ASSERT (SELECT value FROM ref.identifier WHERE scheme = 'cik' AND entity_id = 101) = '0099990001';
 END $$;
@@ -284,7 +305,8 @@ BEGIN
         SELECT resolution_id, known FROM ref.venue_detail        UNION ALL
         SELECT resolution_id, known FROM ref.listing_period      UNION ALL
         SELECT resolution_id, known FROM ref.identifier          UNION ALL
-        SELECT resolution_id, known FROM ref.series_link
+        SELECT resolution_id, known FROM ref.series_link         UNION ALL
+        SELECT resolution_id, known FROM ref.feed_convention
     ) f JOIN ref.resolution r USING (resolution_id)
     WHERE lower(f.known) IS DISTINCT FROM r.decided_at;
     ASSERT missing IS NULL, format('rows recorded at another time than their decision: %s', missing);
@@ -324,7 +346,7 @@ BEGIN
                                 VALUES (302, 'SGMT', 304, 'x', '[2000-01-01,2000-01-02)', 2)$q$, '23503');
 END $$;
 
--- Review finding 1: a merge is never a model's --------------------------------------------------
+-- Review finding 1: a merge is never a model's, however the rows arrive ---------------------------
 
 DO $$
 DECLARE model_id bigint := pg_temp.decide('model'); manual_id bigint := pg_temp.decide('manual');
@@ -335,31 +357,40 @@ BEGIN
     -- Nor merge two entities by succession.
     ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.entity_relationship (entity_id, kind, related_entity_id, resolution_id)
                                        VALUES (110, 'succeeded_by', 109, %s)$q$, model_id), 'RD005');
+    -- Nor with the decision written in the same statement, by a data-modifying CTE that the
+    -- main insert does not read, so it runs after it.
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, model_id, program_version,
+                                               input_sha256, raw_output, outcome, decided_at)
+                   VALUES (9101, 'same_instrument', '{}', 'model', 'm', 'v1', repeat('0', 64), '{}', 'linked',
+                           '2025-07-01 00:00Z') RETURNING resolution_id),
+             e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r)
+        INSERT INTO ref.instrument_succession (predecessor_id, successor_id, kind, effective_on, known, resolution_id)
+        VALUES (204, 201, 'duplicate', '2025-07-01', '[2025-07-01 00:00Z,)', 9101)$q$, 'RD005');
     -- A person may.
     INSERT INTO ref.instrument_succession (predecessor_id, successor_id, kind, effective_on, resolution_id)
     VALUES (207, 206, 'duplicate', '2025-07-01', manual_id);
 END $$;
 
--- Review finding 2: a series link agrees with the feed's ISIN and MIC ------------------------------
+-- Review finding 2: a series link agrees with the feed's ISIN and MIC, each checked alone ----------
 
 DO $$
 DECLARE rule_id bigint := pg_temp.decide('rule');
 BEGIN
-    -- Series 501 (ISIN of 201, ZXAB, EUR) to instrument 204 and its USD line on ZXBB.
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (501, 204, 406, '[2025-06-02,)', %s)$q$, rule_id), 'RD006');
-    -- Series 502 (ZXBB) to 201's line on ZXAB: right instrument, wrong venue.
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (502, 201, 401, '[2016-11-07,)', %s)$q$, rule_id), 'RD006');
-    -- An off-venue series (XOFF) with a listing.
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (503, 201, 401, '[2012-06-18,)', %s)$q$, rule_id), 'RD006');
-    -- A series on a venue without its listing.
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (502, 201, NULL, '[2016-11-07,)', %s)$q$, rule_id), 'RD006');
+    -- Only the ISIN is wrong: 204's ISIN on ZXAB in EUR, linked to 201's EUR line on ZXAB.
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ8301145068', 'ZXAB', 'EUR', 'MONE'), 201, 401, '[2012-06-18,)', rule_id), 'RD006');
+    -- Only the ISIN is wrong, off-venue: 503's key under another instrument.
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ4417020139', 'XOFF', 'USD', 'MONE'), 204, NULL, '(,)', rule_id), 'RD006');
+    -- Only the MIC is wrong: 201's ISIN on ZXBB in EUR, linked to 201's EUR line on ZXAB.
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ4417020139', 'ZXBB', 'EUR', 'MONE'), 201, 401, '[2012-06-18,)', rule_id), 'RD006');
+    -- An off-venue series with a listing; an on-venue series without one.
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ4417020139', 'XOFF', 'EUR', 'MONE'), 201, 401, '[2012-06-18,)', rule_id), 'RD006');
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ4417020139', 'ZXAB', 'EUR', 'MONE'), 201, NULL, '[2012-06-18,)', rule_id), 'RD006');
+    -- All right: accepted.
+    EXECUTE pg_temp.link(pg_temp.series('QZ4417020139', 'ZXAB', 'EUR', 'MONE', 'test-feed-2'), 201, 401, '[2012-06-18,)', rule_id);
 END $$;
 
--- Review finding 3: a link covers only days its listing was admitted ---------------------------
+-- Review finding 3: a link covers only days its listing was admitted, at every moment of belief -----
 
 DO $$
 DECLARE rule_id bigint := pg_temp.decide('rule');
@@ -368,55 +399,96 @@ BEGIN
         'listing 405 opened on 2025-06-02: no link in May';
     ASSERT NOT EXISTS (SELECT 1 FROM ref.series_as_of('2025-06-01', now()) WHERE series_id = 504);
     ASSERT (SELECT listing_id FROM ref.series_as_of('2025-06-02', now()) WHERE series_id = 504) = 405;
-    -- The delisted line: its last day, the day after, and what was believed before the end was known.
+    -- The delisted line: its last day, the day after, and what was believed around the correction.
     ASSERT (SELECT listing_id FROM ref.series_as_of('2024-03-28', now()) WHERE series_id = 505) = 403;
     ASSERT NOT EXISTS (SELECT 1 FROM ref.series_as_of('2024-03-29', now()) WHERE series_id = 505);
-    ASSERT (SELECT resolution_id FROM ref.series_as_of('2024-06-01', '2024-04-01') WHERE series_id = 505) = 77;
+    ASSERT (SELECT resolution_id FROM ref.series_as_of('2024-06-01', '2024-04-03 08:19Z') WHERE series_id = 505) = 77;
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.series_as_of('2024-06-01', '2024-04-03 08:20Z') WHERE series_id = 505),
+        'from the listing''s correction on, no link past its last day';
     -- Links reaching outside the listing's period are refused.
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (502, 201, 402, '(,)', %s)$q$, rule_id), 'RD006');
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (505, 202, 403, '[2024-03-20,2024-04-05)', %s)$q$, rule_id), 'RD006');
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ4417020139', 'ZXBB', 'GBX', 'MONE'), 201, 402, '(,)', rule_id), 'RD006');
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ6629051745', 'ZXBB', 'GBX', 'MONE'), 202, 403, '[2024-03-20,2024-04-05)', rule_id), 'RD006');
 END $$;
 
--- Review finding 4: a ticker's scope is its operating MIC, one ticker per listing --------------
+DO $$
+DECLARE d bigint := pg_temp.decide('rule', 'linked', 1062, 52);
+BEGIN
+    -- A listing's period corrected without its links: 502 would reach past the new end.
+    ASSERT pg_temp.fails_with(ARRAY[
+        format($q$UPDATE ref.listing_period SET known = tstzrange(lower(known), %L) WHERE listing_id = 402 AND upper_inf(known)$q$, now()),
+        format($q$INSERT INTO ref.listing_period (listing_id, valid, end_reason, resolution_id) VALUES (402, '[2016-11-07,2025-01-01)', 'delisted', %s)$q$, d)],
+        'RD006');
+END $$;
+
+-- Checks are deferred to commit: a correction may write its rows in any order. -----------------------
 
 DO $$
+DECLARE dl bigint := pg_temp.decide('rule', 'linked', 1062, 52); ds bigint := pg_temp.decide('rule', 'linked', 1082, 72);
 BEGIN
-    -- ZZCV under the segment MIC ZXBB, while 405 holds it under the operating MIC ZXBA.
+    SET CONSTRAINTS ALL DEFERRED;
+    UPDATE ref.listing_period SET known = tstzrange(lower(known), now()) WHERE listing_id = 402 AND upper_inf(known);
+    INSERT INTO ref.listing_period (listing_id, valid, end_reason, resolution_id) VALUES (402, '[2016-11-07,2025-01-01)', 'delisted', dl);
+    UPDATE ref.series_link SET known = tstzrange(lower(known), now()) WHERE series_id = 502 AND upper_inf(known);
+    INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id) VALUES (502, 201, 402, '[2016-11-07,2025-01-01)', ds);
+    SET CONSTRAINTS ALL IMMEDIATE;   -- every pending check runs here, and passes
+    ASSERT NOT EXISTS (SELECT 1 FROM ref.series_as_of('2025-02-01', now()) WHERE series_id = 502);
+    ASSERT (SELECT resolution_id FROM ref.series_as_of('2025-02-01', '2025-07-01') WHERE series_id = 502) = 72;
+END $$;
+
+-- Review finding 4: a ticker's scope is its operating MIC over its whole range, one per listing ------
+
+DO $$
+DECLARE d bigint := pg_temp.decide('rule', 'linked', 1004, 4); rule_id bigint := pg_temp.decide('rule');
+BEGIN
+    -- Under the segment MIC ZXBB, or an unrelated operating MIC (a range when 406 had no ticker).
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
-                                VALUES ('ticker', 'ZXBB', 'ZZCV', 406, '[2025-06-02,)', 57)$q$, 'RD007');
-    -- Under an unrelated operating MIC.
+                                VALUES ('ticker', 'ZXBB', 'ZZQQ', 406, '[2025-05-01,2025-06-01)', 57)$q$, 'RD007');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
-                                VALUES ('ticker', 'ZXAA', 'ZZQQ', 406, '[2025-06-02,)', 57)$q$, 'RD007');
-    -- The same ticker on a second line under the right scope.
+                                VALUES ('ticker', 'ZXAA', 'ZZQQ', 406, '[2025-05-01,2025-06-01)', 57)$q$, 'RD007');
+    -- The same ticker on a second line; a second ticker on one line.
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
                                 VALUES ('ticker', 'ZXBA', 'ZZCV', 406, '[2025-06-02,)', 57)$q$, '23P01');
-    -- A second ticker on one listing at the same time.
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
                                 VALUES ('ticker', 'ZXBA', 'ZZCX', 405, '[2025-06-02,)', 56)$q$, '23P01');
-    -- So the listing query gives one row per listing.
     ASSERT (SELECT count(*) = count(DISTINCT listing_id) FROM ref.listings_as_of('2025-07-01', now()));
+
+    -- Re-review blocker: segment ZXBB moves from operator ZXBA to ZXAA on 2025-01-01.
+    UPDATE ref.venue_detail SET known = tstzrange(lower(known), now()) WHERE venue_id = 304 AND upper_inf(known);
+    INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id) VALUES
+        (304, 'SGMT', 303, 'Example Exchange B - Main Board', '[2008-05-12,2025-01-01)', d),
+        (304, 'SGMT', 301, 'Example Exchange A - Board B',    '[2025-01-01,)', d);
+    INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id) VALUES (4901, 204, 304, 'EUR', rule_id);
+    INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (4901, '[2024-01-01,)', rule_id);
+    -- A ticker scoped ZXBA from 2024 on overlaps the ZXBA years but is not covered by them. (The
+    -- scope is judged as known when the ticker's decision was made: now, after the move.)
+    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
+                                       VALUES ('ticker', 'ZXBA', 'ZZCE', 4901, '[2024-01-01,)', %s)$q$, rule_id), 'RD007');
+    INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
+    VALUES ('ticker', 'ZXBA', 'ZZCE', 4901, '[2024-01-01,2025-01-01)', rule_id);
+    -- The same for a series under the operating MIC ZXBA, linked to that line on ZXBB.
+    ASSERT pg_temp.fails_with(pg_temp.link(pg_temp.series('QZ8301145068', 'ZXBA', 'EUR', 'MONE'), 204, 4901, '[2024-01-01,)', rule_id), 'RD006');
+    EXECUTE pg_temp.link(pg_temp.series('QZ8301145068', 'ZXBA', 'EUR', 'MONE', 'test-feed-2'), 204, 4901, '[2024-01-01,2025-01-01)', rule_id);
 END $$;
 
--- Review finding 5: blank identifiers never key a series -----------------------------------------
+-- Review finding 5: blank or non-ASCII keys never form a series --------------------------------------
 
 DO $$
 BEGIN
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.series (feed, isin, mic, currency, notation)
-                                VALUES ('venue-b-trades', '   ', 'ZXBB', 'GBX', 'MONE')$q$, '23514');
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series (feed, isin, mic, currency, notation)
-                                       VALUES ('venue-b-trades', %L, 'ZXBB', 'GBX', 'MONE')$q$, E'\t'), '23514');
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.series (feed, isin, mic, currency, notation)
-                                VALUES ('venue-b-trades', 'QZ8301145068', ' ', 'GBX', 'MONE')$q$, '23514');
+    ASSERT pg_temp.fails_with($q$SELECT pg_temp.series('   ', 'ZXBB', 'GBX', 'MONE')$q$, '23514');
+    ASSERT pg_temp.fails_with(format($q$SELECT pg_temp.series(%L, 'ZXBB', 'GBX', 'MONE')$q$, E'\t'), '23514');
+    ASSERT pg_temp.fails_with(format($q$SELECT pg_temp.series(%L, 'ZXBB', 'GBX', 'MONE')$q$, U&'\00A0'), '23514');
+    ASSERT pg_temp.fails_with(format($q$SELECT pg_temp.series(%L, 'ZXBB', 'GBX', 'MONE')$q$, U&'QZ8301145068\00A0'), '23514');
+    ASSERT pg_temp.fails_with($q$SELECT pg_temp.series('QZ8301145068', ' ', 'GBX', 'MONE')$q$, '23514');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.identifier (scheme, value, listing_id, resolution_id)
                                 VALUES ('openfigi.figi', '   ', 405, 56)$q$, '23514');
+    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.identifier (scheme, value, listing_id, resolution_id)
+                                       VALUES ('openfigi.figi', %L, 405, 56)$q$, U&'\00A0'), '23514');
 END $$;
 
--- Review finding 6: history cannot be rewritten or left without evidence --------------------------
+-- Review finding 6: history cannot be rewritten, backdated or left without evidence ----------------
 
 DO $$
-DECLARE before jsonb := ref.why(75); open_id bigint; d bigint;
+DECLARE before jsonb := ref.why(75); d bigint;
 BEGIN
     -- Decisions, evidence, alternatives and source records are append-only.
     ASSERT pg_temp.fails_with($q$UPDATE ref.resolution SET raw_output = '{"listing_id":405}' WHERE resolution_id = 75$q$, 'RD001');
@@ -430,62 +502,121 @@ BEGIN
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) VALUES (76, 1082)$q$, 'RD004');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.resolution_alternative (resolution_id, ordinal, candidate_kind, candidate_id, rejected_because)
                                 VALUES (76, 9, 'listing', 402, 'x')$q$, 'RD004');
-    -- Evidence retrieved after the decision, and a decision earlier than the one it supersedes.
-    ASSERT pg_temp.fails_with(ARRAY[
-        $q$INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
-           VALUES ('series', '{}', 'rule', 'r', '1', 'linked', '2025-07-01 00:00Z')$q$,
-        $q$INSERT INTO ref.resolution_evidence (resolution_id, source_record_id)
-           VALUES (currval(pg_get_serial_sequence('ref.resolution', 'resolution_id')), 1084)$q$], 'RD002');
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
-                                VALUES ('series', '{}', 'rule', 'r', '1', 'linked', 76, '2025-07-01 00:00Z')$q$, 'RD002');
-    -- Facts: known starts at the decision, never unbounded or elsewhere.
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.entity_detail (entity_id, legal_name, valid, known, resolution_id)
-                                VALUES (112, 'x', '[2030-01-01,)', '(,)', 28)$q$, 'RD002');
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.entity_detail (entity_id, legal_name, valid, known, resolution_id)
-                                VALUES (112, 'x', '[2030-01-01,)', '[2024-01-01 00:00Z,)', 28)$q$, 'RD002');
-    -- A fact is never deleted, and its only update closes an open known range.
+    -- Evidence retrieved after its decision, written in the same statement, before the decision.
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                   VALUES (9104, 'series', '{}', 'rule', 'r', '1', 'linked', '2025-07-01 00:00Z') RETURNING resolution_id)
+        INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) VALUES (9104, 1084)$q$, 'RD002');
+    -- A decision earlier than the one it supersedes.
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
+                   VALUES ('series', '{}', 'rule', 'r', '1', 'linked', 76, '2025-07-01 00:00Z') RETURNING resolution_id)
+        INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r$q$, 'RD002');
+    -- A decision made during the transaction (clock time, not the transaction's start) is accepted.
+    PERFORM pg_sleep(0.01);
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+               VALUES ('series', '{}', 'rule', 'r', '1', 'linked', clock_timestamp()) RETURNING resolution_id)
+    INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1084 FROM r;
+    -- Facts: known starts at the decision, start included; never unbounded or elsewhere, nor with
+    -- the decision written alongside in one statement.
+    INSERT INTO ref.legal_entity (entity_id) VALUES (9100);
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id)
+                                VALUES (9100, 'x', '(,)', 28)$q$, 'RD002');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id)
+                                VALUES (9100, 'x', '[2024-01-01 00:00Z,)', 28)$q$, 'RD002');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id)
+                                VALUES (9100, 'x', '(2024-01-15 11:00Z,)', 28)$q$, 'RD002');
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                   VALUES (9102, 'entity', '{}', 'rule', 'r', '1', 'linked', '2025-07-01 00:00Z') RETURNING resolution_id),
+             e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r)
+        INSERT INTO ref.entity_detail (entity_id, legal_name, known, resolution_id) VALUES (9100, 'x', '(,)', 9102)$q$, 'RD002');
+    -- Left out, `known` needs a decision the insert can see: not one written after it.
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                   VALUES (9105, 'entity', '{}', 'rule', 'r', '1', 'linked', '2025-07-01 00:00Z') RETURNING resolution_id),
+             e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r)
+        INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9100, 'x', 9105)$q$, 'RD002');
+    -- Left out, `known` is taken from the decision, here one the insert reads from its CTE.
+    WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+               VALUES (9103, 'entity', '{}', 'rule', 'r', '1', 'linked', '2025-07-01 00:00Z') RETURNING resolution_id),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r)
+    INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) SELECT 9100, 'x', resolution_id FROM r;
+    ASSERT (SELECT known FROM ref.entity_detail WHERE entity_id = 9100) = tstzrange('2025-07-01 00:00Z', NULL);
+    -- A fact is never deleted; its only update closes an open range, keeping its start ...
     ASSERT pg_temp.fails_with($q$DELETE FROM ref.series_link WHERE series_id = 501$q$, 'RD001');
     ASSERT pg_temp.fails_with($q$UPDATE ref.series_link SET listing_id = 402 WHERE series_id = 501$q$, 'RD001');
     ASSERT pg_temp.fails_with($q$UPDATE ref.listing_period SET known = tstzrange(lower(known), NULL)
                                  WHERE listing_id = 403 AND NOT upper_inf(known)$q$, 'RD001');
+    ASSERT pg_temp.fails_with($q$UPDATE ref.series_link SET known = tstzrange(lower(known), now(), '()')
+                                 WHERE series_id = 501$q$, 'RD001');
+    -- ... at the moment of a decision that supersedes the fact's own, never backdated.
+    ASSERT pg_temp.fails_with($q$UPDATE ref.series_link SET known = tstzrange(lower(known), lower(known) + interval '1 second')
+                                 WHERE series_id = 501$q$, 'RD002');
+    ASSERT pg_temp.fails_with($q$UPDATE ref.entity_detail SET known = tstzrange(lower(known), now())
+                                 WHERE entity_id = 112 AND upper_inf(known)$q$, 'RD002');
+    d := pg_temp.decide('manual', 'linked', 1034, 28);
     UPDATE ref.entity_detail SET known = tstzrange(lower(known), now()) WHERE entity_id = 112 AND upper_inf(known);
     ASSERT NOT EXISTS (SELECT 1 FROM ref.entity_detail WHERE entity_id = 112 AND known @> now());
-    -- A decision without evidence fails at commit (checked here at once).
-    ASSERT pg_temp.fails_with(ARRAY[
-        $q$INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
-           VALUES ('series', '{}', 'rule', 'r', '1', 'linked', now())$q$,
-        'SET CONSTRAINTS ALL IMMEDIATE'], 'RD003');
-    SET CONSTRAINTS ALL DEFERRED;
+    -- A decision without evidence.
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                                VALUES ('series', '{}', 'rule', 'r', '1', 'linked', now())$q$, 'RD003');
 END $$;
 
--- Review finding 7: a model never resolves what the feed or a rule contradicts -------------------
+-- Review finding 7: a model never resolves what the feed or a rule contradicts --------------------
 
 DO $$
 DECLARE model_id bigint := pg_temp.decide('model'); manual_id bigint := pg_temp.decide('manual');
-        rule_id bigint := pg_temp.decide('rule'); perc_id bigint; bare_id bigint;
+        rule_id bigint := pg_temp.decide('rule'); gbp bigint; perc bigint; bare bigint;
 BEGIN
-    -- Superseding the held contradiction (75) with a model's link: refused.
+    -- Superseding the held contradiction (75) with a model's link.
     ASSERT pg_temp.fails_with($q$SELECT pg_temp.decide('model', 'linked', 1084, 75)$q$, 'RD005');
-    -- A GBP series onto a GBX or USD line: not by a model, not by a person; by a rule only.
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (504, 204, 406, '[2025-06-02,)', %s)$q$, model_id), 'RD005');
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (504, 204, 406, '[2025-06-02,)', %s)$q$, manual_id), 'RD005');
+    -- The same with the held decision written later in the same statement (a forward reference).
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version,
+                                               model_id, program_version, input_sha256, raw_output, outcome,
+                                               held_because, supersedes, decided_at)
+                   VALUES (9201, 'series', '{}', 'model', NULL, NULL, 'm', 'v1', repeat('0', 64), '{}', 'linked', NULL, 9202, '2025-07-02 10:00Z'),
+                          (9202, 'series', '{}', 'rule', 'r', '1', NULL, NULL, NULL, NULL, 'held', 'contradiction', NULL, '2025-07-02 09:30Z')
+                   RETURNING resolution_id)
+        INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1084 FROM r$q$, 'RD005');
+    -- Chains run forward in time: a cycle, or superseding a later decision, is refused.
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
+                   VALUES (9301, 'series', '{}', 'rule', 'r', '1', 'linked', 9302, '2025-07-02 10:00Z'),
+                          (9302, 'series', '{}', 'rule', 'r', '1', 'linked', 9301, '2025-07-02 11:00Z') RETURNING resolution_id)
+        INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1084 FROM r$q$, 'RD002');
+    ASSERT pg_temp.fails_with($q$
+        WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, supersedes, decided_at)
+                   VALUES (9401, 'series', '{}', 'rule', 'r', '1', 'linked', 9402, '2025-07-02 10:00Z'),
+                          (9402, 'series', '{}', 'rule', 'r', '1', 'linked', NULL, '2025-07-02 11:00Z') RETURNING resolution_id)
+        INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1084 FROM r$q$, 'RD002');
+
+    -- A GBP series onto a GBX or USD line: not by a model, not by a person, not by a rule alone.
+    gbp := pg_temp.series('QZ8301145068', 'ZXBB', 'GBP', 'MONE');
+    ASSERT pg_temp.fails_with(pg_temp.link(gbp, 204, 405, '[2025-06-02,)', model_id), 'RD005');
+    ASSERT pg_temp.fails_with(pg_temp.link(gbp, 204, 405, '[2025-06-02,)', manual_id), 'RD005');
+    ASSERT pg_temp.fails_with(pg_temp.link(gbp, 204, 405, '[2025-06-02,)', rule_id), 'RD005');
+    -- A rule under a recorded convention for this feed may; the convention covers GBX lines only.
+    INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+    VALUES ('test-feed', 'currency', 'GBP', 'GBX', '[2025-06-02,)', pg_temp.decide('rule', 'linked', 1068));
+    ASSERT pg_temp.fails_with(pg_temp.link(gbp, 204, 406, '[2025-06-02,)', rule_id), 'RD005');
+    EXECUTE pg_temp.link(gbp, 204, 405, '[2025-06-02,)', rule_id);
+
     -- A notation that does not fit the instrument (PERC on a share class): the same.
-    INSERT INTO ref.series (feed, isin, mic, currency, notation)
-    VALUES ('venue-b-trades', 'QZ8301145068', 'ZXBB', 'GBX', 'PERC') RETURNING series_id INTO perc_id;
-    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-                                       VALUES (%s, 204, 405, '[2025-06-02,)', %s)$q$, perc_id, model_id), 'RD005');
-    INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-    VALUES (perc_id, 204, 405, '[2025-06-02,)', rule_id);
+    perc := pg_temp.series('QZ8301145068', 'ZXBB', 'GBX', 'PERC');
+    ASSERT pg_temp.fails_with(pg_temp.link(perc, 204, 405, '[2025-06-02,)', model_id), 'RD005');
+    ASSERT pg_temp.fails_with(pg_temp.link(perc, 204, 405, '[2025-06-02,)', rule_id), 'RD005');
+    INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+    VALUES ('test-feed', 'notation', 'PERC', 'share_class', '[2025-06-02,)', pg_temp.decide('rule', 'linked', 1068));
+    EXECUTE pg_temp.link(perc, 204, 405, '[2025-06-02,)', rule_id);
+
     -- A feed with no currency field contradicts nothing: a model may choose the line.
-    INSERT INTO ref.series (feed, isin, mic, currency, notation)
-    VALUES ('venue-b-quotes', 'QZ8301145068', 'ZXBB', NULL, 'MONE') RETURNING series_id INTO bare_id;
-    INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
-    VALUES (bare_id, 204, 405, '[2025-06-02,)', model_id);
+    bare := pg_temp.series('QZ8301145068', 'ZXBB', NULL, 'MONE', 'venue-b-quotes');
+    EXECUTE pg_temp.link(bare, 204, 405, '[2025-06-02,)', model_id);
 END $$;
 
--- Review finding 8: every overlap guard refuses an overlap -------------------------------------
+-- Review finding 8: every overlap guard refuses an overlap; the series key treats NULLs as equal ----
 
 DO $$
 BEGIN
@@ -505,11 +636,14 @@ BEGIN
                                 VALUES (401, '[2012-06-18,)', 51)$q$, '23P01');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
                                 VALUES (501, 201, 401, '[2012-06-18,)', 71)$q$, '23P01');
-    -- And the series key is unique.
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.series (feed, isin, mic, currency, notation)
-                                VALUES ('venue-a-trades', 'QZ4417020139', 'ZXAB', 'EUR', 'MONE')$q$, '23505');
-    ASSERT pg_temp.fails_with($q$INSERT INTO ref.series (feed, isin, mic, currency, notation)
-                                VALUES ('apa-trades', 'QZ4417020139', 'XOFF', 'EUR', 'MONE')$q$, '23505');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+                                VALUES ('venue-b-trades', 'currency', 'GBP', 'GBX', '[2025-07-01,)', 79)$q$, '23P01');
+    -- The series key is unique, fields the feed does not carry included.
+    ASSERT pg_temp.fails_with($q$SELECT pg_temp.series('QZ4417020139', 'ZXAB', 'EUR', 'MONE', 'venue-a-trades')$q$, '23505');
+    PERFORM pg_temp.series('QZ4417020139', 'ZXAB', NULL, NULL, 'venue-a-quotes');
+    ASSERT pg_temp.fails_with($q$SELECT pg_temp.series('QZ4417020139', 'ZXAB', NULL, NULL, 'venue-a-quotes')$q$, '23505');
+    PERFORM pg_temp.series('QZ4417020139', NULL, NULL, 'MONE', 'venue-a-quotes');
+    ASSERT pg_temp.fails_with($q$SELECT pg_temp.series('QZ4417020139', NULL, NULL, 'MONE', 'venue-a-quotes')$q$, '23505');
 END $$;
 
 ROLLBACK;

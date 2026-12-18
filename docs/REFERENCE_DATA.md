@@ -104,8 +104,13 @@ Conventions used by every table:
   open lower bound means "since before we know"; an open upper bound means "still". Default
   `(,)`, always.
 - `known tstzrange`: when this database held the belief, `[decided_at, superseded)`, where
-  `decided_at` is the cited decision's. Left out on insert, it is set to `[decided_at, )`; given,
-  it must start there. An unbounded start is refused.
+  `decided_at` is the cited decision's, start included. Left out on insert, it is set to
+  `[decided_at, )` (the decision must be visible to the insert); given, it must start there. An
+  unbounded or excluded start is refused. A closed range ends at the `decided_at` of a decision
+  that supersedes the row's own: nothing stops being believed without a decision that says so.
+- Every rule below is checked when the transaction commits, on the rows as they then stand, so
+  rows may be written in any order: in several statements, in one multi-row insert, or in a
+  data-modifying CTE ([section 7](#7-the-resolution-record)).
 - `resolution_id` and `outcome`: the decision that justifies the row. `outcome` is always
   `linked`. The foreign key on `(resolution_id, outcome)` means a row can cite only a decision
   that linked, never one that was held or rejected.
@@ -235,19 +240,23 @@ Uniqueness, enforced by the database:
 - one value names one object at a time: `(scheme, scope, value)` one at a time;
 - an object holds at most one LEI, one CIK, one ISIN, one ticker and one trading-line id at a
   time (no concurrent ticker aliases on one line);
-- `value` is never blank, never starts or ends with white space; LEI and ISIN check digits must
-  be right; a CIK is exactly ten digits;
-- a ticker's or trading-line id's scope is the operating MIC of the listing's venue: the MIC
-  itself for a listing on an operating MIC, else the segment's operating MIC as known when the
-  identifier is recorded.
+- `value` is printable ASCII, never blank, never starting or ending with a space, so no white
+  space of any script can stand in for a value; LEI and ISIN check digits must be right; a CIK
+  is exactly ten digits;
+- a ticker's or trading-line id's scope is the operating MIC of the listing's venue over the
+  identifier's whole `valid` range: the MIC itself for a listing on an operating MIC, else the
+  segment's operating MIC, whose periods (as known when the identifier is decided) must cover
+  the range, not merely overlap it.
 
 ### Series
 
 **`series`**: the stream a feed delivers, keyed as the feed identifies it: `(feed, isin, mic,
 currency, notation)`, unique with `NULLS NOT DISTINCT`. A null there means "this feed has no
 such field", such as a pre-trade file without a currency. It never means "unknown". `isin` is
-the feed's text as delivered, required, and never blank or containing white space: a row
-without an ISIN gets no series. The same holds for the other key fields when present.
+the feed's text as delivered, required, and ASCII letters and digits only: a row without an
+ISIN, or with a blank one (spaces of any script included), gets no series. The other key fields,
+when present, have their own strict forms: a MIC is four letters or digits, a currency three
+letters, a notation four.
 The series exists from the first row seen, before anything is resolved. That is the
 *provisional identity* of [DESIGN.md](DESIGN.md#3-identity-clocks-and-numbers): every event
 can reference it at once.
@@ -259,14 +268,23 @@ series' key, as known when the link is decided, over its whole `valid` range:
 
 - the instrument holds the series' ISIN;
 - an off-venue MIC (`XOFF`, `XXXX`) has no listing; any other MIC has one;
-- the listing is on the series' MIC, or on a segment of it;
-- the listing was admitted throughout the link's `valid` range, so a link is bounded by the
-  listing's period;
+- the listing is on the series' MIC, or on a segment that sat under that operating MIC on
+  every day of the link's range;
+- at every moment the database's belief changed, the links it then held to a listing lie within
+  the periods it then held for that listing. So a link is bounded by the listing's period, and a
+  correction of the period must re-decide the links over it in the same transaction;
 - a currency that differs from the line's, or a notation that does not fit the instrument's
-  class (`notation_class`), is accepted only from a rule ([section 8](#8-from-a-feed-row-to-a-listing-and-a-series)).
+  class (`notation_class`), is accepted only from a rule, and only under a recorded
+  `feed_convention` that says what the feed's value means ([section 8](#8-from-a-feed-row-to-a-listing-and-a-series)).
 
 **`notation_class`**: which price notations fit which instrument class: `MONE` for share
 classes, fund units and debt; `PERC`, `YIEL` and `BAPO` for debt.
+
+**`feed_convention`**: what a feed's field means where it differs from the reference data, as
+a dated fact with its own decision and evidence (a venue's notice, a feed's specification).
+`field = 'currency'`: the feed reports `reported` for lines quoted in `means` (`GBP` for `GBX`).
+`field = 'notation'`: the feed reports notation `reported` for instruments of class `means`.
+One at a time per `(feed, field, reported)`.
 
 ### As-of functions
 
@@ -341,13 +359,15 @@ WHERE valid @> date '2024-06-01' AND known @> timestamptz '2024-01-01';
 
 1. insert the new resolution, naming the one it `supersedes`, with its evidence;
 2. close each replaced row: `UPDATE … SET known = tstzrange(lower(known), t)`, where `t` is the
-   new decision's `decided_at`. This is the only update a fact row accepts: anything else, or
-   reopening a closed range, is refused;
+   new decision's `decided_at` and the new decision supersedes the row's own. This is the only
+   update a fact row accepts: anything else, reopening a closed range, changing its start, or
+   closing it at any other moment, is refused;
 3. insert the corrected rows citing the new resolution; their `known` starts at `t`.
 
 The old rows, and the decision that wrote them, stay. When a listing's period is corrected,
-the series links over it are re-decided the same way, so that no link reaches past the period
-([example](#10-worked-examples): series 505).
+the series links over it are re-decided in the same transaction, at the same moment, so that no
+link reaches past the period at any time of belief ([example](#10-worked-examples): series 505,
+re-decided by decision 78 when decision 54 ended its line).
 
 ## 6. Tickers, names, delistings and successors
 
@@ -409,14 +429,22 @@ score where there was one, and `rejected_because`. Required in practice whenever
 than one candidate.
 
 The rules every resolver follows. The database enforces each one marked *(enforced)*; the
-error codes are listed at the top of `sql/reference_data.sql`.
+error codes are listed at the top of `sql/reference_data.sql`. Two triggers run before an
+insert, and only set values: a decision's `recorded_at` (the clock time it was written, so a
+decision made during a long transaction is not later than its recording) and `recorded_xact`,
+and a fact's `known` when it is left out. Every check is a constraint trigger, `DEFERRABLE
+INITIALLY DEFERRED`: it runs at commit, or at the end of each statement under `SET CONSTRAINTS
+ALL IMMEDIATE`, on the rows as they then stand. A forward reference, a cycle in `supersedes`, or
+a decision written in the same statement as the rows that cite it is judged on the final state,
+not on what a row could see when it was inserted.
 
 1. **History is append-only** *(enforced)*. A decision, its evidence, its alternatives, its raw
    model output and the source records it cites are never updated or deleted, and nothing is
    truncated. Evidence and alternatives are written in the same transaction as their decision;
    a recorded decision gets no more. A correction is a new decision that `supersedes` the old.
 2. **Every decision has evidence** *(enforced)*, at least one source record, retrieved no later
-   than the decision.
+   than the decision. A decision is later than the one it supersedes, so a chain of
+   `supersedes` runs forward in time and cannot loop.
 3. **Rules first.** A deterministic rule decides whenever it can: an exact identifier match at
    the right level and date. A rule that finds no candidate, or several, or finds something
    against the link, writes `held` with the reason and the candidates as alternatives. It never
@@ -433,7 +461,8 @@ error codes are listed at the top of `sql/reference_data.sql`.
    - it cannot give an object a second LEI, CIK or ISIN, or an identifier a second holder: the
      exclusion constraints refuse that whatever the method;
    - a feed's currency that differs from the line's, or a notation that does not fit the
-     instrument, stays held until a rule settles it; neither a model nor a person can link it.
+     instrument, stays held until a rule settles it under a recorded `feed_convention`; neither
+     a model nor a person can link it, nor a rule without the convention.
    A model may choose where nothing contradicts any candidate (`ambiguous`), such as a line for
    a feed that carries no currency.
 6. **A row cannot cite a held or rejected decision** *(enforced)*.
@@ -473,16 +502,18 @@ with trade date *d*:
    the candidates whose `quote_currency` equals the row's currency:
    - exactly one: `linked`, by the rule, with `valid` bounded by the listing's period;
    - none, because every line is in another currency: `held` as a `contradiction`. It stays held
-     until a rule settles it, typically a feed's or venue's published reporting convention (a
-     venue that reports its GBX lines as GBP in pounds, say). A model's guess from price levels
-     is not enough, and the database refuses a link from a model or a person here;
+     until a rule settles it from a feed's or venue's published reporting convention (a venue
+     that reports its GBX lines as GBP in pounds, say), recorded first as a `feed_convention`
+     with that document as evidence. A model's guess from price levels is not enough: the
+     database refuses the link from a model, a person, or a rule with no such convention;
    - several in that currency: `held` as `ambiguous`. A model may propose one, a person may
      decide;
    - the feed carries no currency: all lines are candidates; one is linked by the rule, several
      are `ambiguous`.
 6. **Notation** (`MONE`, `PERC`, `YIEL`, `BAPO`) stays on the series. It belongs to the price,
    not to the line. A notation that does not fit the instrument class (`notation_class`), such
-   as `PERC` on a share class, is a `contradiction`, settled only by a rule.
+   as `PERC` on a share class, is a `contradiction`, settled only by a rule under a recorded
+   `feed_convention` for notations.
 7. **Record.** Write the `resolution` with the feed row and the reference records as evidence,
    and the `series_link` citing it. The database checks the link against the series' key
    ([section 3](#series)).
@@ -516,7 +547,8 @@ design.
 ## 10. Worked examples
 
 [`sql/reference_data_examples.sql`](../sql/reference_data_examples.sql) loads one story. Every
-company, identifier and venue in it is invented. What was checked, on 2026-12-18:
+company, LEI, ISIN, CIK, FIGI, ticker and trading-line id in it is invented, and so is every
+venue except `XOFF`, which is real. What was checked, on 2026-12-18:
 
 - ISINs start with `QZ`, an ISO 3166 user-assigned code that is never a country, so no
   numbering agency allocates it. Their check digits are correct. OpenFIGI's mapping API knows
@@ -548,7 +580,7 @@ The decisions in the examples:
 
 | Decision | Method | Outcome |
 |---|---|---|
-| all the others: venues 1–5, entities 11–21 and 23–24, instruments and succession 31–39, listings 51–57, series 71–73 and 77–78 | rule | linked |
+| all the others: venues 1–5, entities 11–21 and 23–24, instruments and succession 31–39 (36 supersedes 32: it ends 202's life), listings 51–57, series 71–73 and 77–78 (78, at the moment of 54, bounds 505's link by 403's new period) | rule | linked |
 | 22: CIK `0099990001` to Aldermoor (101), with Aldermoor Capital Ltd (111) rejected at 0.41 | model, 0.93 | linked |
 | 27: CIK `0099990004` (ALDERMOOR CAPITAL LLC) to Aldermoor Capital Ltd (111) | model, 0.81 | linked |
 | 28: overrides 27: the filer is a Delaware LLC; a new entity 112 holds the CIK | manual | linked |
@@ -556,7 +588,8 @@ The decisions in the examples:
 | 26: settles 25 | manual | rejected |
 | 74: series 504 (`GBP` on `ZXBB`) | rule | held (contradiction): the lines are GBX and USD |
 | 75: series 504 to the USD line 406, from price levels | model, 0.62 | held (contradiction): a model cannot settle a currency mismatch |
-| 76: series 504 to the GBX line 405, by venue B's published convention | rule `feed-currency-convention` | linked, supersedes 75 |
+| 79: venue B's notice: its GBX lines are reported as GBP (a `feed_convention`) | rule `venue-notice-load` | linked |
+| 76: series 504 to the GBX line 405, under that convention | rule `feed-currency-convention` | linked, supersedes 75 |
 
 The as-of query for series 504 and the CIK override:
 
@@ -613,8 +646,9 @@ change to existing rows:
 - **Open:** GLEIF duplicates. When two LEIs name one entity and one is retired as DUPLICATE, is
   that one entity with two LEI periods or two entities with `succeeded_by`? This design proposes
   the second, mirroring GLEIF.
-- **Open:** closing a `known` range is not tied to a superseding decision's `decided_at`; the
-  guard checks only that it closes. Should it?
+- **Open:** a ticker's scope and a series' MIC are checked against the venue's details as known
+  when the identifier or link is decided. A later correction of a segment's operator does not
+  re-check them; should it, like a listing's period does for its links?
 - **Open:** the guards are triggers, which a table owner or superuser can disable. Is a
   dedicated writer role, with privileges, needed as well?
 - **Open:** who may make manual decisions, and how `decided_by` names them.
