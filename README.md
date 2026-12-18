@@ -44,7 +44,7 @@ export MARKETS_DATABASE_URL=postgresql://markets:secret@127.0.0.1:5432/markets
 (cd web && npm ci && npm run build)
 
 cd python
-uv run markets-migrate      # creates the schema; safe to run again on every start
+uv run markets-migrate      # creates or upgrades the schema; safe to run on every start
 uv run markets-collect      # fetches the feeds' files as they appear; runs until stopped
 ```
 
@@ -58,6 +58,12 @@ and open <http://127.0.0.1:8000>. On first start the collector takes in the two 
 keeps, oldest first, so the explorer fills as it goes. Original files land in `./originals`
 (`MARKETS_ORIGINALS_DIR`). To work on the explorer with reloading, run `npm run dev` in `web/`
 and open <http://127.0.0.1:5173>; it forwards `/api` to the server on port 8000.
+
+**Upgrading.** Run `markets-migrate` after pulling a newer version. It refuses a database whose
+schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose
+definition (`sql/aggregates/`) changed, including those made by an earlier unversioned schema:
+it drops the aggregate, creates it again and refreshes it over all the rows held. That can take
+a while on a large database, and each rebuild is logged.
 
 The Rust workspace builds and tests on its own:
 

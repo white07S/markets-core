@@ -4,6 +4,7 @@ import { Drawer } from "vaul";
 
 import { MAX_ROWS_OFFSET, useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
 import { bps, compact, count, pct, price } from "../lib/format";
+import { outcome } from "../lib/view";
 import { CandleChart, INTERVALS } from "./CandleChart";
 import { RawTable } from "./Tables";
 import { Empty, Pager, Segmented, Stat } from "./ui";
@@ -65,6 +66,8 @@ export function InstrumentPanel({
   const [page, setPage] = useState(0);
   const rows = useRows(scope, isin, currency, page, 100);
   const glossary = useGlossary();
+  const shownCandles = outcome(candles);
+  const shownRows = outcome(rows);
   const title = row?.name ?? isin ?? "";
   const shownCurrency = currency === null ? null : currency || "no currency stated";
   const sub = [row?.name ? isin : null, row?.ticker, row?.security_type, shownCurrency, feed.title].filter(Boolean).join(" · ");
@@ -97,21 +100,21 @@ export function InstrumentPanel({
           </span>
           <Segmented label="Candle interval" value={interval} options={INTERVALS.map((i) => ({ value: i.value, label: i.label }))} onChange={onInterval} />
         </div>
-        {candles.isPending ? (
+        {shownCandles.state === "error" ? (
+          <Empty>Could not load prices: {shownCandles.message}</Empty>
+        ) : shownCandles.state === "loading" ? (
           <Empty>Loading prices…</Empty>
-        ) : candles.isError ? (
-          <Empty>Could not load prices: {String(candles.error.message)}</Empty>
         ) : (
-          <CandleChart candles={candles.data} interval={interval} />
+          <CandleChart candles={shownCandles.data} interval={interval} />
         )}
       </div>
       <div className="px-(--page-pad) pt-4 pb-2 text-xs font-medium text-muted">{feed.kind === "pre" ? "Quote updates" : "Trades"} as published</div>
-      {rows.isError ? (
-        <Empty>Could not load rows: {rows.error.message}</Empty>
-      ) : rows.data ? (
+      {shownRows.state === "error" ? (
+        <Empty>Could not load rows: {shownRows.message}</Empty>
+      ) : shownRows.state === "ready" ? (
         <>
-          <RawTable data={rows.data} glossary={glossary.data} />
-          <Pager page={page} total={rows.data.total} size={100} maxOffset={MAX_ROWS_OFFSET} onPage={setPage} />
+          <RawTable data={shownRows.data} glossary={glossary.data} />
+          <Pager page={page} total={shownRows.data.total} size={100} maxOffset={MAX_ROWS_OFFSET} onPage={setPage} />
         </>
       ) : (
         <Empty>Loading rows…</Empty>

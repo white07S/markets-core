@@ -23,6 +23,7 @@ import {
   type TradeRow,
 } from "./lib/api";
 import { clock, compact, count } from "./lib/format";
+import { endAfter, lastMinuteOf, outcome } from "./lib/view";
 
 /** Everything you are looking at lives in the address, so a view can be shared or reloaded. */
 function useView() {
@@ -209,8 +210,17 @@ function WindowBar({ day, view }: { day: Day; view: View }) {
       <div className="flex items-center gap-2 text-xs text-muted">
         <label htmlFor="from">From</label>
         <input id="from" type="time" step={60} value={view.start || first} onChange={(e) => view.set({ from: e.target.value, page: null })} className={input} />
-        <label htmlFor="to">to</label>
-        <input id="to" type="time" step={60} value={view.end || add(last, 1)} onChange={(e) => view.set({ to: e.target.value, page: null })} className={input} />
+        <label htmlFor="to">through</label>
+        {/* The input shows the last minute inside the window; the API gets the minute after it,
+            so the end of the day is shown as 23:59 and sent as 24:00. */}
+        <input
+          id="to"
+          type="time"
+          step={60}
+          value={view.end ? lastMinuteOf(view.end) : last}
+          onChange={(e) => view.set({ to: e.target.value ? endAfter(e.target.value) : null, page: null })}
+          className={input}
+        />
         <span>UTC</span>
         {!whole && (
           <button
@@ -243,7 +253,9 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
   if (summary.isPending) return <Card><Empty>Loading {day.day}…</Empty></Card>;
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
 
-  const selected = instruments.data?.items.find((i) => rowKey(i) === selectedKey);
+  const shownInstruments = outcome(instruments);
+  const shownRows = outcome(rows);
+  const selected = shownInstruments.state === "ready" ? shownInstruments.data.items.find((i) => rowKey(i) === selectedKey) : undefined;
 
   return (
     <>
@@ -291,36 +303,36 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
           )}
         </div>
         {view.tab === "instruments" ? (
-          instruments.isError ? (
-            <Empty>Could not load instruments: {instruments.error.message}</Empty>
-          ) : instruments.data ? (
-            instruments.data.items.length === 0 ? (
+          shownInstruments.state === "error" ? (
+            <Empty>Could not load instruments: {shownInstruments.message}</Empty>
+          ) : shownInstruments.state === "ready" ? (
+            shownInstruments.data.items.length === 0 ? (
               <Empty>{view.q ? `No instrument matches “${view.q}” in this window.` : "No instruments in this window."}</Empty>
             ) : (
               <>
                 <InstrumentTable
                   kind={feed.kind}
-                  items={instruments.data.items}
+                  items={shownInstruments.data.items}
                   sort={sort}
                   desc={view.desc}
                   selected={selectedKey}
                   onSort={(key) => view.set({ sort: key, desc: key === sort && view.desc ? "0" : null, page: null })}
                   onOpen={(isin, ccy) => view.set({ isin, ccy })}
                 />
-                <Pager page={view.page} total={instruments.data.total} size={PAGE} onPage={(p) => view.set({ page: String(p) })} />
+                <Pager page={view.page} total={shownInstruments.data.total} size={PAGE} onPage={(p) => view.set({ page: String(p) })} />
               </>
             )
           ) : (
             <Empty>Loading instruments…</Empty>
           )
-        ) : rows.isError ? (
-          <Empty>Could not load rows: {rows.error.message}</Empty>
-        ) : rows.data ? (
+        ) : shownRows.state === "error" ? (
+          <Empty>Could not load rows: {shownRows.message}</Empty>
+        ) : shownRows.state === "ready" ? (
           <>
-            <RawTable data={rows.data} glossary={glossary.data} />
+            <RawTable data={shownRows.data} glossary={glossary.data} />
             <Pager
               page={view.page}
-              total={rows.data.total}
+              total={shownRows.data.total}
               size={200}
               maxOffset={MAX_ROWS_OFFSET}
               onPage={(p) => view.set({ page: String(p) })}

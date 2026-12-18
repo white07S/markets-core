@@ -94,13 +94,14 @@ export const PAGE = 100;
 
 export const useInstruments = <T,>(s: Scope, p: InstrumentQuery) =>
   useQuery({
-    queryKey: ["instruments", s, p],
+    queryKey: ["instruments", s, p.q, { sort: p.sort, desc: p.desc, page: p.page }],
     queryFn: () =>
       get<Page<T>>(`/feeds/${s.feed}/instruments?${params(s, { q: p.q, sort: p.sort, desc: p.desc, limit: PAGE, offset: p.page * PAGE })}`),
     enabled: !!s.day,
     refetchInterval: live(s.day),
-    // The previous page or sort may stand in while the next loads; a new feed, day or window may not.
-    placeholderData: (previous, query) => (sameView(query?.queryKey, ["instruments", s], 2) ? previous : undefined),
+    // The previous page or sort may stand in while the next loads; a new feed, day, window or
+    // search may not.
+    placeholderData: (previous, query) => (sameView(query?.queryKey, ["instruments", s, p.q], 3) ? previous : undefined),
   });
 
 /** Rows as published: the whole feed's, or one instrument's (in one currency, for trades). */

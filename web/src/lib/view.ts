@@ -36,3 +36,26 @@ export function pageCount(total: number, size: number, maxOffset?: number) {
 export function sameView(previous: readonly unknown[] | undefined, next: readonly unknown[], n: number) {
   return previous !== undefined && JSON.stringify(previous.slice(0, n)) === JSON.stringify(next.slice(0, n));
 }
+
+const minutes = (hhmm: string) => {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+};
+const clock = (total: number) => `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+
+/**
+ * The window's end as a time input shows it: the last minute inside the window, since the API's
+ * exclusive end can be "24:00", which a time input cannot hold. "24:00" shows as "23:59".
+ */
+export const lastMinuteOf = (end: string) => clock(Math.max(0, minutes(end) - 1));
+
+/** The API's exclusive end for a window through the minute `through`: "23:59" gives "24:00". */
+export const endAfter = (through: string) => clock(Math.min(24 * 60, minutes(through) + 1));
+
+/** What to show for a query: its error first, even over an earlier result, then its data. */
+export type Outcome<T> = { state: "error"; message: string } | { state: "loading" } | { state: "ready"; data: T };
+
+export function outcome<T>(query: { isError: boolean; error: Error | null; data: T | undefined }): Outcome<T> {
+  if (query.isError) return { state: "error", message: query.error?.message ?? "request failed" };
+  return query.data === undefined ? { state: "loading" } : { state: "ready", data: query.data };
+}
