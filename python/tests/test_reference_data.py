@@ -1,0 +1,143 @@
+"""The reference-data schema (sql/reference_data.sql, schema `ref`) next to the main schema: applied
+twice after `markets-migrate`, then the worked rows and the SQL test file, whose assertions raise;
+then what one connection cannot test: two writers at once, and the isolation level. Needs
+MARKETS_TEST_DATABASE_URL like test_database.py; unset, it is skipped. The SQL files also run on
+their own in CI's `sql` job.
+"""
+
+import os
+import threading
+import time
+
+import psycopg
+import pytest
+
+from markets_core import migrate
+
+URL = os.environ.get("MARKETS_TEST_DATABASE_URL", "")
+pytestmark = pytest.mark.skipif(not URL, reason="MARKETS_TEST_DATABASE_URL is not set")
+
+# A decision made now with one source record as evidence and the given basis, in one statement.
+DECIDE = """
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome,
+                                           supersedes, decided_at)
+               VALUES ('series', '{}', 'rule', 'test-rule', '1', 'linked', %(supersedes)s, clock_timestamp())
+               RETURNING resolution_id, decided_at),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id)
+               SELECT resolution_id, %(evidence)s FROM r),
+         b AS (INSERT INTO ref.resolution_basis (resolution_id, basis_id)
+               SELECT resolution_id, x FROM r, unnest(%(basis)s::bigint[]) AS x)
+    SELECT resolution_id, decided_at FROM r
+"""
+
+
+def connect(**kwargs) -> psycopg.Connection:
+    return psycopg.connect(URL, connect_timeout=10, **kwargs)
+
+
+def run_file(conn: psycopg.Connection, name: str) -> None:
+    # Without parameters psycopg sends the file as one simple query: every statement runs, in order.
+    conn.execute((migrate.SQL / name).read_text(encoding="utf-8"))
+
+
+def decide(conn: psycopg.Connection, evidence: int, basis: list[int], supersedes: int | None = None):
+    row = conn.execute(DECIDE, {"evidence": evidence, "basis": basis, "supersedes": supersedes}).fetchone()
+    assert row is not None
+    return row
+
+
+def new_link(conn: psycopg.Connection, feed: str) -> None:
+    """Links a new series of 201's ISIN on ZXBB in GBX to listing 402, over 402's whole period."""
+    sid = conn.execute(
+        "INSERT INTO ref.series (feed, isin, mic, currency, notation)"
+        " VALUES (%s, 'QZ4417020139', 'ZXBB', 'GBX', 'MONE') RETURNING series_id",
+        [feed],
+    ).fetchone()[0]
+    rid, _ = decide(conn, 1082, [31, 52])
+    conn.execute(
+        "INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)"
+        " VALUES (%s, 201, 402, '[2016-11-07,)', %s)",
+        [sid, rid],
+    )
+
+
+@pytest.fixture(scope="module")
+def loaded():
+    """The main schema, the reference schema (twice) and the worked rows, committed."""
+    with connect(autocommit=True) as conn:
+        conn.execute("SET client_min_messages = warning")
+        conn.execute("DROP SCHEMA IF EXISTS ref CASCADE")
+        migrate.migrate(conn, None)
+        for name in ("reference_data.sql", "reference_data.sql", "reference_data_examples.sql"):
+            run_file(conn, name)
+    return URL
+
+
+def test_the_sql_tests_pass_next_to_the_main_schema(loaded):
+    with connect(autocommit=True) as conn:
+        run_file(conn, "tests/reference_data_test.sql")
+        assert conn.execute("SELECT count(*) FROM ref.series_link").fetchone()[0] > 0
+
+
+def test_a_listing_correction_waits_for_a_concurrent_link_and_then_refuses_it(loaded):
+    """A links a series to listing 402 and holds its transaction open. B ends 402's period (and
+    re-decides series 502, its own link) and commits. Without the lock B would validate against a
+    state without A's link and both would commit; with it, B's check waits for A, sees A's link
+    reach past the new end, and fails."""
+    a = connect()
+    b = connect()
+    outcome: dict = {}
+
+    def correct_listing() -> None:
+        try:
+            dl, t = decide(b, 1062, [], supersedes=52)
+            ds, t2 = decide(b, 1082, [31, 52, dl], supersedes=72)
+            b.execute(
+                "UPDATE ref.listing_period SET known = tstzrange(lower(known), %s)"
+                " WHERE listing_id = 402 AND upper_inf(known)",
+                [t],
+            )
+            b.execute(
+                "INSERT INTO ref.listing_period (listing_id, valid, end_reason, resolution_id)"
+                " VALUES (402, '[2016-11-07,2025-01-01)', 'delisted', %s)",
+                [dl],
+            )
+            b.execute(
+                "UPDATE ref.series_link SET known = tstzrange(lower(known), %s) WHERE series_id = 502 AND upper_inf(known)",
+                [t2],
+            )
+            b.execute(
+                "INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)"
+                " VALUES (502, 201, 402, '[2016-11-07,2025-01-01)', %s)",
+                [ds],
+            )
+            b.commit()  # the deferred checks run here
+            outcome["committed"] = True
+        except psycopg.Error as e:
+            outcome["sqlstate"] = e.sqlstate
+            b.rollback()
+
+    try:
+        a.execute("SET CONSTRAINTS ALL IMMEDIATE")  # A's checks, and its locks, at each statement
+        new_link(a, "concurrent-a")
+        writer = threading.Thread(target=correct_listing)
+        writer.start()
+        time.sleep(2)
+        assert writer.is_alive(), f"B did not wait for A: {outcome}"
+        a.commit()
+        writer.join(timeout=30)
+        assert not writer.is_alive()
+        assert outcome == {"sqlstate": "RD006"}, outcome
+    finally:
+        a.close()
+        b.close()
+
+
+def test_writes_under_repeatable_read_are_refused(loaded):
+    with connect() as conn:
+        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        with pytest.raises(psycopg.Error) as refused:
+            new_link(conn, "repeatable-read")
+        assert refused.value.sqlstate == "RD009"
+        conn.rollback()

@@ -15,14 +15,33 @@ CREATE TABLE IF NOT EXISTS files (
     header    text[]      NOT NULL,
     rows      integer     NOT NULL,
     sha256    text,                          -- of the original bytes, as kept on arrival
+    bytes     bigint,
+    kept_at   timestamptz,
     problems  jsonb,                         -- what could not be read as published, counted by kind
     loaded_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (feed, name)
 );
--- A database made before the column existed gets it too.
+-- Leave unknown metadata on existing rows null.
 ALTER TABLE files ADD COLUMN IF NOT EXISTS sha256 text;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS bytes bigint;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS kept_at timestamptz;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS problems jsonb;
 CREATE INDEX IF NOT EXISTS files_day ON files (feed, day);
+
+-- Changed resends await review here. Version 1 is the published row in files.
+-- The first resend of a legacy file can have an unknown predecessor digest.
+CREATE TABLE IF NOT EXISTS file_versions (
+    feed            text        NOT NULL,
+    name            text        NOT NULL,
+    version         integer     NOT NULL CHECK (version >= 2),
+    sha256          text        NOT NULL,
+    bytes           bigint      NOT NULL,
+    kept_at         timestamptz NOT NULL,
+    replaces_sha256 text,
+    PRIMARY KEY (feed, name, sha256),
+    UNIQUE (feed, name, version),
+    FOREIGN KEY (feed, name) REFERENCES files (feed, name)
+);
 
 -- Top of book: one row per change, as published. A price of 0 in the file is stored as NULL:
 -- no order on that side.

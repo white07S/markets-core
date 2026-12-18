@@ -92,8 +92,20 @@ use.
 ### What the prototype does
 
 - **Collects** every minute file of the configured DMD feeds as it appears, checking the
-  catalogue every 30 seconds with four downloads at a time (both configurable); keeps each
-  file's original bytes (with its SHA-256) before loading it; loads each file in one transaction, exactly once.
+  catalogue every 30 seconds with four downloads at a time (both configurable). It saves the
+  original bytes before parsing, then commits the SHA-256, byte count (`files.bytes`) and UTC
+  time of storage (`files.kept_at`) together with the parsed rows. Older records keep nulls
+  for unknown metadata.
+- **Checks for corrections** after new files. Each round downloads up to eight previously
+  claimed minute files from today and yesterday (UTC), rotating across all configured feeds.
+  Tune `collector.recheck_days` and `collector.rechecks_per_round` to fit the feed and bandwidth.
+  Checks depend on the catalogue still listing the file. The rotation restarts on process start.
+  A matching SHA-256 does nothing. Different bytes, even of the same size, land beside the
+  first copy as `<name>.<sha256>`. Look up either path by digest if a prior load failed.
+  The collector records each new digest in `file_versions` with its size, time and the previous
+  digest (`replaces_sha256`). Version 1 stays in `files`. A legacy file with no digest has an
+  unknown predecessor digest on its first recheck. Corrections await review and do not change
+  published counts or prices. The prototype has no approval command yet.
 - **Normalises** the three layouts the feeds use (pre-trade, UK post-trade, EU post-trade) into
   `quotes` and `trades` hypertables, keeping every original line; a zero price is no order,
   percentage-quoted bonds get the right notional, trades are placed by publication time. What
@@ -170,6 +182,8 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `database.password_env` | string | unset | the environment variable that holds the database password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` | `"MARKETS_DATABASE_PASSWORD"` |
 | `collector.feeds` | list of strings | unset | the feeds to collect and show, from `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post`; unset, all of them | `["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]` |
 | `collector.round_seconds` | integer, 1 to 3600 | `30` | seconds between two rounds; each round asks the feed's catalogue for new files | `60` |
+| `collector.recheck_days` | integer, 1 to 7 | `2` | UTC days including today in which to recheck claimed files for corrections | `1` |
+| `collector.rechecks_per_round` | integer, 1 to 100 | `8` | maximum number of claimed files to download again per catalogue round across all feeds | `4` |
 | `collector.concurrency` | integer, 1 to 16 | `4` | files downloaded at the same time | `2` |
 | `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
 | `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |

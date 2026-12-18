@@ -32,7 +32,7 @@ AGGREGATES = ("quotes_1m", "trades_1m")
 # The hypertables and continuous aggregates a retention setting applies to.
 RETAINED = ("quotes", "trades", "quotes_1m", "trades_1m")
 # Raise it when a change to the schema needs this code (or newer) to read it.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 log = logging.getLogger("markets_core.migrate")
 

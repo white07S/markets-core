@@ -4,10 +4,12 @@ empty. Unset, they are skipped; set, a database that cannot be reached is a fail
 URL in CI cannot pass for a green run.
 """
 
+import hashlib
 import json
 import os
 import sys
 import threading
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -17,9 +19,9 @@ from fixtures import POST_UK, PRE
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
-from markets_core import migrate, queries, sizes
+from markets_core import collect, dmd, ingest, migrate, queries, sizes
 from markets_core.feeds import BY_ID
-from markets_core.ingest import store
+from markets_core.settings import ROOT, load
 
 URL = os.environ.get("MARKETS_TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.skipif(not URL, reason="MARKETS_TEST_DATABASE_URL is not set")
@@ -38,7 +40,7 @@ def empty(c: psycopg.Connection) -> None:
     for name in ("quotes_1m", "trades_1m"):
         c.execute(f"DROP MATERIALIZED VIEW IF EXISTS {name} CASCADE")
     c.execute(
-        "DROP TABLE IF EXISTS files, quotes, trades, instruments, schema_version, aggregate_definitions CASCADE"
+        "DROP TABLE IF EXISTS file_versions, files, quotes, trades, instruments, schema_version, aggregate_definitions CASCADE"
     )
 
 
@@ -56,6 +58,18 @@ def conn(bare):
     migrate.migrate(bare, None)
     migrate.migrate(bare, None)  # a second run changes nothing
     return bare
+
+
+@pytest.fixture
+def store(tmp_path):
+    """Land the synthetic minute file through the same path as a fetched file."""
+
+    def insert(conn, feed, name, text):
+        match = ingest.NAME.fullmatch(name)
+        ref = dmd.FileRef(name, "key", match[2], f"{match[3]}:{match[4]}")
+        return ingest.store(conn, ingest.land(tmp_path, feed, ref, text.encode()))
+
+    return insert
 
 
 def refresh(conn) -> None:
@@ -96,10 +110,10 @@ def test_a_retention_change_that_fails_halfway_changes_nothing(conn, monkeypatch
     assert set(_retention(conn).values()) == {"30 days"} and len(_retention(conn)) == 4
 
 
-def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn):
+def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn, store):
     pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
-    assert len(store(conn, pre, PRE_FILE, PRE, "0" * 64).rows) == 3
-    assert store(conn, pre, PRE_FILE, PRE, "0" * 64) is None
+    assert len(store(conn, pre, PRE_FILE, PRE).rows) == 3
+    assert store(conn, pre, PRE_FILE, PRE) is None
     assert len(store(conn, post, POST_FILE, POST_UK).rows) == 5
     refresh(conn)
     conn.execute(
@@ -123,7 +137,7 @@ def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn):
     assert page["total"] == 2 and len(page["rows"]) == 2 and page["rows"][0][-1] == "ZZ0000000001"
 
 
-def test_an_instrument_in_two_currencies_is_two_rows_never_one_sum(conn):
+def test_an_instrument_in_two_currencies_is_two_rows_never_one_sum(conn, store):
     post = BY_ID["lse-post"]
     store(conn, post, POST_FILE, POST_UK)
     refresh(conn)
@@ -145,7 +159,7 @@ def test_an_instrument_in_two_currencies_is_two_rows_never_one_sum(conn):
     assert queries.rows(conn, post, *WHOLE, "ZZ0000000001", 10, 0, "EUR")["total"] == 1
 
 
-def test_problems_and_estimated_publication_times_are_kept(conn):
+def test_problems_and_estimated_publication_times_are_kept(conn, store):
     text = (
         "tradingDateAndTime;instrumentIdentificationCode;mifidPrice;mifidQuantity;publicationDateAndTime\n"
         "2025-07-01T09:00:00Z;ZZ0000000001;x;5;\n"
@@ -157,7 +171,7 @@ def test_problems_and_estimated_publication_times_are_kept(conn):
     assert t["published_estimated"] and t["published"].isoformat().startswith("2026-01-05T10:01")
 
 
-def test_a_file_that_fails_to_load_leaves_nothing_and_loads_on_retry(conn):
+def test_a_file_that_fails_to_load_leaves_nothing_and_loads_on_retry(conn, store, tmp_path):
     pre = BY_ID["lse-pre"]
     broken = PRE.replace("2026-01-05T10:00:30.000000300Z", "not a time")
     with pytest.raises(psycopg.Error):
@@ -166,11 +180,17 @@ def test_a_file_that_fails_to_load_leaves_nothing_and_loads_on_retry(conn):
         store(conn, pre, PRE_FILE, "")
     assert count(conn, "SELECT count(*) AS n FROM files") == 0
     assert count(conn, "SELECT count(*) AS n FROM quotes") == 0
+    original = tmp_path / pre.id / "2026-01-05" / PRE_FILE
+    assert original.read_bytes() == broken.encode()
     assert len(store(conn, pre, PRE_FILE, PRE).rows) == 3
     assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
+    digest = conn.execute("SELECT sha256 FROM files").fetchone()["sha256"]
+    assert original.with_name(f"{PRE_FILE}.{digest}").read_bytes() == PRE.encode()
+    assert digest == hashlib.sha256(PRE.encode()).hexdigest()
 
 
-def test_two_collectors_claiming_one_file_load_it_once(conn):
+@pytest.mark.parametrize("other", [PRE, PRE.replace("100.00", "101.00")], ids=["same", "changed"])
+def test_two_collectors_claiming_one_file_load_it_once(conn, store, other):
     """Neither worker can hang the run: the barrier and the joins time out, the threads are
     daemons, and a worker's exception or a worker still running fails the test."""
     pre = BY_ID["lse-pre"]
@@ -178,16 +198,16 @@ def test_two_collectors_claiming_one_file_load_it_once(conn):
     results: list = []
     errors: list[Exception] = []
 
-    def load() -> None:
+    def load(text) -> None:
         try:
             with connect() as c:
                 start.wait()
-                results.append(store(c, pre, PRE_FILE, PRE))
+                results.append(store(c, pre, PRE_FILE, text))
         except (psycopg.Error, threading.BrokenBarrierError) as e:
             start.abort()  # release the other worker at once; anything else times the barrier out
             errors.append(e)
 
-    threads = [threading.Thread(target=load, daemon=True) for _ in range(2)]
+    threads = [threading.Thread(target=load, args=(text,), daemon=True) for text in (PRE, other)]
     for t in threads:
         t.start()
     for t in threads:
@@ -197,6 +217,12 @@ def test_two_collectors_claiming_one_file_load_it_once(conn):
     assert sorted(r is None for r in results) == [False, True]
     assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
     assert count(conn, "SELECT count(*) AS n FROM files") == 1
+    published = conn.execute("SELECT sha256 FROM files").fetchone()["sha256"]
+    pending = conn.execute("SELECT sha256, replaces_sha256 FROM file_versions").fetchall()
+    assert [v["replaces_sha256"] for v in pending] == ([] if other == PRE else [published])
+    assert {published, *(v["sha256"] for v in pending)} == {
+        hashlib.sha256(text.encode()).hexdigest() for text in (PRE, other)
+    }
 
 
 def test_an_aggregate_from_an_earlier_schema_is_rebuilt_with_the_data_held(bare, caplog):
@@ -243,7 +269,7 @@ def test_a_changed_definition_is_rebuilt_and_a_newer_schema_refused(conn, caplog
         migrate.migrate(conn, None)
 
 
-def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn):
+def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn, store):
     pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
     header_only = PRE.splitlines()[0] + "\n"
     for minute, text in (("10_00", PRE), ("10_01", header_only), ("10_04", PRE), ("10_07", PRE)):
@@ -262,7 +288,7 @@ def test_coverage_counts_seen_empty_and_missing_minutes_of_one_feed_and_day(conn
     assert queries.coverage(conn, pre, date(2026, 1, 7))["expected"] == 0
 
 
-def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn):
+def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn, store):
     pre = BY_ID["lse-pre"]
     header, line = PRE.splitlines()[:2]
     no_isin = line.rsplit(";", 1)[0] + ";"  # the line without its ISIN: skipped and counted
@@ -273,7 +299,7 @@ def test_a_file_whose_lines_were_all_rejected_is_seen_not_confirmed_empty(conn):
     assert (c["expected"], c["seen"], c["empty"], c["missing"]) == (2, 1, 1, 0)
 
 
-def test_open_and_close_follow_priced_trades_across_venues(conn):
+def test_open_and_close_follow_priced_trades_across_venues(conn, store):
     """Within one minute: venue A trades at 10, venue B at 12, then A reports a trade without a
     price. The close is 12, the last priced trade, not A's 10 because A's last report is later."""
     text = (
@@ -339,14 +365,14 @@ def test_sizes_measures_every_segment_each_day(conn):
         assert "logical row bytes" in chunk["raw_share_method"]
 
 
-def test_sizes_rejects_non_daily_chunks(conn):
+def test_sizes_rejects_non_daily_chunks(conn, store):
     conn.execute("SELECT set_chunk_time_interval('quotes', INTERVAL '7 days')")
     store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
     with pytest.raises(ValueError, match="quotes.*UTC day"):
         sizes.report(conn)
 
 
-def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys, tmp_path):
+def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, capsys, tmp_path):
     conn.execute("CALL remove_columnstore_policy('quotes')")
     conn.execute("CALL remove_columnstore_policy('trades')")
     store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
@@ -374,6 +400,7 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys, 
     report = json.loads(capsys.readouterr().out)
     assert set(report) == {
         "files",
+        "file_versions",
         "instruments",
         "schema_version",
         "aggregate_definitions",
@@ -425,3 +452,71 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, monkeypatch, capsys, 
     daily = next(line for line in lines if line.startswith("2026-01-08"))
     assert daily.split()[:3] == ["2026-01-08", "no", f"{last['total_bytes']:,}"]
     assert daily.split()[-1] == f"{last['raw_share_estimate']:.1%}"
+
+
+def test_discovery_keeps_corrections_for_review_without_publishing_twice(conn, tmp_path):
+    feed = BY_ID["lse-pre"]
+    settings = replace(
+        load(ROOT / "examples" / "minimal.toml", {}),
+        database_url=URL,
+        originals_dir=tmp_path,
+        feeds=(feed,),
+    )
+    ref = dmd.FileRef(PRE_FILE, "key", "2026-01-05", "10:00")
+    first = PRE.encode("utf-8-sig")
+    second = first.replace(b"100.00", b"101.00")  # same size, name and key
+    third = second + b"\n"
+
+    class Source:
+        def catalogue(self):
+            return {feed.title: [ref]}
+
+        def content(self, requested):
+            assert requested == ref
+            return self.body
+
+    client = Source()
+    after = ("", "")
+    for number, body in enumerate([first, first, second, second, third, first, second]):
+        client.body = body
+        todo, after = collect.discover(conn, client, settings, date(2026, 1, 6), after)
+        assert todo == [(feed, ref)]
+        assert collect.take(settings, client, *todo[0]) is (number == 0)
+        if number == 0:
+            published = conn.execute("SELECT * FROM files").fetchone()
+            assert published["kept_at"] <= published["loaded_at"]
+        assert conn.execute("SELECT * FROM files").fetchall() == [published]
+
+    versions = conn.execute("SELECT * FROM file_versions ORDER BY version").fetchall()
+    assert [v["version"] for v in versions] == [2, 3]
+    assert [v["replaces_sha256"] for v in versions] == [published["sha256"], versions[0]["sha256"]]
+    for row, content in zip([published, *versions], [first, second, third], strict=True):
+        assert (row["feed"], row["name"]) == (feed.id, ref.name)
+        assert row["kept_at"] and row["bytes"] == len(content)
+        assert row["sha256"] == hashlib.sha256(content).hexdigest()
+        filename = ref.name if row == published else f"{ref.name}.{row['sha256']}"
+        assert (tmp_path / feed.id / ref.date / filename).read_bytes() == content
+    assert count(conn, "SELECT count(*) AS n FROM quotes") == 3
+    assert conn.execute("SELECT bid FROM quotes WHERE line = 1").fetchone()["bid"] == 100
+    assert collect.discover(conn, client, settings, date(2026, 1, 7), after)[0] == []
+
+
+def test_upgrading_leaves_unknown_original_metadata_unset(bare, store):
+    migrate.apply_schema(bare, (Path(__file__).parent / "sql" / "schema_before_versions.sql").read_text())
+    bare.execute(
+        "INSERT INTO files (feed, name, day, header, rows) VALUES ('lse-pre', %s, '2026-01-05', '{}', 0)",
+        [PRE_FILE],
+    )
+    migrate.migrate(bare, None)
+    assert store(bare, BY_ID["lse-pre"], PRE_FILE, PRE) is None
+    migrate.migrate(bare, None)
+    assert bare.execute("SELECT sha256, bytes, kept_at FROM files").fetchone() == {
+        "sha256": None,
+        "bytes": None,
+        "kept_at": None,
+    }
+    version = bare.execute("SELECT * FROM file_versions").fetchone()
+    assert (
+        version["replaces_sha256"] is None and version["sha256"] == hashlib.sha256(PRE.encode()).hexdigest()
+    )
+    assert count(bare, "SELECT count(*) AS n FROM quotes") == 0

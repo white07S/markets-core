@@ -53,3 +53,29 @@ def test_a_racing_writer_never_replaces_another_version(tmp_path, monkeypatch):
     path, digest = keep(tmp_path, "lse-pre", "2026-01-05", name, b"ours\n")
     assert (folder / name).read_bytes() == b"theirs\n"
     assert path == folder / f"{name}.{digest}" and path.read_bytes() == b"ours\n"
+
+
+def test_a_failed_sync_never_exposes_a_partial_original(tmp_path, monkeypatch):
+    def fail(fd):
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(originals.os, "fsync", fail)
+    with pytest.raises(OSError, match="sync failed"):
+        keep(tmp_path, "lse-pre", "2026-01-05", "minute.csv", b"a;b\n")
+    assert list((tmp_path / "lse-pre" / "2026-01-05").iterdir()) == []
+
+
+def test_replaying_any_kept_version_needs_no_write(tmp_path, monkeypatch):
+    args = (tmp_path, "lse-pre", "2026-01-05", "minute.csv")
+    first = keep(*args, b"one")
+    second = keep(*args, b"two")
+
+    def unexpected_write(**kwargs):
+        pytest.fail("rewrote a kept version")
+
+    monkeypatch.setattr(originals.tempfile, "mkstemp", unexpected_write)
+    assert keep(*args, b"one") == first
+    assert keep(*args, b"two") == second
+    second[0].write_bytes(b"damaged")
+    with pytest.raises(OSError, match="does not match"):
+        keep(*args, b"two")
