@@ -5,3 +5,8 @@ __pycache__/
 .venv/
 dist/
 *.so
+node_modules/
+.pytest_cache/
+.ruff_cache/
+# Original feed files kept by a local run (MARKETS_ORIGINALS_DIR's default).
+originals/

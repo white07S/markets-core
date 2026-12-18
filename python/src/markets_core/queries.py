@@ -1,0 +1,195 @@
+"""What the explorer asks of the database. A view is one feed, one UTC day and a window in it,
+[start, end). Totals and per-instrument figures come from the per-minute aggregates
+(quotes_1m, trades_1m); rows as published come from the hypertables.
+"""
+
+from datetime import UTC, date, datetime, time, timedelta
+
+import psycopg
+
+from markets_core.feeds import Feed
+from markets_core.ingest import fields
+
+INTERVALS = {"1m": "1 minute", "5m": "5 minutes", "15m": "15 minutes", "30m": "30 minutes", "1h": "1 hour"}
+
+
+def window(day: date, start: str | None, end: str | None) -> tuple[datetime, datetime]:
+    """A day and "HH:MM" bounds (UTC) to [start, end). No bounds: the whole day."""
+    midnight = datetime.combine(day, time(0), UTC)
+    s = midnight + _offset(start) if start else midnight
+    e = midnight + _offset(end) if end else midnight + timedelta(days=1)
+    return s, max(e, s)
+
+
+def _offset(hhmm: str) -> timedelta:
+    h, m = hhmm.split(":")
+    return timedelta(hours=int(h), minutes=int(m))
+
+
+def days(conn: psycopg.Connection) -> dict[str, list[dict]]:
+    """Per feed, the days taken in, with the minute files of each and their span."""
+    out: dict[str, list[dict]] = {}
+    for r in conn.execute(
+        "SELECT feed, day, count(*) AS files, sum(rows) AS rows, min(minute) AS first, max(minute) AS last"
+        " FROM files GROUP BY feed, day ORDER BY feed, day DESC"
+    ):
+        out.setdefault(r["feed"], []).append(
+            {"day": r["day"], "files": r["files"], "rows": r["rows"], "first": r["first"], "last": r["last"]}
+        )
+    return out
+
+
+def summary(conn: psycopg.Connection, feed: Feed, start: datetime, end: datetime) -> dict:
+    p = [feed.id, start, end]
+    if feed.kind == "pre":
+        base = conn.execute(
+            "SELECT coalesce(sum(updates), 0)::bigint AS rows, count(DISTINCT isin) AS instruments,"
+            " min(first_at) AS first, max(last_at) AS last"
+            " FROM quotes_1m WHERE feed = %s AND bucket >= %s AND bucket < %s",
+            p,
+        ).fetchone()
+        activity = "SELECT bucket AS t, sum(updates)::bigint AS n FROM quotes_1m"
+    else:
+        base = conn.execute(
+            "SELECT coalesce(sum(trades), 0)::bigint AS rows, count(DISTINCT isin) AS instruments,"
+            " min(first_at) AS first, max(last_at) AS last, sum(qty) AS quantity"
+            " FROM trades_1m WHERE feed = %s AND bucket >= %s AND bucket < %s",
+            p,
+        ).fetchone()
+        base["by_currency"] = conn.execute(
+            "SELECT currency, sum(trades)::bigint AS trades, sum(notional) AS notional FROM trades_1m"
+            " WHERE feed = %s AND bucket >= %s AND bucket < %s GROUP BY 1 ORDER BY 3 DESC NULLS LAST",
+            p,
+        ).fetchall()
+        base["by_venue"] = conn.execute(
+            "SELECT venue, sum(trades)::bigint AS trades FROM trades_1m"
+            " WHERE feed = %s AND bucket >= %s AND bucket < %s GROUP BY 1 ORDER BY 2 DESC",
+            p,
+        ).fetchall()
+        activity = "SELECT bucket AS t, sum(trades)::bigint AS n FROM trades_1m"
+    counts = conn.execute(
+        f"{activity} WHERE feed = %s AND bucket >= %s AND bucket < %s GROUP BY 1 ORDER BY 1", p
+    ).fetchall()
+    base["activity"] = _every_minute(counts)
+    header = conn.execute(
+        "SELECT header FROM files WHERE feed = %s ORDER BY day DESC, minute DESC LIMIT 1", [feed.id]
+    ).fetchone()
+    base["columns"] = header["header"] if header else []
+    return base
+
+
+SORTS = {
+    "pre": {"isin", "name", "updates", "bid", "offer", "spread_bps", "last"},
+    "post": {"isin", "name", "trades", "volume", "notional", "vwap", "last_price", "change_pct", "last"},
+}
+
+
+def instruments(
+    conn: psycopg.Connection,
+    feed: Feed,
+    start: datetime,
+    end: datetime,
+    q: str,
+    sort: str,
+    desc: bool,
+    limit: int,
+    offset: int,
+) -> dict:
+    if sort not in SORTS[feed.kind]:
+        sort = "updates" if feed.kind == "pre" else "notional"
+    if feed.kind == "pre":
+        agg = """SELECT isin, sum(updates)::bigint AS updates,
+                   last(bid, last_at) AS bid, last(bid_size, last_at) AS bid_size,
+                   last(offer, last_at) AS offer, last(offer_size, last_at) AS offer_size,
+                   max(last_at) AS last
+                 FROM quotes_1m WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s
+                 GROUP BY isin"""
+        extra = """, CASE WHEN a.bid > 0 AND a.offer > 0
+                     THEN (a.offer - a.bid) / ((a.offer + a.bid) / 2) * 10000 END AS spread_bps"""
+    else:
+        agg = """SELECT isin, sum(trades)::bigint AS trades, sum(qty) AS volume, sum(notional) AS notional,
+                   sum(price_qty) / nullif(sum(qty), 0) AS vwap,
+                   first(open, first_at) AS first_price, last(close, last_at) AS last_price,
+                   min(low) AS low, max(high) AS high,
+                   (array_agg(currency ORDER BY trades DESC))[1] AS currency,
+                   string_agg(DISTINCT venue, ' ') AS venues, max(last_at) AS last
+                 FROM trades_1m WHERE feed = %(feed)s AND bucket >= %(start)s AND bucket < %(end)s
+                 GROUP BY isin"""
+        extra = ", (a.last_price - a.first_price) / nullif(a.first_price, 0) * 100 AS change_pct"
+    match = "WHERE %(q)s = '' OR a.isin ILIKE %(like)s OR i.name ILIKE %(like)s OR i.ticker ILIKE %(q)s"
+    body = f"""WITH a AS ({agg})
+               SELECT a.*{extra}, i.name, i.ticker, i.exch_code, i.security_type
+               FROM a LEFT JOIN instruments i USING (isin) {match}"""
+    p = {"feed": feed.id, "start": start, "end": end, "q": q, "like": f"%{q}%"}
+    total = conn.execute(f"SELECT count(*) AS n FROM ({body}) x", p).fetchone()["n"]
+    items = conn.execute(
+        f"SELECT * FROM ({body}) x ORDER BY {sort} {'DESC' if desc else 'ASC'} NULLS LAST, isin"
+        " LIMIT %(limit)s OFFSET %(offset)s",
+        p | {"limit": limit, "offset": offset},
+    ).fetchall()
+    return {"total": total, "items": items}
+
+
+def candles(
+    conn: psycopg.Connection, feed: Feed, isin: str, start: datetime, end: datetime, interval: str
+) -> list:
+    """OHLC bars: trade prices with their quantity, or the mid of bid and offer for quotes."""
+    width = INTERVALS.get(interval, "1 minute")
+    view, volume = ("quotes_1m", "sum(updates)::float8") if feed.kind == "pre" else ("trades_1m", "sum(qty)")
+    return conn.execute(
+        f"""SELECT time_bucket(%s::interval, bucket) AS t, first(open, first_at) AS open, max(high) AS high,
+                   min(low) AS low, last(close, last_at) AS close, {volume} AS volume
+            FROM {view} WHERE feed = %s AND isin = %s AND bucket >= %s AND bucket < %s
+            GROUP BY 1 HAVING last(close, last_at) IS NOT NULL ORDER BY 1""",
+        [width, feed.id, isin, start, end],
+    ).fetchall()
+
+
+def rows(
+    conn: psycopg.Connection,
+    feed: Feed,
+    start: datetime,
+    end: datetime,
+    isin: str | None,
+    limit: int,
+    offset: int,
+):
+    """The lines as published, in order, with the total from the aggregates."""
+    table, at, view, n = (
+        ("quotes", "ts", "quotes_1m", "updates")
+        if feed.kind == "pre"
+        else ("trades", "published", "trades_1m", "trades")
+    )
+    where = f"feed = %s AND {at} >= %s AND {at} < %s" + (" AND isin = %s" if isin else "")
+    p = [feed.id, start, end] + ([isin] if isin else [])
+    vwhere = "feed = %s AND bucket >= %s AND bucket < %s" + (" AND isin = %s" if isin else "")
+    total = conn.execute(
+        f"SELECT coalesce(sum({n}), 0)::bigint AS n FROM {view} WHERE {vwhere}", p
+    ).fetchone()["n"]
+    lines = conn.execute(
+        f"SELECT raw FROM {table} WHERE {where} ORDER BY {at}, file, line LIMIT %s OFFSET %s",
+        p + [limit, offset],
+    ).fetchall()
+    header = conn.execute(
+        "SELECT header FROM files WHERE feed = %s ORDER BY day DESC, minute DESC LIMIT 1", [feed.id]
+    ).fetchone()
+    columns = header["header"] if header else []
+    return {"total": total, "columns": columns, "rows": [_cells(r["raw"], len(columns)) for r in lines]}
+
+
+def _every_minute(counts: list[dict]) -> list[dict]:
+    """Per-minute counts from the first minute with data to the last, a quiet minute as 0, so a
+    line drawn through them does not bridge a gap."""
+    if not counts:
+        return []
+    by_t = {r["t"]: r["n"] for r in counts}
+    t, last, out = counts[0]["t"], counts[-1]["t"], []
+    while t <= last:
+        out.append({"t": t, "n": by_t.get(t, 0)})
+        t += timedelta(minutes=1)
+    return out
+
+
+def _cells(raw: str, n: int) -> list[str | None]:
+    v = fields(raw)
+    return [(x or None) for x in (v + [""] * (n - len(v)))[:n]]
