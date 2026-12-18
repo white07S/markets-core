@@ -18,7 +18,7 @@ import psycopg
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
-from markets_core import dmd, originals
+from markets_core import dmd, names, originals
 from markets_core.feeds import Feed, Kind
 
 log = logging.getLogger("markets_core.ingest")
@@ -232,4 +232,6 @@ def store(conn: psycopg.Connection, original: Original) -> Parsed | None:
         with cur.copy(f"COPY {table} ({', '.join(columns)}) FROM STDIN") as copy:
             for row in parsed.rows:
                 copy.write_row(row)
+        isin = columns.index("isin")
+        names.enqueue(conn, {row[isin] for row in parsed.rows})
     return parsed

@@ -13,13 +13,14 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
+import httpx
 import psycopg
 import pytest
 from fixtures import POST_UK, PRE
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
-from markets_core import collect, dmd, ingest, migrate, queries, sizes
+from markets_core import collect, dmd, ingest, migrate, names, queries, sizes
 from markets_core.feeds import BY_ID
 from markets_core.settings import ROOT, load
 
@@ -40,7 +41,8 @@ def empty(c: psycopg.Connection) -> None:
     for name in ("quotes_1m", "trades_1m"):
         c.execute(f"DROP MATERIALIZED VIEW IF EXISTS {name} CASCADE")
     c.execute(
-        "DROP TABLE IF EXISTS file_versions, files, quotes, trades, instruments, schema_version, aggregate_definitions CASCADE"
+        "DROP TABLE IF EXISTS file_versions, files, quotes, trades, instruments, name_queue, name_lookups,"
+        " schema_version, aggregate_definitions CASCADE"
     )
 
 
@@ -135,6 +137,115 @@ def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn, stor
 
     page = queries.rows(conn, pre, *WHOLE, "ZZ0000000001", 10, 0)
     assert page["total"] == 2 and len(page["rows"]) == 2 and page["rows"][0][-1] == "ZZ0000000001"
+
+
+def test_upgrade_preserves_existing_names_and_retry_dates(bare):
+    migrate.apply_schema(bare, (Path(__file__).parent / "sql" / "schema_before_versions.sql").read_text())
+    bare.execute(
+        "INSERT INTO instruments (isin, status, name) VALUES"
+        " ('ZZ0000000001', 'ok', 'EXAMPLE PLC'), ('ZZ0000000002', 'unknown', NULL)"
+    )
+    migrate.migrate(bare, None)
+    names.enqueue(bare, {"ZZ0000000001", "ZZ0000000002"})
+    assert count(bare, "SELECT count(*) AS n FROM name_lookups") == 0
+    known, missed = bare.execute(
+        "SELECT next_attempt, resolved_at + INTERVAL '7 days' AS retry"
+        " FROM name_queue JOIN instruments USING (isin) ORDER BY isin"
+    ).fetchall()
+    assert known["next_attempt"] is None and missed["next_attempt"] == missed["retry"]
+
+
+def test_first_sight_queues_once_in_the_file_transaction(conn, store):
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    conn.execute("ALTER TABLE name_queue ADD CONSTRAINT refuse CHECK (isin <> 'ZZ0000000002')")
+    with pytest.raises(psycopg.errors.CheckViolation):
+        store(conn, pre, PRE_FILE, PRE)
+    for table in ("files", "quotes", "name_queue"):
+        assert count(conn, f"SELECT count(*) AS n FROM {table}") == 0
+    conn.execute("ALTER TABLE name_queue DROP CONSTRAINT refuse")
+    store(conn, pre, PRE_FILE, PRE)
+    store(conn, post, POST_FILE, POST_UK)
+    store(conn, pre, PRE_FILE, PRE.replace("ZZ0000000002", "ZZ0000000003"))  # unpublished resend
+    queued = conn.execute("SELECT isin FROM name_queue WHERE next_attempt <= now() ORDER BY isin")
+    assert [r["isin"] for r in queued] == ["ZZ0000000001", "ZZ0000000002", "ZZ0000000009"]
+
+
+def test_namer_retries_failures_and_keeps_each_observation(conn, store, monkeypatch):
+    monkeypatch.setattr(names.time, "sleep", lambda _: None)
+    store(conn, BY_ID["lse-pre"], PRE_FILE, PRE)
+    listing = {"name": "EXAMPLE PLC", "ticker": "EXM", "figi": "ZZG000000001", "exchCode": "LN"}
+    unknown = {"warning": "No identifier found."}
+    calls = []
+
+    def answer(request):
+        isins = [job["idValue"] for job in json.loads(request.content)]
+        calls.append(sorted(isins))
+        if len(calls) == 1:
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json=[
+                unknown if isin == "ZZ0000000002" and len(calls) == 2 else {"data": [listing]}
+                for isin in isins
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(answer)) as http:
+        with pytest.raises(httpx.HTTPStatusError):
+            names.resolve_some(conn, http)
+        assert names.resolve_some(conn, http) == 0
+        assert len(calls) == 1 and count(conn, "SELECT count(*) AS n FROM name_lookups") == 0
+        conn.execute("UPDATE name_queue SET next_attempt = now()")
+        assert names.resolve_some(conn, http) == 1
+        assert calls[0] == calls[1] == ["ZZ0000000001", "ZZ0000000002"]
+        known, missed = conn.execute(
+            """SELECT i.*, l.*, q.next_attempt, i.resolved_at + INTERVAL '7 days' AS retry
+               FROM instruments i JOIN name_queue q USING (isin)
+               JOIN name_lookups l ON (l.isin, l.retrieved_at) = (i.isin, i.resolved_at)
+               ORDER BY i.isin"""
+        ).fetchall()
+        assert (known["status"], known["name"], known["ticker"]) == ("ok", "EXAMPLE PLC", "EXM")
+        assert known["next_attempt"] is None
+        assert (known["source"], known["evidence"]) == ("openfigi", listing)
+        assert (known["method"], known["rule_name"], known["rule_version"]) == (
+            "rule",
+            "openfigi-isin-name",
+            "1",
+        )
+        assert (missed["status"], missed["method"], missed["evidence"]) == ("unknown", None, unknown)
+        assert missed["next_attempt"] == missed["retry"]
+
+        store(conn, BY_ID["lse-pre"], PRE_FILE.replace("10_00", "10_02"), PRE)
+        assert names.resolve_some(conn, http) == 0 and len(calls) == 2
+        conn.execute("UPDATE name_queue SET next_attempt = now() WHERE next_attempt IS NOT NULL")
+        assert names.resolve_some(conn, http) == 1
+        assert calls[2:] == [["ZZ0000000002"]]
+        assert count(conn, "SELECT count(*) AS n FROM name_lookups") == 3
+        assert count(conn, "SELECT count(*) AS n FROM instruments WHERE status = 'ok'") == 2
+
+
+def test_a_late_answer_cannot_replace_a_newer_claim(conn, monkeypatch):
+    monkeypatch.setattr(names.time, "sleep", lambda _: None)
+    names.enqueue(conn, {"ZZ0000000001"})
+
+    def late_answer(request):
+        with (
+            connect() as other,
+            httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _: httpx.Response(200, json=[{"data": [{"name": "NEW"}]}])
+                )
+            ) as http,
+        ):
+            assert names.resolve_some(other, http) == 0  # still claimed
+            other.execute("UPDATE name_queue SET next_attempt = now()")
+            assert names.resolve_some(other, http) == 1
+        return httpx.Response(200, json=[{"data": [{"name": "OLD"}]}])
+
+    with httpx.Client(transport=httpx.MockTransport(late_answer)) as http:
+        assert names.resolve_some(conn, http) == 0
+    assert conn.execute("SELECT name FROM instruments").fetchall() == [{"name": "NEW"}]
+    assert count(conn, "SELECT count(*) AS n FROM name_lookups") == 1
 
 
 def test_an_instrument_in_two_currencies_is_two_rows_never_one_sum(conn, store):
