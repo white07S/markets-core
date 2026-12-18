@@ -117,12 +117,19 @@ use.
   refreshed for the minutes just loaded, so every view reads minutes, not rows.
 - **Names instruments** from [OpenFIGI](https://www.openfigi.com/api), preferring the home market's
   listing, within OpenFIGI's rate limits; unknown ISINs are asked again after a week.
-- **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/instruments`, `…/candles`, `…/rows`,
-  `/api/glossary`, `/healthz`) and the explorer, with trade figures per instrument and currency
+- **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/coverage`, `…/instruments`, `…/candles`,
+  `…/rows`, `/api/glossary`, `/healthz`) and the explorer, with trade figures per instrument and currency
   (amounts in different currencies are never added together): per feed and UTC day, a window picked by preset,
   time or a drag on the activity chart; instruments sortable and searchable by name, ticker or
-  ISIN; a panel per instrument with candles (1 minute to 1 hour) and its rows as published; the
+  ISIN; each day's coverage (below); a panel per instrument with candles (1 minute to 1 hour) and its rows as published; the
   raw rows with flags and venue codes explained; a guide to the data; light and dark schemes.
+
+- **Reports coverage** per feed and UTC day (`/api/feeds/{feed}/coverage?day=YYYY-MM-DD`). No
+  feed publishes its schedule, so the minutes expected are its observed session: every minute
+  from its first file of the day to its last. Each is *seen* (a file with lines, even if every
+  line was rejected), *empty* (a file with only its header: the feed published nothing then) or
+  *missing* (no file), and the runs of missing minutes are listed as gaps. The explorer says how
+  many minutes are missing in the day's header and hatches the gaps on the activity chart.
 
 ## How it works
 

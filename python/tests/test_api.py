@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import time
 
 from fastapi.testclient import TestClient
 
@@ -87,3 +88,28 @@ def test_trade_candles_are_asked_for_in_one_currency(monkeypatch):
 
 def test_rows_go_no_deeper_than_the_limit_the_explorer_shares():
     assert client().get("/api/feeds/lse-pre/rows?day=2026-01-05&offset=20001").status_code == 422
+
+
+def test_coverage_is_served_per_feed_and_day(monkeypatch):
+    seen = []
+
+    def fake(conn, feed, day):
+        seen.append((feed.id, day.isoformat()))
+        return queries.coverage_of({time(10, 0): True, time(10, 3): False})
+
+    monkeypatch.setattr(queries, "coverage", fake)
+    c = client()
+    r = c.get("/api/feeds/lse-post/coverage?day=2026-01-05")
+    assert r.status_code == 200 and seen == [("lse-post", "2026-01-05")]
+    assert r.json() == {
+        "first": "10:00:00",
+        "last": "10:03:00",
+        "expected": 4,
+        "seen": 1,
+        "empty": 1,
+        "missing": 2,
+        "gaps": [{"from": "10:01:00", "to": "10:02:00"}],
+    }
+    assert c.get("/api/feeds/lse-post/coverage").status_code == 422
+    assert c.get("/api/feeds/lse-post/coverage?day=2026-13-01").status_code == 422
+    assert c.get("/api/feeds/no-such/coverage?day=2026-01-05").status_code == 404

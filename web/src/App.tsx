@@ -1,5 +1,5 @@
 import { BookOpen, Search, X } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 
 import { ActivityChart } from "./components/ActivityChart";
@@ -14,7 +14,9 @@ import {
   useGlossary,
   useInstruments,
   useRows,
+  useCoverage,
   useSummary,
+  type Coverage,
   type Day,
   type Feed,
   type QuoteRow,
@@ -23,7 +25,7 @@ import {
   type TradeRow,
 } from "./lib/api";
 import { clock, compact, count } from "./lib/format";
-import { endAfter, lastMinuteOf, outcome } from "./lib/view";
+import { coverageNote, endAfter, gapSpans, lastMinuteOf, outcome, sessionSpan, type Outcome } from "./lib/view";
 
 /** Everything you are looking at lives in the address, so a view can be shared or reloaded. */
 function useView() {
@@ -151,6 +153,9 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
   const day = feed.days.find((d) => d.day === view.day) ?? feed.days[0];
   const scope: Scope = { feed: feed.id, day: day.day, start: view.start, end: view.end };
   const group = market(feed);
+  // An error wins over an earlier answer: gaps from a failed refresh would look current.
+  const coverage = outcome(useCoverage(feed.id, day));
+  const known = coverage.state === "ready" ? coverage.data : undefined;
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-(--block-gap)">
@@ -172,14 +177,14 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
           onChange={(d) => view.set({ day: d, page: null, isin: null, ccy: null })}
         />
       </div>
-      <WindowBar day={day} view={view} />
-      <FileView feed={feed} scope={scope} day={day} view={view} />
+      <WindowBar day={day} coverage={coverage} view={view} />
+      <FileView feed={feed} scope={scope} day={day} coverage={known} view={view} />
     </div>
   );
 }
 
 /** The window of the day: the whole day unless narrowed, by presets, two times, or a drag on the chart. */
-function WindowBar({ day, view }: { day: Day; view: View }) {
+function WindowBar({ day, coverage, view }: { day: Day; coverage: Outcome<Coverage>; view: View }) {
   const whole = !view.start && !view.end;
   const first = day.first?.slice(0, 5) ?? "00:00";
   const last = day.last?.slice(0, 5) ?? "23:59";
@@ -234,12 +239,35 @@ function WindowBar({ day, view }: { day: Day; view: View }) {
       </div>
       <span className="ml-auto text-xs text-muted">
         {count(day.files)} minute files taken in · {first}–{last} UTC
+        <CoverageNote coverage={coverage} />
       </span>
     </div>
   );
 }
 
-function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: Day; view: View }) {
+/** The day's coverage in the header, or that it is not known: loading, or the request failed. */
+function CoverageNote({ coverage }: { coverage: Outcome<Coverage> }) {
+  if (coverage.state === "loading") return <span> · checking coverage…</span>;
+  if (coverage.state === "error")
+    return (
+      <span title={coverage.message} className="font-medium text-ink">
+        {" · "}coverage unavailable, gaps not marked
+      </span>
+    );
+  const c = coverage.data;
+  if (c.expected === 0) return null;
+  return (
+    <span
+      title={`Of the ${count(c.expected)} minutes from the first file to the last: ${count(c.seen)} with lines, ${count(c.empty)} with an empty file, ${count(c.missing)} with no file.`}
+      className={c.missing > 0 ? "font-medium text-ink" : undefined}
+    >
+      {" · "}
+      {coverageNote(c)}
+    </span>
+  );
+}
+
+function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Scope; day: Day; coverage: Coverage | undefined; view: View }) {
   const summary = useSummary(scope);
   const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
   const instruments = useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page });
@@ -249,6 +277,11 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
   const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
   const glossary = useGlossary();
   const [typed, setTyped] = useState(view.q);
+  const gaps = useMemo(() => gapSpans(day.day, coverage?.gaps ?? []), [day.day, coverage]);
+  const span = useMemo(
+    () => (coverage ? sessionSpan(day.day, view.start, view.end, coverage) : null),
+    [day.day, view.start, view.end, coverage],
+  );
 
   if (summary.isPending) return <Card><Empty>Loading {day.day}…</Empty></Card>;
   if (summary.isError) return <Card><Empty>Could not load {day.day}: {summary.error.message}</Empty></Card>;
@@ -264,6 +297,8 @@ function FileView({ feed, scope, day, view }: { feed: Feed; scope: Scope; day: D
         <ActivityChart
           title={feed.kind === "pre" ? "Quote updates per minute" : "Trades per minute"}
           points={summary.data.activity}
+          gaps={gaps}
+          span={span}
           onPick={(from, to) => view.set({ from, to, page: null })}
         />
       </Card>

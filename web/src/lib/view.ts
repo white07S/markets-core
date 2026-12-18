@@ -52,6 +52,75 @@ export const lastMinuteOf = (end: string) => clock(Math.max(0, minutes(end) - 1)
 /** The API's exclusive end for a window through the minute `through`: "23:59" gives "24:00". */
 export const endAfter = (through: string) => clock(Math.min(24 * 60, minutes(through) + 1));
 
+/** A gap as seconds since the epoch: its first and last missing minute. */
+export type GapSpan = { from: number; to: number };
+
+/** The API's gaps of one day ("HH:MM:SS" UTC) as minutes since the epoch. */
+export const gapSpans = (day: string, gaps: readonly { from: string; to: string }[]): GapSpan[] =>
+  gaps.map((g) => ({ from: Date.parse(`${day}T${g.from}Z`) / 1000, to: Date.parse(`${day}T${g.to}Z`) / 1000 }));
+
+/**
+ * The areas a chart shades for gaps, in its x units (seconds): each missing minute's point plus
+ * half a minute either side, so that a single missing minute is visible too, cut to the chart's
+ * domain (`chartDomain`). Gaps wholly outside [first, last] are left out.
+ */
+export function gapAreas(spans: readonly GapSpan[], first: number, last: number) {
+  const [lo, hi] = chartDomain(first, last);
+  return spans
+    .filter((g) => g.to >= first && g.from <= last)
+    .map((g) => ({ x1: Math.max(lo, g.from - 30), x2: Math.min(hi, g.to + 30) }));
+}
+
+/**
+ * The x range of a chart whose points run from `first` to `last`: those, or half a minute either
+ * side of a single minute, which would otherwise have no width to draw in.
+ */
+export const chartDomain = (first: number, last: number): [number, number] =>
+  first === last ? [first - 30, last + 30] : [first, last];
+
+/**
+ * The minutes a chart of the window covers, first and last (seconds since the epoch): the window
+ * (`start`/`end` "HH:MM", end exclusive; empty for the whole day) cut to the feed's session that
+ * day (`first`/`last` "HH:MM:SS"), so gaps at either edge of the window are inside it. Null when
+ * the session is not known or the window is outside it.
+ */
+export function sessionSpan(day: string, start: string, end: string, session: { first: string | null; last: string | null }): GapSpan | null {
+  if (!session.first || !session.last) return null;
+  const at = (time: string) => Date.parse(`${day}T${time}Z`) / 1000;
+  const from = Math.max(at(session.first), at(`${start || "00:00"}:00`));
+  const to = Math.min(at(session.last), end ? at("00:00:00") + minutes(end) * 60 - 60 : Infinity);
+  return from <= to ? { from, to } : null;
+}
+
+/**
+ * One point per minute from the earlier of the first point and the span's start to the later of
+ * the last point and the span's end, a minute without a point as 0. Points outside the span (a
+ * trade published in the minute after the session's last file) are kept.
+ */
+export function everyMinute(points: readonly { t: number; v: number }[], span: GapSpan | null) {
+  if (points.length === 0 && !span) return [];
+  const ts = points.map((p) => p.t);
+  const first = Math.min(...ts, span?.from ?? Infinity);
+  const last = Math.max(...ts, span?.to ?? -Infinity);
+  const byT = new Map(points.map((p) => [p.t, p.v]));
+  const out: { t: number; v: number }[] = [];
+  for (let t = first; t <= last; t += 60) out.push({ t, v: byT.get(t) ?? 0 });
+  return out;
+}
+
+/** Whether the minute starting at `t` had no file. */
+export const missingAt = (spans: readonly GapSpan[], t: number) => spans.some((g) => g.from <= t && t <= g.to);
+
+const minutesOf = (n: number) => `${n.toLocaleString("en-GB")} ${n === 1 ? "minute" : "minutes"}`;
+
+/** The day's coverage in words, for its header: "3 minutes missing · 1 minute empty". */
+export function coverageNote(c: { expected: number; empty: number; missing: number }) {
+  if (c.expected === 0) return "";
+  const parts = [c.missing === 0 ? "no minutes missing" : `${minutesOf(c.missing)} missing`];
+  if (c.empty > 0) parts.push(`${minutesOf(c.empty)} empty`);
+  return parts.join(" · ");
+}
+
 /** What to show for a query: its error first, even over an earlier result, then its data. */
 export type Outcome<T> = { state: "error"; message: string } | { state: "loading" } | { state: "ready"; data: T };
 
