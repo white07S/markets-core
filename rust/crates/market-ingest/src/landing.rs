@@ -205,6 +205,26 @@ impl Landing {
         exists(&folder.join(name.as_str()))
     }
 
+    /// The first version of `name` of `feed`, dated `date`, if one is kept.
+    ///
+    /// # Errors
+    /// An unsafe path or a file system failure.
+    pub fn first_version(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+    ) -> Result<Option<Found>, LandingError> {
+        let folder = self.folder(feed, date, name, false)?;
+        let path = folder.join(name.as_str());
+        Ok(exists(&path)?.then(|| Found {
+            date,
+            name: name.clone(),
+            path,
+            expected: None,
+        }))
+    }
+
     /// The kept file with this digest, whichever version landed first.
     ///
     /// # Errors
@@ -231,7 +251,8 @@ impl Landing {
     /// skipped: they are either being written now or the remains of a crash, never a kept file.
     ///
     /// # Errors
-    /// An unsafe feed id or a file system failure.
+    /// An unsafe feed id, a feed folder that is a link or lies outside the root, or a failure to
+    /// list it. An entry beneath it that is not a kept file is a stray, never an error.
     pub fn scan(&self, feed: &FeedId) -> Result<Scan, LandingError> {
         plain_component("feed", feed.as_str())?;
         let base = self.root.join(feed.as_str());
@@ -239,14 +260,30 @@ impl Landing {
         if !exists(&base)? {
             return Ok(scan);
         }
+        // The feed's folder itself: a real folder under the root, or nothing of it is read (a
+        // link elsewhere would hand another tree's files in under this feed's name).
+        let real = fs::symlink_metadata(&base).map_err(io_error(&base))?.is_dir();
+        let root = self.root.canonicalize().map_err(io_error(&self.root))?;
+        let inside = base.canonicalize().map_err(io_error(&base))?.starts_with(&root);
+        if !real || !inside {
+            return Err(LandingError::Unsafe(format!(
+                "{} is not a folder under {}",
+                base.display(),
+                root.display()
+            )));
+        }
         for day in sorted_entries(&base)? {
             let date = day
                 .file_name()
                 .and_then(OsStr::to_str)
                 .and_then(|text| FileDate::parse(text).ok());
+            let folder = fs::symlink_metadata(&day).is_ok_and(|meta| meta.is_dir());
             match date {
-                Some(date) if fs::symlink_metadata(&day).map_err(io_error(&day))?.is_dir() => {
-                    self.scan_day(&day, date, &mut scan)?;
+                // One unreadable day is a stray, not the end of the feed's recovery.
+                Some(date) if folder => {
+                    if Self::scan_day(&day, date, &mut scan).is_err() {
+                        scan.strays.push(day);
+                    }
                 }
                 Some(_) | None => scan.strays.push(day),
             }
@@ -254,7 +291,7 @@ impl Landing {
         Ok(scan)
     }
 
-    fn scan_day(&self, day: &Path, date: FileDate, scan: &mut Scan) -> Result<(), LandingError> {
+    fn scan_day(day: &Path, date: FileDate, scan: &mut Scan) -> Result<(), LandingError> {
         for path in sorted_entries(day)? {
             let Some(file) = path.file_name().and_then(OsStr::to_str) else {
                 scan.strays.push(path);
@@ -263,9 +300,15 @@ impl Landing {
             if file.starts_with('.') {
                 continue;
             }
-            if !regular_file(&path)? {
-                scan.strays.push(path);
-                continue;
+            // A link, a folder or an entry that cannot be read is a stray; the rest of the day
+            // is still scanned.
+            match regular_file(&path) {
+                Ok(true) => {}
+                Ok(false) => continue, // gone since the folder was listed
+                Err(_) => {
+                    scan.strays.push(path);
+                    continue;
+                }
             }
             // `<name>.<sha256>` is an alternate version only beside a first version `<name>`.
             let alternate = file.rsplit_once('.').and_then(|(stem, hex)| {
@@ -318,7 +361,7 @@ impl Landing {
         plain_component("file name", name.as_str())?;
         let folder = self.root.join(feed.as_str()).join(date.to_string());
         if create {
-            fs::create_dir_all(&folder).map_err(io_error(&folder))?;
+            create_dirs(&folder)?;
         } else if !exists(&folder)? {
             return Ok(folder);
         }
@@ -333,6 +376,32 @@ impl Landing {
         }
         Ok(folder)
     }
+}
+
+/// Creates `dir` and its missing ancestors, flushing each new folder's entry into its parent:
+/// otherwise a power loss could drop a new day's folder, and every file under it with it.
+fn create_dirs(dir: &Path) -> Result<(), LandingError> {
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    while !exists(cursor)? {
+        missing.push(cursor);
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            Some(_) | None => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            // Another writer (the Python collector, say) made it first; it may not have
+            // flushed it, so flush it here too.
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(dir)(error)),
+        }
+        let parent = dir.parent().filter(|parent| !parent.as_os_str().is_empty());
+        sync_dir(parent.unwrap_or(Path::new(".")))?;
+    }
+    Ok(())
 }
 
 /// A feed id or a file name: one plain path component, as `originals.py` requires.
@@ -432,7 +501,15 @@ fn sha256_of(path: &Path) -> Result<Sha256, LandingError> {
     Ok(Sha256::from_bytes(hasher.finalize().into()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The folders this thread flushed, for the tests of what reaches the disk.
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn sync_dir(folder: &Path) -> Result<(), LandingError> {
+    #[cfg(test)]
+    SYNCED.with(|synced| synced.borrow_mut().push(folder.to_path_buf()));
     File::open(folder)
         .and_then(|dir| dir.sync_all())
         .map_err(io_error(folder))
@@ -449,7 +526,37 @@ fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, LandingError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileDate, plain_component};
+    use market_core::{FeedId, FileName};
+
+    use super::{FileDate, Landing, SYNCED, plain_component};
+
+    #[test]
+    fn the_first_file_of_a_day_flushes_every_folder_it_created_into_its_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let landing = Landing::new(root.path().join("originals"));
+        SYNCED.with(|synced| synced.borrow_mut().clear());
+        let feed = FeedId::parse("lse-pre").unwrap();
+        let name = FileName::parse("XLON-pre-2026-01-05T10_00.csv").unwrap();
+        let date = FileDate::parse("2026-01-05").unwrap();
+        landing.keep(&feed, date, &name, b"abc").unwrap();
+        let synced = SYNCED.with(|synced| synced.borrow().clone());
+        // Each new folder's entry is flushed in its parent, then the file's in the day folder.
+        for folder in [
+            "",
+            "originals",
+            "originals/lse-pre",
+            "originals/lse-pre/2026-01-05",
+        ] {
+            let folder = root.path().join(folder);
+            let folder = folder.to_str().unwrap().trim_end_matches('/');
+            assert!(
+                synced
+                    .iter()
+                    .any(|s| s.to_str().unwrap().trim_end_matches('/') == folder),
+                "{folder} not flushed: {synced:?}"
+            );
+        }
+    }
 
     #[test]
     fn dates_are_exactly_yyyy_mm_dd() {

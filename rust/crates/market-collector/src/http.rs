@@ -30,8 +30,9 @@ impl Default for HttpLimits {
     }
 }
 
-/// A blocking HTTP client: follows redirects, sends its user agent, keeps a response's bytes as
-/// sent (no decompression), and refuses a body shorter or longer than its `Content-Length`.
+/// A blocking HTTP client: follows redirects, sends its user agent, accepts only `200 OK`, keeps a
+/// response's bytes as sent (no decompression), and refuses a body shorter than its
+/// `Content-Length` (bytes sent beyond it are not read).
 /// Cloning shares the connection pool.
 #[derive(Debug, Clone)]
 pub struct Http {
@@ -46,9 +47,9 @@ impl Http {
         let config = ureq::Agent::config_builder()
             .user_agent(user_agent)
             .timeout_connect(Some(limits.connect))
-            .timeout_recv_response(Some(limits.read))
-            .timeout_recv_body(Some(limits.read))
-            .timeout_per_call(Some(limits.read))
+            // `read` bounds each silence, not a phase: a long download that keeps receiving
+            // is limited only by `total`.
+            .timeout_per_read(Some(limits.read))
             .timeout_global(Some(limits.total))
             .http_status_as_error(true)
             .build();
@@ -85,7 +86,9 @@ fn describe(error: &ureq::Error) -> String {
         ureq::Error::ConnectionFailed => "connection failed".to_owned(),
         ureq::Error::TooManyRedirects => "too many redirects".to_owned(),
         ureq::Error::BodyExceedsLimit(limit) => format!("body larger than {limit} bytes"),
-        ureq::Error::Protocol(error) => format!("protocol: {error}"),
+        // A protocol error can quote what the server sent, a redirect's `Location` with a
+        // signed query included; only its kind is shown.
+        ureq::Error::Protocol(_) => "protocol error (malformed response or redirect)".to_owned(),
         ureq::Error::Tls(error) => format!("TLS: {error}"),
         ureq::Error::Rustls(error) => format!("TLS: {error}"),
         // The rest concern this client's configuration or a proxy, not the feed; they are
@@ -112,6 +115,12 @@ impl HttpGet for Http {
             .get(url)
             .call()
             .map_err(|error| fail(describe(&error)))?;
+        // Only a whole file will do: any other success (206 Partial Content above all, whose
+        // length matches its range) would be kept as an original that is not the file.
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(fail(format!("HTTP status {status}, not 200")));
+        }
         let announced = response.body().content_length();
         let body = response
             .body_mut()

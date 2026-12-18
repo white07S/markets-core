@@ -29,6 +29,7 @@
 //!
 //! Time comes from a [`Clock`]; this module reads no clock and starts no runtime.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -242,6 +243,24 @@ impl<T> Drop for CloseOnDrop<'_, T> {
     }
 }
 
+/// Closes the queue if its parse worker unwinds: the file it held never releases its room, so
+/// without this a download would wait for that room for ever, and the round with it. The run
+/// then stops after the current round and the panic reaches the caller of [`Scheduler::run`].
+struct CloseOnPanic<'q, T>(&'q ByteQueue<T>);
+
+impl<T> Drop for CloseOnPanic<'_, T> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.close();
+        }
+    }
+}
+
+/// The first versions this run has queued, per source: discovery reads a kept file that is not
+/// among them from the landing area (another writer kept it, or this run's keep failed after
+/// its link), instead of taking its name as proof that it was handled.
+type Queued = Mutex<HashSet<(usize, FileDate, FileName)>>;
+
 fn size(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
@@ -292,14 +311,22 @@ where
         queue.reopen();
         let report = Mutex::new(Report::default());
         let again: Mutex<Vec<Again>> = Mutex::new(Vec::new());
+        let queued: Queued = Mutex::new(HashSet::new());
         thread::scope(|scope| {
             let close = CloseOnDrop(queue);
             for _ in 0..self.limits.parse_workers.get() {
-                scope.spawn(|| self.consume(queue, &report, &again));
+                scope.spawn(|| {
+                    let _close = CloseOnPanic(queue);
+                    self.consume(queue, &report, &again);
+                });
             }
-            self.recover(queue, &report);
+            self.recover(queue, &report, &queued);
             loop {
-                self.round(queue, &report, &again);
+                self.round(queue, &report, &again, &queued);
+                if queue.is_closed() {
+                    // A parse worker panicked; the scope's join passes its panic on.
+                    break;
+                }
                 let snapshot = {
                     let mut report = lock(&report);
                     report.rounds = report.rounds.saturating_add(1);
@@ -332,7 +359,7 @@ where
     }
 
     /// Queues every kept file of every source again. Run before any download.
-    fn recover(&self, queue: &ByteQueue<Item>, report: &Mutex<Report>) {
+    fn recover(&self, queue: &ByteQueue<Item>, report: &Mutex<Report>, queued: &Queued) {
         for (index, source) in self.sources.iter().enumerate() {
             let scan = match self.landing.scan(&source.feed) {
                 Ok(scan) => scan,
@@ -346,6 +373,7 @@ where
                 Self::fail(report, &source.feed, None, Stage::Recover, message);
             }
             for found in scan.found {
+                lock(queued).insert((index, found.date, found.name.clone()));
                 let again = Again {
                     source: index,
                     found,
@@ -401,27 +429,53 @@ where
         }
     }
 
-    /// One round: queue the files whose ledger call failed, discover, download what is not kept.
-    fn round(&self, queue: &ByteQueue<Item>, report: &Mutex<Report>, again: &Mutex<Vec<Again>>) {
+    /// One round: queue the files whose ledger call failed, discover, queue what is kept but was
+    /// not queued by this run, download what is not kept.
+    fn round(
+        &self,
+        queue: &ByteQueue<Item>,
+        report: &Mutex<Report>,
+        again: &Mutex<Vec<Again>>,
+        queued: &Queued,
+    ) {
         let retry = std::mem::take(&mut *lock(again));
         for item in retry {
             self.requeue(item, queue, report);
         }
         let mut work: Vec<(usize, Listing)> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
-            match source.adapter.discover() {
-                Ok(listings) => {
-                    for listing in listings {
-                        match self.landing.contains(&source.feed, listing.date, &listing.name) {
-                            Ok(true) => {}
-                            Ok(false) => work.push((index, listing)),
-                            Err(error) => {
-                                Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error)
-                            }
+            let listings = match source.adapter.discover() {
+                Ok(listings) => listings,
+                Err(error) => {
+                    Self::fail(report, &source.feed, None, Stage::Discover, error);
+                    continue;
+                }
+            };
+            // Forget what the feed no longer lists, so the set stays the size of its catalogue.
+            let listed: HashSet<(FileDate, &FileName)> = listings.iter().map(|l| (l.date, &l.name)).collect();
+            lock(queued).retain(|(source, date, name)| *source != index || listed.contains(&(*date, name)));
+            for listing in listings {
+                let key = (index, listing.date, listing.name.clone());
+                if lock(queued).contains(&key) {
+                    continue;
+                }
+                match self
+                    .landing
+                    .first_version(&source.feed, listing.date, &listing.name)
+                {
+                    Ok(Some(found)) => {
+                        let again = Again {
+                            source: index,
+                            found,
+                            received: None,
+                        };
+                        if self.requeue(again, queue, report) {
+                            lock(queued).insert(key);
                         }
                     }
+                    Ok(None) => work.push((index, listing)),
+                    Err(error) => Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error),
                 }
-                Err(error) => Self::fail(report, &source.feed, None, Stage::Discover, error),
             }
         }
         // Newest first: a feed's catalogue keeps a file for a limited time, and the oldest have
@@ -435,19 +489,29 @@ where
                     loop {
                         let next = lock(&work).next();
                         let Some((index, listing)) = next else { break };
-                        self.download(index, &listing, queue, report);
+                        if self.download(index, &listing, queue, report) {
+                            lock(queued).insert((index, listing.date, listing.name.clone()));
+                        }
                     }
                 });
             }
         });
     }
 
-    fn download(&self, index: usize, listing: &Listing, queue: &ByteQueue<Item>, report: &Mutex<Report>) {
+    /// Downloads, keeps and queues one file; true once it is queued.
+    fn download(
+        &self,
+        index: usize,
+        listing: &Listing,
+        queue: &ByteQueue<Item>,
+        report: &Mutex<Report>,
+    ) -> bool {
         let Some(source) = self.sources.get(index) else {
-            return;
+            return false;
         };
         let fail = |stage, message: &dyn fmt::Display| {
             Self::fail(report, &source.feed, Some(&listing.name), stage, message);
+            false
         };
         let bytes = match source.adapter.fetch(listing) {
             Ok(bytes) => bytes,
@@ -478,11 +542,12 @@ where
             bytes,
         };
         let length = size(&item.bytes);
-        if queue.push(item, length).is_err() {
-            fail(
+        match queue.push(item, length) {
+            Ok(()) => true,
+            Err(_) => fail(
                 Stage::Land,
                 &"the queue closed; the file stays kept and is recovered at the next start",
-            );
+            ),
         }
     }
 

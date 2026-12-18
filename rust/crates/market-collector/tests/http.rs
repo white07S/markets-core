@@ -134,3 +134,52 @@ fn a_silent_server_times_out() {
     assert!(error.0.contains("timed out"), "{error}");
     assert!(!error.0.contains("secret"), "{error}");
 }
+
+#[test]
+fn a_partial_response_is_refused_even_when_its_length_matches() {
+    let (base, _heads) = serve(vec![reply(
+        "206 Partial Content",
+        &["Content-Length: 5", "Content-Range: bytes 0-4/100"],
+        b"12345",
+    )]);
+    let error = http(Duration::from_secs(10))
+        .get(&format!("{base}/f?sig=secret"))
+        .unwrap_err();
+    assert!(error.0.contains("HTTP status 206"), "{error}");
+}
+
+#[test]
+fn a_malformed_redirect_is_reported_without_its_location() {
+    let (base, _heads) = serve(vec![reply(
+        "302 Found",
+        &["Location: ../../file.csv?sig=secret", "Content-Length: 0"],
+        b"",
+    )]);
+    let error = http(Duration::from_secs(10))
+        .get(&format!("{base}/"))
+        .unwrap_err();
+    assert!(!error.0.contains("secret"), "{error}");
+}
+
+#[test]
+fn a_download_longer_than_the_read_time_out_passes_while_data_keeps_coming() {
+    // Six pieces 100 ms apart: 600 ms in all, never 300 ms without data.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_head(&stream);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n")
+            .ok();
+        for piece in [b"a", b"b", b"c", b"d", b"e", b"f"] {
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(piece).ok();
+            stream.flush().ok();
+        }
+    });
+    let body = http(Duration::from_millis(300))
+        .get(&format!("{base}/f"))
+        .unwrap();
+    assert_eq!(body, b"abcdef");
+}

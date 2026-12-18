@@ -6,7 +6,7 @@ reads `markets.toml`, and wires them to the scheduler of `market-ingest`.
 | Item | What it is |
 |---|---|
 | `Settings` | The collector's options from `markets.toml` (`[collector]`, `[originals]`), with the types, bounds and defaults of the schema in `python/src/markets_core/settings.py`; an unknown option or a value out of range is refused, naming the key. Relative paths are taken from the file's directory. |
-| `Http`, `HttpLimits` | The HTTP client behind `market_ingest::HttpGet`: follows redirects, sends `collector.user_agent`, 30 s to connect, 120 s between reads, 10 minutes per request, a body of at most 1 GiB kept as sent (never decompressed), refused if shorter or longer than its `Content-Length`. Errors name the URL without its query string, which for a signed link is a credential. |
+| `Http`, `HttpLimits` | The HTTP client behind `market_ingest::HttpGet`: follows redirects, sends `collector.user_agent`, accepts only `200 OK` (a `206 Partial Content` would be kept as an original that is not the whole file), 30 s to connect, 120 s of silence at most between two reads (a download that keeps receiving is bounded only by the total), 10 minutes per request, a body of at most 1 GiB kept as sent (never decompressed), refused if shorter than its `Content-Length`. Errors name the URL by scheme, host, port and path only; a protocol error, which can quote a redirect's `Location`, is shown by kind. |
 | `SystemClock` | The system's clock, for the received time of each file. |
 | `collect`, `Stop` | Builds one DMD adapter per configured feed, the landing area at `originals.dir` and the scheduler with `collector.concurrency`, `collector.parse_workers`, `collector.queue_files` and `collector.queue_mib`, and runs a round every `collector.round_seconds` until stopped, with the `Ledger` the caller supplies. |
 
@@ -23,7 +23,9 @@ with the batch ledger that implements `Ledger`.
 ## Tests
 
 - `tests/http.rs`: a scripted server on the loopback interface: the user agent, a redirect, a body
-  kept as sent, an error status and a short body reported without the query string, a read
-  time-out (the one test that waits on the clock, 200 ms).
+  kept as sent; an error status, a `206 Partial Content` and a short body refused without the
+  query string; a malformed redirect whose `Location` holds a signature, reported without it; a
+  read time-out, and a slow download that outlasts it while data keeps coming (the tests that
+  wait on the clock, under a second each).
 - `tests/examples.rs`: the repository's example and smoke-test configurations load.
 - Unit tests: each refusal of `Settings` names its option.

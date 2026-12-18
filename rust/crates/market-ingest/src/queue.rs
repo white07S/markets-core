@@ -134,6 +134,11 @@ impl<T> ByteQueue<T> {
         self.lock().closed = false;
     }
 
+    /// Whether the queue was closed (at the end of a run, or by a worker that panicked).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
     pub(crate) fn usage(&self) -> QueueUsage {
         self.lock().usage
     }

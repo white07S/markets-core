@@ -25,7 +25,8 @@ flushed. A version, once there, is never replaced. A resent identical file chang
 whose bytes differ lands beside the first as `<name>.<sha256>`. The feed id and the name must
 each be one plain path component (`[A-Za-z0-9][A-Za-z0-9._-]*`, no `..`), the date `YYYY-MM-DD`,
 the folder must resolve under the root, and a symbolic link where a kept file should be is
-refused. The Python collector writes the same layout, so both can share `originals.dir`.
+refused. Each folder created for a file is flushed into its parent, so a new day's folder
+survives a power loss with the file. The Python collector writes the same layout, so both can share `originals.dir`.
 
 ## The scheduler
 
@@ -38,7 +39,11 @@ discover ─▶ download ×downloads ─▶ keep bytes ─▶ queue (files, byte
 - **Nothing is lost.** A file enters the queue only once its bytes are kept, so a crash loses the
   queue and nothing else. `Scheduler::run` first queues every kept file of its feeds again, then
   starts downloading; the ledger says which are committed. A feed's catalogue forgetting a file
-  does not matter once it is kept.
+  does not matter once it is kept. A listed file that is kept but was not queued by this run
+  (another collector kept it after the scan, or this run's keep failed after its link) is read
+  from the landing area and queued, never taken as handled because its name exists. The scan
+  reads only a feed folder that is a real folder under the root; an entry that is not a kept
+  file (a link, a folder, an unreadable day) is reported as a stray and the rest is recovered.
 - **Nothing is committed twice.** A version is identified by (feed, name, SHA-256), the same key
   on every attempt. The `Ledger` registers each key once, commits each version at most once, and
   answers `Opened::Committed` for one already committed; after an error, whose outcome may be
@@ -52,8 +57,10 @@ discover ─▶ download ×downloads ─▶ keep bytes ─▶ queue (files, byte
 - **Retries.** A failed discovery or download is tried again at the next round (the file is not
   kept yet); a ledger failure queues the kept file again, from the landing area, at the start of
   the next round. Every failure is in the `Report`.
+- **Memory.** At most `queue_bytes` (counting files being parsed) plus one file per download.
 - **Threads.** Downloads and parse workers are scoped threads, joined before `run` returns; there
-  is no async runtime. Time comes from the `Clock` port; the system clock lives in
+  is no async runtime. A parse worker that panics closes the queue, so no download waits for the
+  room its file held; the run stops after that round and the panic reaches `run`'s caller. Time comes from the `Clock` port; the system clock lives in
   `market-collector`.
 
 Recovery reads every kept file of the configured feeds once at start, and the ledger skips the
@@ -124,11 +131,13 @@ by `python/tests/test_ingest_parity.py`). This parser is stricter, and says so p
 - `tests/parity.rs`: parity with the Python parser on every fixture.
 - `tests/parse.rs`: each refusal and each reading rule above.
 - `tests/landing.rs`: the layout, resends and changed versions, unsafe names and links, and the
-  scan recovery reads.
+  scan recovery reads: a feed folder linked outside the root is refused, a stray link or folder
+  does not stop the others. A unit test checks that each new folder is flushed into its parent.
 - `tests/scheduler.rs`: an in-memory feed, a scripted ledger and a fixed clock. A crash before
   the ledger was reached, between registering and committing, and after a commit whose reply
   was lost each recover every file exactly once, even after the feed forgot them; the queue's
-  bounds hold while the ledger stalls, with the downloads waiting.
+  bounds hold while the ledger stalls, with the downloads waiting; a file another writer keeps
+  after the scan is committed; a panicking ledger ends the run instead of blocking it.
 - `tests/adapter.rs`: the `FeedAdapter` contract, run against the DMD adapter over a scripted
   HTTP fake and against an in-memory feed; the download asks for the unescaped key.
 - `tests/fuzz.rs`: proptest, 512 cases per property in `cargo test` (raise with

@@ -193,3 +193,30 @@ fn a_scan_finds_every_kept_version_and_skips_temporaries() {
             .is_empty()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_feed_folder_linked_outside_the_root_is_not_scanned() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let elsewhere = Landing::new(outside.path());
+    elsewhere.keep(&feed(), date(), &name(), b"abc").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("lse-pre"), root.path().join("lse-pre")).unwrap();
+    let landing = Landing::new(root.path());
+    assert!(matches!(landing.scan(&feed()), Err(LandingError::Unsafe(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stray_link_or_folder_does_not_stop_the_scan_of_the_others() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let kept = landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let folder = root.path().join("lse-pre/2026-01-05");
+    std::os::unix::fs::symlink(&kept.path, folder.join("A-link.csv")).unwrap();
+    fs::create_dir(folder.join("B-folder")).unwrap();
+    let scan = landing.scan(&feed()).unwrap();
+    let found: Vec<_> = scan.found.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(found, [kept.path]);
+    assert_eq!(scan.strays, [folder.join("A-link.csv"), folder.join("B-folder")]);
+}

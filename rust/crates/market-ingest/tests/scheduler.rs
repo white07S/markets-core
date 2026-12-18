@@ -118,6 +118,8 @@ enum Fault {
     CommitFails,
     /// `commit` applies, then the reply is lost.
     ReplyLost,
+    /// `commit` panics (a bug in the ledger or the store's client).
+    Panics,
 }
 
 #[derive(Default)]
@@ -211,6 +213,10 @@ impl Ledger for FakeLedger {
     }
 
     fn commit(&self, version: FileVersionId, outcome: Outcome<'_>) -> Result<Commit, Unreachable> {
+        assert!(
+            *self.fault.lock().unwrap() != Fault::Panics,
+            "the ledger panicked"
+        );
         let mut gate = self.gate.lock().unwrap();
         self.records.lock().unwrap().commits_in_progress += 1;
         while !*gate {
@@ -494,4 +500,61 @@ fn the_queue_bounds_hold_under_a_slow_ledger() {
     assert_eq!((report.queue.files, report.queue.bytes), (0, 0));
     assert_eq!(ledger.records.lock().unwrap().commits_in_progress, 0);
     assert_each_committed_once(&ledger, 0..40);
+}
+
+#[test]
+fn a_file_another_writer_kept_after_the_startup_scan_is_still_committed() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..0);
+    let ledger = FakeLedger::new(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    let report = scheduler.run(|report| {
+        if report.rounds == 1 {
+            // After the scan, another collector sharing the folder keeps the file the feed now
+            // lists; so does a download whose keep failed after its link.
+            let (listing, bytes) = file(7);
+            landing
+                .keep(&feed.feed.id, listing.date, &listing.name, &bytes)
+                .unwrap();
+            feed.files.lock().unwrap().push((listing, bytes));
+        }
+        report.rounds < 3
+    });
+    assert_eq!(
+        feed.fetches(),
+        0,
+        "kept already: read from the landing area, not downloaded"
+    );
+    assert_eq!(report.committed, 1);
+    assert_each_committed_once(&ledger, 7..8);
+}
+
+#[test]
+fn a_panicking_parse_worker_ends_the_run_instead_of_blocking_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    // Detached, so a hang shows as a failed test rather than a stuck one.
+    std::thread::spawn(move || {
+        let landing = Landing::new(root.path());
+        let feed = Feed::new(0..4);
+        let ledger = FakeLedger::new(Fault::Panics);
+        let sources = [Source {
+            feed: feed.feed.id.clone(),
+            adapter: &feed,
+        }];
+        let clock = clock();
+        let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits(1, 1, 1, 1 << 20));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scheduler.run(|_| true)));
+        done.send(outcome.is_err()).unwrap();
+    });
+    let panicked = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the run did not end after its worker panicked");
+    assert!(panicked, "the worker's panic reaches the caller");
 }
