@@ -51,6 +51,24 @@ LANGUAGE sql AS $$
     SELECT resolution_id FROM r
 $$;
 
+-- A decision dated p_at (this transaction is a backfill by the time it is used), with one
+-- source record as evidence; returns its id.
+CREATE FUNCTION pg_temp.decide_at(p_at timestamptz, p_evidence bigint, p_supersedes bigint DEFAULT NULL,
+                                  p_method text DEFAULT 'rule') RETURNS bigint
+LANGUAGE sql AS $$
+    WITH r AS (
+        INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, model_id, program_version,
+                                    input_sha256, raw_output, outcome, supersedes, decided_at)
+        VALUES ('series', '{"test":true}', p_method,
+                CASE WHEN p_method = 'rule' THEN 'test-rule' END, CASE WHEN p_method = 'rule' THEN '1' END,
+                CASE WHEN p_method = 'model' THEN 'test-model' END, CASE WHEN p_method = 'model' THEN 'v1' END,
+                CASE WHEN p_method = 'model' THEN repeat('0', 64) END, CASE WHEN p_method = 'model' THEN '{}' END,
+                'linked', p_supersedes, p_at)
+        RETURNING resolution_id),
+    e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, p_evidence FROM r)
+    SELECT resolution_id FROM r
+$$;
+
 -- A new series of the feed `test-feed` (or another), keyed as given; returns its id.
 CREATE FUNCTION pg_temp.series(p_isin text, p_mic text, p_currency text, p_notation text,
                                p_feed text DEFAULT 'test-feed') RETURNS bigint
@@ -84,11 +102,11 @@ RETURNS text LANGUAGE sql AS $$
                   p_series, p_instrument, coalesce(p_listing::text, 'NULL'), p_valid, p_decision)
 $$;
 
--- No backdating: a belief starts and ends no earlier than the transaction that records it -------
+-- No backdating: a decision is dated when it is recorded, and its facts are written with it ------
 -- (before this transaction declares its backfill, below)
 
 DO $$
-DECLARE yesterday timestamptz := now() - interval '1 day'; d bigint;
+DECLARE yesterday timestamptz := now() - interval '1 day';
 BEGIN
     INSERT INTO ref.legal_entity (entity_id) VALUES (9500);
     -- A decision dated yesterday, with a fact known from then: an as-of query for this morning
@@ -107,8 +125,47 @@ BEGIN
                   INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1034 FROM r$q$, yesterday),
         format($q$UPDATE ref.entity_detail SET known = tstzrange(lower(known), %L) WHERE entity_id = 112 AND upper_inf(known)$q$, yesterday)],
         'RD011');
-    -- Dated now (the transaction's start, or later): accepted.
-    d := pg_temp.decide('rule', 'linked', 1083);
+END $$;
+
+DO $$
+BEGIN
+    -- Dated when its transaction began, recorded later (the writer waited in between): an as-of
+    -- query for a moment in between would change its answer once this commits. Refused.
+    INSERT INTO ref.legal_entity (entity_id) VALUES (9505);
+    PERFORM pg_sleep(0.05);
+    ASSERT pg_temp.fails_with(ARRAY[
+        $q$WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                      VALUES (9503, 'entity', '{}', 'rule', 'r', '1', 'linked', now()) RETURNING resolution_id)
+           INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r$q$,
+        $q$INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9505, 'x', 9503)$q$], 'RD011');
+END $$;
+
+DO $$
+DECLARE yesterday timestamptz := now() - interval '1 day';
+BEGIN
+    INSERT INTO ref.legal_entity (entity_id) VALUES (9506);
+    -- A backfill restored from another server, whose transaction id this server allocates again
+    -- (written here with its stamp as restored), covers nothing of this transaction.
+    ASSERT pg_temp.fails_with(ARRAY[
+        'SET session_replication_role = replica',
+        $q$INSERT INTO ref.backfill (reason, declared_by, recorded_at, recorded_xact, xact_started_at)
+           VALUES ('restored', 'another server', '2020-01-01 00:00Z', pg_current_xact_id(), '2020-01-01 00:00Z')$q$,
+        'SET session_replication_role = origin',
+        format($q$WITH r AS (INSERT INTO ref.resolution (resolution_id, subject_kind, subject, method, rule_name, rule_version, outcome, decided_at)
+                              VALUES (9504, 'entity', '{}', 'rule', 'r', '1', 'linked', %L) RETURNING resolution_id)
+                  INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r$q$, yesterday),
+        $q$INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9506, 'x', 9504)$q$], 'RD011');
+END $$;
+
+DO $$
+DECLARE d bigint;
+BEGIN
+    -- Left to the database, decided_at is the moment the decision is recorded: accepted.
+    WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome)
+               VALUES ('entity', '{}', 'rule', 'r', '1', 'linked') RETURNING resolution_id),
+         e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id) SELECT resolution_id, 1083 FROM r)
+    SELECT resolution_id INTO d FROM r;
+    ASSERT (SELECT decided_at = recorded_at AND decided_at > now() FROM ref.resolution WHERE resolution_id = d);
     INSERT INTO ref.entity_detail (entity_id, legal_name, resolution_id) VALUES (9500, 'x', d);
 END $$;
 
@@ -1248,16 +1305,132 @@ BEGIN
     ASSERT pg_temp.fails_with($q$DELETE FROM ref.notation_class WHERE notation = 'MONE' AND class = 'share_class'$q$, 'RD001');
 END $$;
 
+-- A check run early, alone, cannot pass on rows not written yet ------------------------------------
+-- (SET CONSTRAINTS <one check> IMMEDIATE runs that check before the rest of the transaction)
+
+DO $$
+DECLARE d bigint := pg_temp.decide('rule');
+BEGIN
+    INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (d, 31), (d, 52);
+    -- A link to 402 written before its series, its own check forced then, and the series written
+    -- after with a MIC, a currency and a notation that contradict the line.
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
+                   VALUES (9701, 201, 402, '[2016-11-07,)', %s)$q$, d),
+        'SET CONSTRAINTS ref.g90_check_series_link IMMEDIATE',
+        $q$INSERT INTO ref.series (series_id, feed, isin, mic, currency, notation)
+           VALUES (9701, 'test-feed-early', 'QZ4417020139', 'ZXAB', 'USD', 'PERC')$q$,
+        'SET CONSTRAINTS ALL IMMEDIATE'], '23503');
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
+DO $$
+DECLARE conv bigint := pg_temp.decide('rule', 'linked', 1068); clean bigint := pg_temp.decide('rule');
+        m bigint := pg_temp.decide('model'); gbp bigint := pg_temp.series('QZ8301145068', 'ZXBB', 'GBP', 'MONE', 'test-feed-basis');
+BEGIN
+    INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+    VALUES ('test-feed-basis', 'currency', 'GBP', 'GBX', '[2025-06-02,)', conv);
+    EXECUTE pg_temp.link(gbp, 204, 405, '[2025-06-02,)', clean);
+    -- A basis written after the link makes its decision derive from a model: refused, since a
+    -- link under a convention is a rule's. The same for the convention's own decision.
+    ASSERT pg_temp.fails_with(format('INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (%s, %s)', clean, m), 'RD005');
+    ASSERT pg_temp.fails_with(format('INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (%s, %s)', conv, m), 'RD005');
+END $$;
+
+DO $$
+DECLARE by_rule bigint := pg_temp.decide_at('2025-01-01 00:00Z', 1041);
+        by_model bigint := pg_temp.decide_at('2025-06-01 00:00Z', 1041, by_rule, 'model');
+BEGIN
+    -- A model's underlying believed from June, then the rule's other underlying, believed from
+    -- January until the model's decision, written after it: the model replaced what the rule
+    -- decided. Refused, as it is when the rule's row comes first.
+    INSERT INTO ref.instrument (instrument_id, class) VALUES (9710, 'option_series');
+    INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, resolution_id)
+    VALUES (9710, 'has_underlying', 204, by_model);
+    ASSERT pg_temp.fails_with(format($q$INSERT INTO ref.instrument_relationship (instrument_id, kind, related_id, known, resolution_id)
+                                       VALUES (9710, 'has_underlying', 201, '[2025-01-01 00:00Z,2025-06-01 00:00Z)', %s)$q$, by_rule), 'RD005');
+END $$;
+
+DO $$
+DECLARE isin text := (SELECT 'QZ000000972' || d FROM generate_series(0, 9) d WHERE ref.isin_is_valid('QZ000000972' || d));
+        early bigint := pg_temp.decide_at('2025-01-01 00:00Z', 1041); later bigint := pg_temp.decide_at('2025-02-01 00:00Z', 1041);
+        d bigint := pg_temp.decide_at('2025-06-01 00:00Z', 1041); s bigint;
+BEGIN
+    INSERT INTO ref.instrument (instrument_id, class) VALUES (9720, 'share_class');
+    s := pg_temp.series(isin, 'XOFF', 'EUR', 'MONE', 'test-feed-late');
+    INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (d, early);
+    -- The link relies on two assignments of the ISIN; its basis names one. The link's check is
+    -- forced while only that one is written; the other comes after. Refused when it does.
+    ASSERT pg_temp.fails_with(ARRAY['SET CONSTRAINTS ALL DEFERRED',
+        format($q$INSERT INTO ref.identifier (scheme, value, instrument_id, valid, resolution_id) VALUES ('isin', %L, 9720, '[2021-01-01,2022-01-01)', %s)$q$, isin, early),
+        format($q$INSERT INTO ref.series_link (series_id, instrument_id, valid, resolution_id) VALUES (%s, 9720, '[2021-01-01,)', %s)$q$, s, d),
+        'SET CONSTRAINTS ref.g90_check_series_link IMMEDIATE',
+        format($q$INSERT INTO ref.identifier (scheme, value, instrument_id, valid, resolution_id) VALUES ('isin', %L, 9720, '[2022-01-01,)', %s)$q$, isin, later),
+        'SET CONSTRAINTS ALL IMMEDIATE'], 'RD008');
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
+-- A row written and closed in one transaction is checked as it was left ------------------------------
+
+DO $$
+DECLARE v0 bigint := pg_temp.decide_at('2025-01-01 00:00Z', 1004); a bigint := pg_temp.decide_at('2025-02-01 00:00Z', 1004);
+        mv bigint := pg_temp.decide_at('2025-03-01 00:00Z', 1004, v0); tk bigint := pg_temp.decide_at('2025-03-01 00:00Z', 1004, a);
+BEGIN
+    -- A segment under ZXBA, a line with a ticker scoped ZXBA, then, in the same transaction, the
+    -- segment moved to ZXAA and the ticker ended at that moment: a valid history.
+    SET CONSTRAINTS ALL DEFERRED;
+    INSERT INTO ref.venue (venue_id, mic, mic_type) VALUES (395, 'ZXBF', 'SGMT');
+    INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id)
+    VALUES (395, 'SGMT', 303, 'Example Exchange B - Board F', '[2008-05-12,)', v0);
+    INSERT INTO ref.listing (listing_id, instrument_id, venue_id, quote_currency, resolution_id) VALUES (4951, 204, 395, 'EUR', v0);
+    INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (4951, '[2024-01-01,)', v0);
+    INSERT INTO ref.identifier (scheme, scope, value, listing_id, valid, resolution_id)
+    VALUES ('ticker', 'ZXBA', 'ZZCF', 4951, '[2024-01-01,)', a);
+    UPDATE ref.venue_detail SET known = tstzrange(lower(known), '2025-03-01 00:00Z') WHERE venue_id = 395;
+    INSERT INTO ref.venue_detail (venue_id, mic_type, operating_venue_id, name, valid, resolution_id) VALUES
+        (395, 'SGMT', 303, 'Example Exchange B - Board F', '[2008-05-12,2025-01-01)', mv),
+        (395, 'SGMT', 301, 'Example Exchange A - Board F', '[2025-01-01,)', mv);
+    UPDATE ref.identifier SET known = tstzrange(lower(known), '2025-03-01 00:00Z') WHERE listing_id = 4951;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    ASSERT (SELECT object_id FROM ref.identifier_holder('ticker', 'ZZCF', '2024-06-01', '2025-02-15 00:00Z', 'ZXBA')) = 4951;
+END $$;
+
+DO $$
+DECLARE conv bigint := pg_temp.decide_at('2025-08-01 00:00Z', 1068); l bigint := pg_temp.decide_at('2025-09-01 00:00Z', 1084);
+        w bigint := pg_temp.decide_at('2025-10-01 00:00Z', 1068, conv); u bigint := pg_temp.decide_at('2025-10-01 00:00Z', 1084, l);
+        gbp bigint := pg_temp.series('QZ8301145068', 'ZXBB', 'GBP', 'MONE', 'test-feed-closed');
+BEGIN
+    -- A convention and a link under it, then both withdrawn at one moment, all in one transaction.
+    SET CONSTRAINTS ALL DEFERRED;
+    INSERT INTO ref.feed_convention (feed, field, reported, means, valid, resolution_id)
+    VALUES ('test-feed-closed', 'currency', 'GBP', 'GBX', '[2025-06-02,)', conv);
+    EXECUTE pg_temp.link(gbp, 204, 405, '[2025-06-02,)', l);
+    UPDATE ref.feed_convention SET known = tstzrange(lower(known), '2025-10-01 00:00Z') WHERE resolution_id = conv;
+    UPDATE ref.series_link SET known = tstzrange(lower(known), '2025-10-01 00:00Z') WHERE series_id = gbp;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    ASSERT (SELECT listing_id FROM ref.series_as_of('2025-07-01', '2025-09-15 00:00Z') WHERE series_id = gbp) = 405;
+END $$;
+
 -- The writer role: what a loader does, and nothing that would switch a guard off -----------------
 
 DO $$
 BEGIN
     ASSERT (SELECT NOT rolsuper AND NOT rolcanlogin FROM pg_roles WHERE rolname = 'ref_writer');
     ASSERT ref.writer_role_unsafe() IS NULL;
-    -- A writer that owned a table could disable its triggers: the schema file would refuse it.
-    ALTER TABLE ref.backfill OWNER TO ref_writer;
-    ASSERT ref.writer_role_unsafe() = 'owns a table in ref', ref.writer_role_unsafe();
-    ALTER TABLE ref.backfill OWNER TO CURRENT_USER;
+    -- A writer that owned a function in ref could replace a trigger function: refused.
+    CREATE FUNCTION ref.scratch() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    ALTER FUNCTION ref.scratch() OWNER TO ref_writer;
+    ASSERT ref.writer_role_unsafe() = 'owns a function in ref', ref.writer_role_unsafe();
+    DROP FUNCTION ref.scratch();
+    -- A writer that belonged to a role allowed to set session_replication_role could switch to
+    -- it (SET ROLE) even without inheriting its privileges, turn the triggers off and switch
+    -- back: refused, as is membership of any role.
+    CREATE ROLE ref_test_replica NOLOGIN;
+    GRANT SET ON PARAMETER session_replication_role TO ref_test_replica;
+    GRANT ref_test_replica TO ref_writer WITH INHERIT FALSE, SET TRUE;
+    ASSERT ref.writer_role_unsafe() = 'belongs to role ref_test_replica', ref.writer_role_unsafe();
+    REVOKE ref_test_replica FROM ref_writer;
+    ASSERT ref.writer_role_unsafe() IS NULL;
 END $$;
 
 SET LOCAL ROLE ref_writer;

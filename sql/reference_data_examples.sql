@@ -44,8 +44,7 @@
 BEGIN;
 
 -- The story's decisions are dated when they were made, years before this file is loaded, so the
--- load is a declared backfill: without one, a belief may start no earlier than the transaction
--- that records it.
+-- load is a declared backfill: without one, a decision is dated when it is recorded.
 INSERT INTO ref.backfill (reason, declared_by)
 VALUES ('the worked examples: a story from 2023 on, loaded in one transaction', 'sql/reference_data_examples.sql');
 

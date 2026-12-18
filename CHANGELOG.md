@@ -7,14 +7,18 @@ no stable API: a minor version may change any public item, and the entry says ho
 ## [Unreleased]
 
 - Reference data (`sql/reference_data.sql`): foreign keys and the "one at a time" constraints are
-  checked at commit, so a transaction's rows may come in any order. A correction of a segment's
-  operating MIC or of a feed convention must re-decide, in the same transaction, the tickers,
-  trading-line ids and series links it moves (RD007, RD006, RD005); `notation_class` is
-  append-only. A fact's `known` may no longer start or end before the transaction that writes it
-  (RD011) unless that transaction declares a backfill (`ref.backfill`), which `ref.why` names.
-  Loaders write as members of the new role `ref_writer`, which cannot switch the guards off;
-  applying the file creates it (this needs `CREATEROLE` once) and refuses one that could.
-  Breaking for writers that dated decisions in the past: declare a backfill, or date them now.
+  checked at commit, so a transaction's rows may come in any order; a check forced to run alone
+  before its rows exist fails, and a row written later re-runs the checks it affects. A
+  correction of a segment's operating MIC or of a feed convention must re-decide, in the same
+  transaction, the tickers, trading-line ids and series links it moves (RD007, RD006, RD005);
+  `notation_class` is append-only. A decision is dated when it is recorded (leave `decided_at`
+  out), and its facts are written and closed in its transaction (RD011), unless that transaction
+  declares a backfill (`ref.backfill`), which `ref.why` names. Writes need READ COMMITTED
+  (SERIALIZABLE is now refused too, RD009). Loaders write as members of the new role
+  `ref_writer`, which cannot switch the guards off; applying the file creates it (this needs
+  `CREATEROLE` once) and refuses one that could, or that belongs to another role.
+  Breaking for writers that dated decisions, wrote facts on earlier decisions or used
+  SERIALIZABLE.
 
 - The optional `[s3]` section enables verified uploads of originals and corrections.
   Run `markets-migrate` before restarting the collector. Use `originals-check YYYY-MM-DD`

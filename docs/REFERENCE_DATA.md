@@ -114,19 +114,25 @@ Conventions used by every table:
   unbounded or excluded start is refused, and so is an included end. A closed range ends at the
   `decided_at` of a decision that supersedes the row's own: nothing stops being believed without
   a decision that says so.
-- No backdating: a fact's `known` starts, and a closing ends it, no earlier than the start of
-  the transaction that writes it (RD011), so what an as-of query answered about a past moment
-  does not change later. A transaction that rebuilds a past belief declares a backfill
-  ([`backfill`](#provenance)); its own decisions may then be dated earlier.
+- No backdating (RD011): a decision is dated when it is recorded (leave `decided_at` out and
+  the database sets it to `recorded_at`), and a fact is written, and closed, in the transaction
+  that records the decision dating it. So a belief starts and ends no earlier than its
+  recording, and what an as-of query answered about a past moment does not change later. A
+  transaction that rebuilds a past belief declares a backfill ([`backfill`](#provenance)); its
+  own decisions may then be dated earlier.
 - The guards below, the foreign keys and the "one at a time" constraints are checked when the
   transaction commits, on the rows as they then stand, whether they were written in several
   statements, in one multi-row insert or in a data-modifying CTE
   ([section 7](#7-the-resolution-record)). Rows may come in any order: a fact before its
   decision (it then gives `known`, which the database cannot yet take from the decision), a
-  corrected row before the closing of the row it replaces. `SET CONSTRAINTS ALL IMMEDIATE`
-  checks at the end of each statement instead. Primary and unique keys stay per statement.
-- Writers use READ COMMITTED (the default) or SERIALIZABLE. REPEATABLE READ is refused (RD009):
-  a check that waited for a concurrent writer would still read its old snapshot
+  corrected row before the closing of the row it replaces, a row written and closed. Each check
+  reads the row as the transaction left it. `SET CONSTRAINTS ALL IMMEDIATE` checks at the end of
+  each statement instead. A check run on its own before the rows it reads are written (`SET
+  CONSTRAINTS <name> IMMEDIATE`) fails rather than pass on nothing, and a row written after a
+  check that it affects re-runs that check. Primary and unique keys stay per statement.
+- Writers use READ COMMITTED (the default). REPEATABLE READ and SERIALIZABLE are refused
+  (RD009): a check that waited for a concurrent writer would still read its old snapshot, and
+  serializable conflict detection does not cover a writer beside one that is not serializable
   ([section 7](#7-the-resolution-record), "Concurrent writers").
 - `resolution_id` and `outcome`: the decision that justifies the row. `outcome` is always
   `linked`. The foreign key on `(resolution_id, outcome)` means a row can cite only a decision
@@ -160,16 +166,18 @@ retrieved_at)`: retrieving the same record later is a new row.
 [section 7](#7-the-resolution-record).
 
 **`backfill`**: a declared backfill, one row in the transaction that rebuilds a past belief (a
-first load of history, the worked examples). That transaction's decisions may be dated before it
-began, and the facts they write and close are known from those dates. Facts citing a decision
-of another transaction never are. `ref.why` names the backfill of each decision it covers.
-Append-only; one per transaction.
+first load of history, the worked examples). That transaction's decisions may be dated before
+they were recorded, and the facts they write and close are known from those dates. Facts citing
+a decision of another transaction never are. `ref.why` names the backfill of each decision it
+covers. A transaction is told by its id and its start, so a backfill restored from another
+server, whose ids this one may allocate again, covers nothing here. Append-only; one per
+transaction.
 
 | Column | Type | Null | Meaning |
 |---|---|---|---|
 | `reason` | text | no | why the past is rebuilt |
 | `declared_by` | text | no | who or what declared it: a loader, a file |
-| `recorded_at`, `recorded_xact` | timestamptz, xid8 | no | set by the database: when, and in which transaction |
+| `recorded_at`, `recorded_xact`, `xact_started_at` | timestamptz, xid8, timestamptz | no | set by the database: when, and in which transaction (its id and its start) |
 
 ### Legal entities
 
@@ -454,7 +462,7 @@ Four times, kept apart:
 | effective | `valid` on every fact | when it was true in the world: a listing's first and last trading day, a name's effective date |
 | observed | `source_record.retrieved_at` | when a source told us |
 | decided | `resolution.decided_at` | when the link was decided |
-| recorded | `known` on every fact | when this database started, and stopped, believing it; its start is the decision's `decided_at`, never before the transaction that wrote it outside a [backfill](#provenance) |
+| recorded | `known` on every fact | when this database started, and stopped, believing it; its start is the decision's `decided_at`, which is the decision's recording outside a [backfill](#provenance) |
 
 Identifier assignments and relationships carry their source record and retrieval date through
 their decision: fact → `resolution_id` → `resolution_evidence` → `source_record`.
@@ -481,8 +489,8 @@ WHERE valid @> date '2024-06-01' AND known @> timestamptz '2024-01-01';
    closing it at any other moment, is refused;
 3. insert the corrected rows citing the new resolution; their `known` starts at `t`.
 
-The steps may come in any order: everything is checked at commit. `t` is no earlier than the
-transaction's start (outside a backfill), so a correction changes the belief from now on and
+The steps may come in any order: everything is checked at commit. `t` is the moment the new
+decision was recorded (outside a backfill), so a correction changes the belief from then on and
 never what an earlier as-of query answered.
 
 The old rows, and the decision that wrote them, stay. A correction re-decides, in the same
@@ -545,8 +553,8 @@ LEI row.
 | `confidence` | yes | 0 to 1, where the method gives one |
 | `reason` | yes | why, in words |
 | `supersedes` | yes | the earlier decision whose facts this one replaces or settles |
-| `decided_at` | no | when; never after it was recorded, and later than what it supersedes |
-| `recorded_at`, `recorded_xact` | no | set by the database: when, and in which transaction, the decision was written |
+| `decided_at` | no | when; later than what it supersedes. Left out, the database sets it to `recorded_at`, the only value it may have outside a declared backfill |
+| `recorded_at`, `recorded_xact`, `xact_started_at` | no (`xact_started_at`: null on decisions recorded before it was added) | set by the database: when, and in which transaction (its id and its start), the decision was written |
 
 **Evidence** (`resolution_evidence`): the source records used, each with its source and
 retrieval date, and a role: `input` (what was resolved), `support` (what backed it), `conflict`
@@ -566,13 +574,18 @@ it derives from beside it in `why`. A rule fed by a model is never reported as a
 The rules every resolver follows. The database enforces each one marked *(enforced)*; the
 error codes are listed at the top of `sql/reference_data.sql`. Two triggers run before an
 insert, and only set values: a decision's or a backfill's `recorded_at` (the clock time it was
-written, so a decision made during a long transaction is not later than its recording) and
-`recorded_xact`, and a fact's `known` when it is left out. Every check is a constraint trigger,
+written), `recorded_xact` and `xact_started_at`, a decision's `decided_at` when it is left out,
+and a fact's `known` when it is left out. Every check is a constraint trigger,
 `DEFERRABLE INITIALLY DEFERRED`, and so is every foreign key and "one at a time" constraint: it
 runs at commit, or at the end of each statement under `SET CONSTRAINTS ALL IMMEDIATE`, on the
 rows as they then stand. A forward reference, a cycle in `supersedes`, or a decision written in
 the same statement as the rows that cite it, or after them, is judged on the final state, not on
-what a row could see when it was inserted.
+what a row could see when it was inserted. A check holds whenever it runs: one forced to run on
+its own (`SET CONSTRAINTS <name> IMMEDIATE`) before a row it reads exists fails (SQLSTATE
+23503), and every row that could still change a passed check's answer re-runs it from its own
+side: a basis that makes a decision derive from a model re-checks what that decision wrote, an
+ISIN assignment, a listing period or a convention re-checks the links that rely on it, and a
+relationship re-checks the others of its instrument.
 
 1. **History is append-only** *(enforced)*. A decision, its evidence, its alternatives, its raw
    model output and the source records it cites are never updated or deleted, and nothing is
@@ -614,13 +627,14 @@ what a row could see when it was inserted.
    ([test 6](../sql/tests/reference_data_test.sql)).
 9. **A manual override** is a `manual` decision that supersedes the one it overrides, with its
    own evidence.
-10. **The past is not rewritten unseen** *(enforced)*. A fact's `known` starts, and a closing
-    ends it, no earlier than the start of the transaction that writes it (RD011). A reader who
-    asked what was believed at a moment gets the same answer later. Rebuilding a past belief
-    (a first load of history) needs a declared backfill, a `backfill` row in the same
-    transaction; it covers only the decisions that transaction records, and `ref.why` names it.
-    What remains is the writing transaction itself: a reader asking, while it is open, about a
-    moment after it began sees its rows only once it commits.
+10. **The past is not rewritten unseen** *(enforced)*. A decision is dated when it is recorded,
+    and a fact is written and closed in the transaction that records the decision dating it
+    (RD011), so a belief starts and ends at its recording. A reader who asked what was believed
+    at a moment gets the same answer later. Rebuilding a past belief (a first load of history)
+    needs a declared backfill, a `backfill` row in the same transaction; it covers only the
+    decisions that transaction records, and `ref.why` names it. What remains is the time from a
+    decision's recording to its commit: a reader asking, meanwhile, about a moment after the
+    recording sees the rows only once they are committed.
 
 **The writer role.** The guards are triggers, and the owner of a table or of a function in
 `ref`, or a superuser, can switch them off: disable a trigger, replace a trigger function, or
@@ -639,8 +653,9 @@ vocabularies (classes, notations, terms, roles, identifier schemes: the schema's
 those, as in [section 11](#adding-a-family)), create anything in `ref`, or alter what is there.
 Applying `sql/reference_data.sql` creates the role when it is missing (which needs `CREATEROLE`),
 resets its privileges to exactly these, and refuses to finish when the role is a superuser, may
-set `session_replication_role`, or owns (itself or through a role it belongs to) the schema, a
-table or a function in it (`ref.writer_role_unsafe`). The owner applies the schema and extends
+set `session_replication_role`, belongs to any other role (whose privileges it could inherit, or
+switch to with `SET ROLE` and back), or owns the schema, a table or a function in it
+(`ref.writer_role_unsafe`). The login roles of loaders should, likewise, belong to nothing else. The owner applies the schema and extends
 the vocabularies; nothing else needs it.
 
 **Concurrent writers.** The checks over one listing's links and periods, and over one ISIN's
@@ -652,9 +667,10 @@ apply them lock that convention. The terms
 check (RD010) reads an instrument's class, which never changes, and a `terms_class` row, which
 is never withdrawn, so it needs no lock. A second writer's check waits until the first transaction ends, then reads what it
 committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a new
-link to it cannot both pass against each other's old state. Under SERIALIZABLE, PostgreSQL's
-own conflict detection applies as well. REPEATABLE READ is refused, because after the wait it
-would still read the snapshot from before it. The Python suite tests this with two connections,
+link to it cannot both pass against each other's old state. REPEATABLE READ and SERIALIZABLE are
+refused, because after the wait they would still read the snapshot from before it; serializable
+conflict detection would not make up for that, since it covers only writers that are all
+serializable. The Python suite tests this with two connections,
 for a listing correction and for a venue correction.
 
 To see why two records are joined: take the fact row's `resolution_id` and call
@@ -1011,12 +1027,11 @@ answer is still given and that only the warrant's rows were added.
 - **Settled:** foreign keys and the "one at a time" constraints are `DEFERRABLE INITIALLY
   DEFERRED`, so the rows of a transaction may be written in any order. Primary and unique keys
   stay immediate, because foreign keys reference them.
-- **Settled:** a belief starts and ends no earlier than the transaction that records it, outside
-  a declared backfill (RD011). The bound is the transaction's start, not the decision's
-  `recorded_at`: `decided_at` is never later than `recorded_at`, so requiring `known` to start
-  at or after `recorded_at` would force `decided_at` to equal a clock reading taken by the
-  insert itself, which a writer cannot supply. Either bound leaves the same window, the writing
-  transaction's own duration.
+- **Settled:** a belief starts and ends no earlier than its recording, outside a declared
+  backfill (RD011). `decided_at` is never later than `recorded_at`, so the database sets one to
+  the other: a writer leaves `decided_at` out, and a decision dated otherwise needs a backfill.
+  Facts are written and closed in the transaction that records the decision dating them. What
+  remains is the time from a decision's recording to its commit.
 - **Open:** a backfill covers one transaction. A history too large for one would need several,
   or a backfill that spans transactions and is closed when done; and it says nothing of how far
   back its decisions may be dated. Is a bound needed?

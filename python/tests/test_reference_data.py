@@ -19,11 +19,12 @@ from markets_core import migrate
 URL = os.environ.get("MARKETS_TEST_DATABASE_URL", "")
 pytestmark = pytest.mark.skipif(not URL, reason="MARKETS_TEST_DATABASE_URL is not set")
 
-# A decision made now with one source record as evidence and the given basis, in one statement.
+# A decision made now (decided_at left to the database: the moment it is recorded) with one source
+# record as evidence and the given basis, in one statement.
 DECIDE = """
     WITH r AS (INSERT INTO ref.resolution (subject_kind, subject, method, rule_name, rule_version, outcome,
-                                           supersedes, decided_at)
-               VALUES ('series', '{}', 'rule', 'test-rule', '1', 'linked', %(supersedes)s, clock_timestamp())
+                                           supersedes)
+               VALUES ('series', '{}', 'rule', 'test-rule', '1', 'linked', %(supersedes)s)
                RETURNING resolution_id, decided_at),
          e AS (INSERT INTO ref.resolution_evidence (resolution_id, source_record_id)
                SELECT resolution_id, %(evidence)s FROM r),
@@ -250,11 +251,19 @@ def test_a_venue_correction_waits_for_a_concurrent_ticker_and_then_refuses_it(lo
         b.close()
 
 
-def test_writes_under_repeatable_read_are_refused(loaded):
+@pytest.mark.parametrize(
+    "level",
+    [psycopg.IsolationLevel.REPEATABLE_READ, psycopg.IsolationLevel.SERIALIZABLE],
+    ids=["repeatable-read", "serializable"],
+)
+def test_writes_outside_read_committed_are_refused(loaded, level):
+    """A check that waits for a concurrent writer's lock must then read what it committed, which
+    only READ COMMITTED's per-statement snapshot does. A SERIALIZABLE writer beside a READ
+    COMMITTED one is not protected by serializable conflict detection either, so both are refused."""
     with connect() as conn:
-        conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        conn.isolation_level = level
         conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
         with pytest.raises(psycopg.Error) as refused:
-            new_link(conn, "repeatable-read")
+            new_link(conn, f"isolation-{level.name.lower()}")
         assert refused.value.sqlstate == "RD009"
         conn.rollback()
