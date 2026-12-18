@@ -2,34 +2,38 @@ import { useId, useMemo, useState } from "react";
 import { Area, AreaChart, CartesianGrid, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 import { epoch } from "../lib/format";
-import { gapAreas, hhmm, missingAt, shownIndex, windowEnd, type GapSpan } from "../lib/view";
+import { everyMinute, gapAreas, hhmm, missingAt, shownIndex, windowEnd, type GapSpan } from "../lib/view";
 
 /**
  * One measure over the day: trades or quote updates per minute, in the theme's chart colour.
  * Dragging across it picks a window of the day. Minutes with no file (`gaps`) are hatched, so a
- * zero there reads as "not known", not as "nothing happened".
+ * zero there reads as "not known", not as "nothing happened". `span` is the part of the window
+ * inside the feed's session: the chart covers it even where no point falls, so gaps at its edges,
+ * or a window that is all gap, show.
  */
 export function ActivityChart({
   title,
   points,
   gaps = [],
+  span = null,
   onPick,
 }: {
   title: string;
   points: { t: string; n: number }[];
   gaps?: GapSpan[];
+  span?: GapSpan | null;
   onPick: (start: string, end: string) => void;
 }) {
   const id = useId().replace(/[^a-zA-Z0-9]/g, "");
   const gradient = `fill-${id}`;
   const hatch = `hatch-${id}`;
-  const data = useMemo(() => points.map((p) => ({ t: epoch(p.t), v: Number(p.n) })), [points]);
+  const data = useMemo(() => everyMinute(points.map((p) => ({ t: epoch(p.t), v: Number(p.n) })), span), [points, span]);
   const [active, setActive] = useState<number | null>(null);
   const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
-  // New points (another window, day or feed) invalidate indices into the old ones.
-  const [seen, setSeen] = useState(points);
-  if (seen !== points) {
-    setSeen(points);
+  // New data (another window, day, feed or session) invalidates indices into the old.
+  const [seen, setSeen] = useState(data);
+  if (seen !== data) {
+    setSeen(data);
     setActive(null);
     setDrag(null);
   }
@@ -65,7 +69,9 @@ export function ActivityChart({
           )}
         </span>
         <span className="font-mono text-xs tabular-nums text-ink">
-          {missingAt(gaps, shown.t) ? <span className="text-muted">no file</span> : shown.v.toLocaleString("en-GB")}{" "}
+          {/* A count is kept even with no file: trades may be published in the minute after their file's. */}
+          {shown.v.toLocaleString("en-GB")}
+          {missingAt(gaps, shown.t) && <span className="text-muted"> · no file</span>}{" "}
           <span className="text-faint">{hhmm(shown.t)} UTC</span>
         </span>
       </div>

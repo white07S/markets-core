@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { coverageNote, endAfter, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, shownIndex, windowEnd } from "./view";
+import { coverageNote, endAfter, everyMinute, gapAreas, gapSpans, lastMinuteOf, missingAt, outcome, pageCount, sameView, sessionSpan, shownIndex, windowEnd } from "./view";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -119,5 +119,28 @@ describe("coverageNote", () => {
   it("says so when nothing is missing, and nothing for a day without files", () => {
     expect(coverageNote({ expected: 600, empty: 2, missing: 0 })).toBe("no minutes missing · 2 minutes empty");
     expect(coverageNote({ expected: 0, empty: 0, missing: 0 })).toBe("");
+  });
+});
+
+describe("sessionSpan", () => {
+  const session = { first: "08:00:00", last: "16:30:00" };
+  it("is the session for the whole day, and the window cut to it otherwise", () => {
+    expect(sessionSpan("2026-01-05", "", "", session)).toEqual({ from: at("2026-01-05T08:00:00Z"), to: at("2026-01-05T16:30:00Z") });
+    expect(sessionSpan("2026-01-05", "07:00", "09:00", session)).toEqual({ from: at("2026-01-05T08:00:00Z"), to: at("2026-01-05T08:59:00Z") });
+    expect(sessionSpan("2026-01-05", "16:00", "24:00", session)).toEqual({ from: at("2026-01-05T16:00:00Z"), to: at("2026-01-05T16:30:00Z") });
+  });
+  it("is nothing outside the session or without one", () => {
+    expect(sessionSpan("2026-01-05", "17:00", "18:00", session)).toBeNull();
+    expect(sessionSpan("2026-01-05", "", "", { first: null, last: null })).toBeNull();
+  });
+});
+
+describe("everyMinute", () => {
+  const p = (hhmm: string, v: number) => ({ t: at(`2026-01-05T${hhmm}:00Z`), v });
+  it("covers the span where no point falls, and keeps points outside it", () => {
+    const span = { from: p("10:00", 0).t, to: p("10:02", 0).t };
+    expect(everyMinute([p("10:01", 4), p("10:03", 2)], span)).toEqual([p("10:00", 0), p("10:01", 4), p("10:02", 0), p("10:03", 2)]);
+    expect(everyMinute([], span)).toEqual([p("10:00", 0), p("10:01", 0), p("10:02", 0)]);
+    expect(everyMinute([], null)).toEqual([]);
   });
 });
