@@ -1,0 +1,10 @@
+# What the image build never needs: build output, local state, the Rust workspace, git.
+**/node_modules
+**/dist
+**/.venv
+**/__pycache__
+**/target
+**/originals
+**/markets.toml
+.git
+rust

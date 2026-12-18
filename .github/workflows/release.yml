@@ -1,0 +1,66 @@
+# A release: on a tag v*, the checks every pull request passes (ci, leaks) run again on the
+# tagged commit; then the image is built and pushed to the GitHub Container Registry as
+# ghcr.io/<owner>/markets-core:<tag>, and the GitHub release for the tag names the image and
+# its digest. Pull by digest to get exactly the image that was published.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  leaks:
+    uses: ./.github/workflows/leaks.yml
+    secrets:
+      DENY_LIST: ${{ secrets.DENY_LIST }}
+
+  image:
+    needs: [ci, leaks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # the release
+      packages: write # the image
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to ghcr.io
+        run: echo "$GH_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Build and push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/markets-core"   # registry names are lower case
+          docker buildx build --push --build-arg "VERSION=$TAG" --tag "$image:$TAG" .
+          # The digest as the registry has it: the one `docker pull image@digest` asks for.
+          digest=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" == sha256:* ]] || { echo "::error::the registry gave no digest for $image:$TAG"; exit 1; }
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: The release notes name the image and its digest
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "## Container image"
+            echo
+            echo '```sh'
+            echo "docker pull $IMAGE:$TAG"
+            echo "docker pull $IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo "Digest: \`$DIGEST\`. What changed: [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)."
+          } > "$notes"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # A release written by hand before the tag was pushed: keep its text, add the image.
+            { gh release view "$TAG" --json body --jq .body; echo; cat "$notes"; } > "$notes.all"
+            gh release edit "$TAG" --notes-file "$notes.all"
+          else
+            gh release create "$TAG" --title "$TAG" --verify-tag --notes-file "$notes"
+          fi
+          cat "$notes" >> "$GITHUB_STEP_SUMMARY"

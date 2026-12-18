@@ -1,0 +1,8 @@
+# Added by the smoke test's slow-first-start run: a database whose first initialisation takes
+# longer than its healthcheck's start period. PostgreSQL's image runs its init scripts against
+# a temporary server that listens on the Unix socket only; `db` must not be healthy until the
+# real server takes TCP connections, or `migrate` starts too early and fails.
+services:
+  db:
+    volumes:
+      - ./ci/smoke/slow-db-init.sql:/docker-entrypoint-initdb.d/zz-slow.sql:ro

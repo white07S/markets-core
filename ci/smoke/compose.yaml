@@ -1,0 +1,13 @@
+# Added to compose.yaml by the smoke test: a stand-in for the DMD site, serving the made-up files
+# in ci/smoke/feed (feed_server.py), from the image under test. Paths are taken from the
+# repository's root, where compose.yaml is.
+services:
+  feed:
+    image: ${MARKETS_IMAGE:-markets-core:local}
+    command: ["python", "/smoke/feed_server.py", "8080"]
+    volumes:
+      - ./ci/smoke:/smoke:ro
+  collector:
+    depends_on:
+      feed:
+        condition: service_started
