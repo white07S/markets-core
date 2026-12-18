@@ -1,24 +1,103 @@
 # market-core
 
 The domain of markets-core: the types every other crate shares. It has no I/O, no database
-client, no runtime and reads no clock; time is always an argument.
-
-## What it will hold
-
-- **Identities**: `InstrumentId`, `ListingId`, `SeriesId`, `FeedId`, `FileVersionId`,
-  `BatchId`, and the source row reference (file version, line).
-- **Clocks**: `UtcNanos` (integer nanoseconds since the Unix epoch) with an explicit floor to
-  microseconds; the event, publication, distribution, received and available times of §3 of the
-  design.
-- **Numbers**: exact `Price` and `Quantity` with a declared scale and unit, price notation
-  (monetary, percentage, yield, basis points), checked arithmetic, and the missing-price reasons.
-- **Events**: `QuoteEvent` (bid and offer, a side may be absent) and `TradeReport` (execution
-  and publication times, venues, identifiers, flags), with the deterministic ordering key.
-- **Ports** other crates implement: an identifier resolver, a clock.
+client, no runtime and reads no clock; time is always an argument. Its only dependency is
+`proptest`, for tests.
 
 ## Rules
 
-- No `f32` or `f64` for a price, quantity or amount.
-- Every constructor validates and returns an error naming the field; nothing is rounded or
-  clamped silently.
+- No `f32` or `f64` for a price, quantity or amount; numbers are exact [`Decimal`]s.
+- Every constructor with a rule validates and returns a typed error naming what is wrong;
+  nothing is rounded, trimmed, padded, case-folded or clamped silently.
+- A value is kept as the source reported it: no conversion between notations, between major and
+  minor currency units, or from a quantity to a nominal.
 - No dependency on any other crate of this workspace.
+
+## Identities
+
+| Type | What it is |
+|---|---|
+| `EntityId`, `InstrumentId`, `ListingId`, `SeriesId`, `FileVersionId`, `BatchId` | Internal ids: positive `i64`, assigned by the system, never reused. Distinct types, so one cannot be passed for another. `new` refuses zero and negatives (`IdError::NotPositive`). |
+| `FeedId` | A feed's short name: lower-case letters, digits and inner hyphens, starting with a letter, at most 64 bytes (`MAX_FEED_ID_LEN`). |
+| `Isin` | ISO 6166, check digit verified. |
+| `Upi` | ISO 4914 Unique Product Identifier: twelve upper-case letters or digits (check character not verified). |
+| `IdScheme`, `InstrumentCode` | The identifier a row gives for its instrument, with its scheme (ISIN or UPI). |
+| `Mic` | ISO 10383 market identifier code: four upper-case letters or digits. |
+| `Currency` | A three-letter code as reported, minor units included (`GBX`). |
+| `FlagCode` | A MiFID II post-trade flag as reported (`CANC`, `LRGS`). |
+| `TransactionId`, `VenueBookId`, `SourceVenue`, `FileName` | A feed's own text identifiers: printable ASCII, not blank, no space at either end, at most 128 bytes (`MAX_TEXT_ID_LEN`). |
+| `CodeError`, `IdError` | Why a code or an id was refused. |
+
+## Source identity
+
+| Type | What it is |
+|---|---|
+| `FileVersion` | One version of a published file: id, feed, logical name, SHA-256 of the bytes, received time and available time. A changed file is a new version. |
+| `Sha256` | A digest; read from and printed as 64 lower-case hexadecimal digits. |
+| `LineNumber` | A line of a file, from 1. |
+| `SourceRow` | (file version, line): where an event came from. |
+| `SourceSequence` | A source's own sequence number, where a feed has one. |
+| `SourceError` | Why a line number or a digest was refused. |
+
+## Clocks
+
+All instants are `UtcNanos`: integer nanoseconds since 1970 in UTC (`i64`, about 1677 to 2262).
+`floor_to_micros` gives the microsecond form for partitioning, rounded towards the past.
+
+| Type | Meaning |
+|---|---|
+| `EventTime` | When the trade executed, or when the quote changed. |
+| `PublishedAt` | When the venue or approved publication arrangement published the report. Absent when the row has none; never filled in. |
+| `DistributedAt` | When the source distributed the row. |
+| `ReceivedAt` | When this system first held the file's bytes. |
+| `AvailableAt` | The earliest time a strategy could have used the row, with its `Availability`. |
+| `Availability` | `Observed` (the first catalogue response listing the file, an upper bound on the listing) or `Estimated(EstimateRule)`. |
+| `EstimateRule` | A named, versioned estimate: `DmdMinutePlusDelayV1` is `dmd-minute-plus-delay` v1. |
+| `DmdMinute` | A minute file of a delayed feed: `estimate()` is the end of the minute plus the feed's delay; `classify(listed)` places an observed listing as `ListingTiming::BeforeDelay`, `Expected` or `AfterEstimate` (the last two are alerts). |
+| `TimeError` | Out of range, or not the start of a minute. |
+
+A minute with no file is unknown, not empty; that is for coverage, not for these types.
+
+## Numbers
+
+| Type | What it is |
+|---|---|
+| `Decimal` | `mantissa × 10^-scale` with at most 28 significant digits and 28 after the point (`MAX_DIGITS`, `MAX_SCALE`): enough for every field the feeds carry (at most 17 significant digits). `parse` reads a plain decimal only (no exponent, sign `+`, spaces or separators). `checked_add`, `checked_sub`, `checked_mul` return the exact result or a `DecimalError`; nothing rounds. The scale is kept for printing; comparison, equality and hashing are by value. |
+| `Notation` | `MONE`, `PERC`, `YIEL`, `BAPO`. A blank notation is `None` on the price, never a notation. |
+| `PriceUnit` | `Currency(code)` as reported; `BookUnit`, the order book's own quote unit, which pre-trade rows do not carry and which comes from the listing once the series is resolved; or `NotReported` when the currency field is blank. |
+| `Price` | Value, optional notation, unit. Any sign. |
+| `Quantity` | Units as reported, never negative. |
+| `Notional` | A notional as reported, with its currency or `None`; its meaning varies between rows, so it is never used to derive a price or quantity. |
+| `MissingPriceReason`, `TradePrice` | A trade's price, or why it has none (`PNDG` pending, `NOAP` not applicable). |
+| `PriceError` | A negative quantity, or an unknown code. |
+
+Why not a decimal crate: `rust_decimal` rounds a sum or product that needs more than its
+precision and returns it as a success. This type is about 300 lines over `i128` and either gives
+the exact result or an error, which property tests check against an integer model.
+
+## Series keys
+
+The series key is declared per feed (`SeriesKeyRule`), and the price notation is not part of it:
+it travels on every event.
+
+| Type | What it is |
+|---|---|
+| `SeriesKeyRule` | `VenueBook`: the venue's order-book id scoped by the source venue, for feeds that give one (ISIN, currency and MIC are then attributes to check against reference data). `InstrumentMicCurrency`: identifier scheme and value, MIC and currency, for feeds that do not. |
+| `KeyFields` | A row's candidate key fields as delivered; `""` for a field the feed lacks. |
+| `SeriesKey` | The key built by `SeriesKeyRule::key`. A store assigns a `SeriesId` to each new key. |
+| `KeyPart`, `SeriesKeyError` | A blank (empty or white-space-only) or invalid key field. A blank never becomes a key part: the row gets no series. |
+
+## Events
+
+| Type | What it is |
+|---|---|
+| `QuoteEvent` | A change of a book's best bid and offer: source row, series key, optional instrument identifier, distribution time, optional sequence, and each side as an optional `BookLevel` (price and size). An absent side is `None`, never a zero. |
+| `TradeEvent` | A published trade report, built by `TradeEvent::new(TradeFields)`: source row, series key, instrument identifier, `Lifecycle`, execution, publication and distribution times, sequence, `TradePrice`, quantity, notional, MIC of execution, transaction id and `TradeFlags`. It refuses a report with neither a publication nor an execution time, and a correction without a transaction id (`EventError`). |
+| `Lifecycle` | `New`, `Cancel` (`CANC`), `Amend` (`AMND`), `Supplement` (deferred full details of a report first published with details omitted). Which earlier report a correction applies to is decided by the engine's lifecycle rule, not here. |
+| `TradeFlags` | The flags as a set, deferral flags included. |
+| `OrderingKey` | The deterministic order: original timestamp (quotes: distribution time; trades: publication time, else execution time), then the source sequence (absent first), then file version and line. No two events of a stream tie. |
+
+## Not here
+
+The identifier resolver (a port with recorded decisions) and parsing a feed's text into these
+types belong to other crates; a clock adapter belongs to whichever binary reads the time.

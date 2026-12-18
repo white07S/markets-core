@@ -1,4 +1,35 @@
-//! Identities, clocks, exact prices and quantities, units, and quote and trade events, with no I/O.
+//! The domain of markets-core: identities, clocks, exact prices and quantities with their units,
+//! series keys, and quote and trade events.
 //!
-//! No public API yet: the contract this crate will implement is in its README and in
+//! This crate has no I/O, no database client, no runtime, and reads no clock: every time is an
+//! argument. Every constructor that has a rule validates and returns a typed error; nothing is
+//! rounded, trimmed or clamped silently. The contract is in the crate's README and in
 //! `docs/DESIGN.md` at the root of the repository.
+
+mod codes;
+mod decimal;
+mod event;
+mod ids;
+mod price;
+mod series;
+mod source;
+mod time;
+
+pub use codes::{
+    CodeError, Currency, FileName, FlagCode, IdScheme, InstrumentCode, Isin, MAX_TEXT_ID_LEN, Mic,
+    SourceVenue, TransactionId, Upi, VenueBookId,
+};
+pub use decimal::{Decimal, DecimalError, MAX_DIGITS, MAX_SCALE};
+pub use event::{
+    BookLevel, EventError, Lifecycle, OrderingKey, QuoteEvent, TradeEvent, TradeFields, TradeFlags,
+};
+pub use ids::{
+    BatchId, EntityId, FeedId, FileVersionId, IdError, InstrumentId, ListingId, MAX_FEED_ID_LEN, SeriesId,
+};
+pub use price::{MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, Quantity, TradePrice};
+pub use series::{KeyFields, KeyPart, SeriesKey, SeriesKeyError, SeriesKeyRule};
+pub use source::{FileVersion, LineNumber, Sha256, SourceError, SourceRow, SourceSequence};
+pub use time::{
+    Availability, AvailableAt, DistributedAt, DmdMinute, EstimateRule, EventTime, ListingTiming, PublishedAt,
+    ReceivedAt, TimeError, UtcNanos,
+};

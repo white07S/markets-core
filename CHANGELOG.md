@@ -10,6 +10,17 @@ no stable API: a minor version may change any public item, and the entry says ho
   Run `markets-migrate` before restarting the collector. Use `originals-check YYYY-MM-DD`
   to compare local files, database records and bucket objects.
 
+- `market-core` gains its domain types: internal ids (`InstrumentId`, `ListingId`, `SeriesId`,
+  `FileVersionId`, `BatchId`, `EntityId`, `FeedId`) and validated codes (`Isin` with its check
+  digit, `Upi`, `Mic`, `Currency`, MiFID flags, transaction and book ids); UTC nanosecond clocks
+  for event, publication, distribution, receipt and availability, the last with its method
+  (observed, or estimated by `dmd-minute-plus-delay` v1); an exact 28-digit `Decimal` that never
+  rounds; prices with notation and unit, quantities and notionals as reported; series keys
+  declared per feed (venue book, or identifier, MIC and currency), never built from a blank
+  field; and `QuoteEvent` and `TradeEvent` with their source row, lifecycle (new, cancel, amend,
+  supplement) and deterministic ordering key. The series key no longer includes the price
+  notation; `docs/DESIGN.md` section 3 describes the change.
+
 ## [0.1.0] - 2026-12-18
 
 - Docker Compose: `cp examples/compose.toml markets.toml && docker compose up` runs TimescaleDB,
