@@ -330,6 +330,76 @@ def test_a_link_checked_early_waits_for_a_concurrent_assignment_and_names_it(loa
         b.close()
 
 
+def link_two_lines(conn: psycopg.Connection, feed: str, order: list[int]) -> None:
+    """Links a new series of `feed` to listing 401 (201's EUR line on ZXAB) and another to 405
+    (204's GBX line on ZXBB), in the given order, each with its own decision."""
+    lines = {
+        401: ("QZ4417020139", "ZXAB", "EUR", 201, "[2012-06-18,)", 1081, [31, 51]),
+        405: ("QZ8301145068", "ZXBB", "GBX", 204, "[2025-06-02,)", 1084, [35, 56]),
+    }
+    for listing in order:
+        isin, mic, currency, instrument, valid, evidence, basis = lines[listing]
+        sid = conn.execute(
+            "INSERT INTO ref.series (feed, isin, mic, currency, notation)"
+            " VALUES (%s, %s, %s, %s, 'MONE') RETURNING series_id",
+            [feed, isin, mic, currency],
+        ).fetchone()[0]
+        rid, _ = decide(conn, evidence, basis)
+        conn.execute(
+            "INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            [sid, instrument, listing, valid, rid],
+        )
+
+
+def test_writers_checked_at_commit_take_their_locks_in_one_order(loaded):
+    """A links a series to listing 401, then one to 405; B does the same in the opposite order;
+    both are checked at commit. H, a correction of 401 held open, makes A wait while it holds
+    what it locked before 401. Checks that locked as they met each row would leave A holding
+    401's ISIN and waiting for 405's, and B holding 405's and waiting for 401's: a deadlock, and
+    one of them refused. The commit check locks everything it will read in one order, so B
+    waits for A, and both commit."""
+    h, a, b = connect(), connect(), connect()
+    outcomes: dict = {}
+
+    def commit(name: str, conn: psycopg.Connection) -> None:
+        try:
+            conn.commit()  # the deferred checks run here
+            outcomes[name] = "committed"
+        except psycopg.Error as e:
+            outcomes[name] = e.sqlstate
+            conn.rollback()
+
+    try:
+        h.execute("SET CONSTRAINTS ALL IMMEDIATE")  # H's checks, and its locks, at each statement
+        d, t = decide(h, 1061, [], supersedes=51)
+        h.execute(  # one statement, so the check at its end sees the period closed and re-decided
+            "WITH c AS (UPDATE ref.listing_period SET known = tstzrange(lower(known), %s)"
+            "           WHERE listing_id = 401 AND upper_inf(known))"
+            " INSERT INTO ref.listing_period (listing_id, valid, resolution_id) VALUES (401, '[2012-06-18,)', %s)",
+            [t, d],
+        )
+        link_two_lines(a, "lock-order-a", [401, 405])
+        link_two_lines(b, "lock-order-b", [405, 401])
+        writers = [
+            threading.Thread(target=commit, args=("a", a)),
+            threading.Thread(target=commit, args=("b", b)),
+        ]
+        for w in writers:
+            w.start()
+            time.sleep(1)
+            assert w.is_alive(), f"a writer did not wait: {outcomes}"
+        h.rollback()
+        for w in writers:
+            w.join(timeout=30)
+            assert not w.is_alive()
+        assert outcomes == {"a": "committed", "b": "committed"}, outcomes
+    finally:
+        h.close()
+        a.close()
+        b.close()
+
+
 def test_rows_come_in_any_order_after_their_decision(loaded):
     """Outside a backfill, in one transaction checked at commit: a fact before its anchor, a
     corrected row before the closing of the row it replaces, the evidence after the facts. A fact
