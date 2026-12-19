@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 6 AND min(version) = 2 AND max(version) = 7 FROM ingestion.schema_version",
+        "SELECT count(*) = 7 AND min(version) = 2 AND max(version) = 8 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -74,6 +74,7 @@ fn timescaledb_migrations() -> Result {
     )?;
     tx.rollback()?;
     upgrade_from_v2(&mut client)?;
+    upgrade_from_v7(&mut client)?;
     Ok(())
 }
 
@@ -89,8 +90,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 7",
-            "Pending(7)",
+            "DELETE FROM ingestion.schema_version WHERE version = 8",
+            "Pending(8)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -193,6 +194,104 @@ fn upgrade_from_v2(client: &mut postgres::Client) -> Result {
         "SELECT count(*) = 4 AND count(*) FILTER (WHERE price IS NULL AND price_unit = 'EUR') = 2
            FROM market.trade_reports",
     )?;
+    tx.rollback()?;
+    Ok(())
+}
+
+/// A store at schema 7 with a projected day: migration 8 drops the foreign keys of the
+/// projector's tables, from the chunks of bars that exist too, and counts the bars behind each
+/// optional sum of the day breakdowns.
+fn upgrade_from_v7(client: &mut postgres::Client) -> Result {
+    let history: [(i32, &str); 6] = [
+        (
+            2,
+            concat!(
+                include_str!("../migrations/002_ledger.sql"),
+                include_str!("../migrations/002_events.sql"),
+                include_str!("../migrations/002_serving.sql"),
+                include_str!("../migrations/002_roles.sql"),
+            ),
+        ),
+        (3, include_str!("../migrations/003_ledger_writer.sql")),
+        (4, include_str!("../migrations/004_projector.sql")),
+        (5, include_str!("../migrations/005_schema_version_read.sql")),
+        (6, include_str!("../migrations/006_query.sql")),
+        (7, include_str!("../migrations/007_releases.sql")),
+    ];
+    let mut tx = client.transaction()?;
+    tx.batch_execute(
+        "CREATE SCHEMA ingestion;
+         CREATE TABLE ingestion.schema_version (
+             version integer PRIMARY KEY,
+             checksum bytea NOT NULL CHECK (octet_length(checksum) = 32)
+         );",
+    )?;
+    for (version, sql) in history {
+        tx.batch_execute(sql)?;
+        tx.execute(
+            "INSERT INTO ingestion.schema_version VALUES ($1, sha256($2))",
+            &[&version, &sql.as_bytes()],
+        )?;
+    }
+    // Two bars of one day at ZXAA in EUR: one with a price, one without.
+    tx.batch_execute(
+        "INSERT INTO ingestion.file_versions
+            (feed_id, logical_name, sha256, header, received_ns, available_ns, availability)
+         VALUES ('example', 'post', sha256('post'), '{}', 1001, 1001, 'observed');
+         INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
+             VALUES ('example', 'isin', 'QZ4417020139', 'ZXAA', 'EUR');
+         INSERT INTO ingestion.batches VALUES (1, 1, 2000, 3, 0, 0);
+         INSERT INTO serving_v2.trade_minute (minute, series_id, unit, notation, batch_id, first_ns, last_ns,
+             open, high, low, close, execution_mic, reports, priced_first_ns, priced_last_ns, quantity,
+             priced_quantity, price_quantity, cash_turnover, last_available_ns)
+         VALUES ('2026-01-05 10:00Z', 1, 'EUR', 'MONE', 1, 0, 0, 2, 2, 2, 2, 'ZXAA', 1, 0, 0, 5, 5, 10, 10, 1001),
+                ('2026-01-05 10:01Z', 1, 'EUR', 'MONE', 1, 0, 0, NULL, NULL, NULL, NULL, 'ZXAA', 1, NULL, NULL,
+                 3, NULL, NULL, NULL, 1001);
+         INSERT INTO serving_v2.venue_day (feed_id, batch_id, last_available_ns, pending, quotes, reports,
+             series_count, day, unit, notation, quantity, priced_quantity, price_quantity, cash_turnover, mic)
+         VALUES ('example', 1, 1001, false, 0, 2, 1, '2026-01-05', 'EUR', 'MONE', 8, 5, 10, 10, 'ZXAA');
+         INSERT INTO serving_v2.currency_day (feed_id, batch_id, last_available_ns, pending, quotes, reports,
+             series_count, day, unit, notation, quantity, priced_quantity, price_quantity, cash_turnover,
+             currency)
+         VALUES ('example', 1, 1001, false, 0, 2, 1, '2026-01-05', 'EUR', 'MONE', 8, 5, 10, 10, 'EUR');",
+    )?;
+    let foreign_keys = "SELECT count(*) FROM pg_catalog.pg_constraint c
+          JOIN pg_catalog.pg_class r ON r.oid = c.conrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = r.relnamespace
+         WHERE c.contype = 'f'
+           AND (format('%I.%I', n.nspname, r.relname) IN ('serving_v2.quote_minute', 'serving_v2.trade_minute',
+                    'serving_v2.series_minute', 'serving_v2.latest_quote', 'serving_v2.latest_trade',
+                    'market.trade_lifecycle')
+                OR (n.nspname, r.relname) IN (SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks
+                                               WHERE hypertable_schema = 'serving_v2'))";
+    let before: i64 = tx.query_one(foreign_keys, &[])?.try_get(0)?;
+    assert_eq!(
+        before, 18,
+        "on the projector's six tables, and two on the one chunk of bars"
+    );
+    migrate(&mut tx)?;
+    let after: i64 = tx.query_one(foreign_keys, &[])?.try_get(0)?;
+    assert_eq!(after, 0);
+    // The key, transaction ids, (series, at) and (series, bar time): the two redundant are gone.
+    check(
+        &mut tx,
+        "SELECT count(*) = 4 FROM pg_catalog.pg_index WHERE indrelid = 'market.trade_lifecycle'::regclass",
+    )?;
+    for table in ["venue_day", "currency_day"] {
+        check(
+            &mut tx,
+            &format!(
+                "SELECT quantity_bars = 2 AND priced_quantity_bars = 1 AND price_quantity_bars = 1
+                        AND cash_turnover_bars = 1
+                   FROM serving_v2.{table}"
+            ),
+        )?;
+        refused(
+            &mut tx,
+            &format!("UPDATE serving_v2.{table} SET priced_quantity_bars = 0"),
+            &SqlState::CHECK_VIOLATION,
+        )?;
+    }
     tx.rollback()?;
     Ok(())
 }

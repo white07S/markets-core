@@ -28,6 +28,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (5, include_str!("../migrations/005_schema_version_read.sql")),
     (6, include_str!("../migrations/006_query.sql")),
     (7, include_str!("../migrations/007_releases.sql")),
+    (8, include_str!("../migrations/008_projector_increments.sql")),
 ];
 
 /// Why the store could not be brought to the supported schema.

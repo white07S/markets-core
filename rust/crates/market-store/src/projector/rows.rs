@@ -71,7 +71,7 @@ fn int(row: &impl Columns, index: usize, what: &str) -> Result<i64, ProjectError
     required(row.int(index)?, what)
 }
 
-fn decimal(row: &impl Columns, index: usize) -> Result<Option<Decimal>, ProjectError> {
+pub(super) fn decimal(row: &impl Columns, index: usize) -> Result<Option<Decimal>, ProjectError> {
     text(row, index)?
         .map(|value| Decimal::parse(&value).map_err(|_| stored("numeric")))
         .transpose()
@@ -91,7 +91,7 @@ fn nanos(row: &impl Columns, index: usize) -> Result<Option<UtcNanos>, ProjectEr
     Ok(row.int(index)?.map(UtcNanos::from_nanos))
 }
 
-fn unit(text: &str) -> Result<PriceUnit, ProjectError> {
+pub(super) fn unit(text: &str) -> Result<PriceUnit, ProjectError> {
     match text {
         "book" => Ok(PriceUnit::BookUnit),
         "not_reported" => Ok(PriceUnit::NotReported),
@@ -101,7 +101,7 @@ fn unit(text: &str) -> Result<PriceUnit, ProjectError> {
     }
 }
 
-fn notation(row: &impl Columns, index: usize) -> Result<Option<Notation>, ProjectError> {
+pub(super) fn notation(row: &impl Columns, index: usize) -> Result<Option<Notation>, ProjectError> {
     parsed(text(row, index)?, Notation::from_code, "notation")
 }
 
@@ -191,12 +191,18 @@ impl SeriesKeys {
     }
 }
 
-/// The columns of a trade row, aliased `t`, in the order [`trade`] reads them.
+/// The columns of a trade row, aliased `t`, in the order [`trade`] reads them. The raw line is
+/// read only for a report stored without a digest, the one case that needs it.
 pub(crate) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, t.received_ns,
     t.source_sequence::text, t.scheme::text, t.instrument::text, t.distributed_ns, t.published_ns,
     t.executed_ns, t.execution_mic::text, t.lifecycle::text, t.transaction_id::text, t.flags,
     t.price::text, t.price_unit::text, t.notation::text, t.missing_price::text, t.quantity::text,
-    t.notional::text, t.notional_currency::text, t.line_digest, t.raw_line";
+    t.notional::text, t.notional_currency::text, t.line_digest,
+    CASE WHEN t.line_digest IS NULL THEN t.raw_line END";
+
+/// The header of the trade row's file, aliased `f`, after [`TRADE`] and its status columns:
+/// read, like the raw line, only for a report stored without a digest.
+pub(crate) const HEADER: &str = "CASE WHEN t.line_digest IS NULL THEN f.header END";
 
 /// A stored trade report with what the projector needs beside it.
 #[derive(Debug)]

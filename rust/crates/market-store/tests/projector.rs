@@ -23,7 +23,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::Scratch;
 use market_core::{
-    AvailableAt, BatchId, BookLevel, Currency, DistributedAt, Event, EventTime, FeedId, FileName,
+    AvailableAt, BatchId, BookLevel, Currency, Decimal, DistributedAt, Event, EventTime, FeedId, FileName,
     FileVersion, FileVersionId, FileVersionKey, FlagCode, IdScheme, KeyFields, Lifecycle, LineNumber, Mic,
     Notation, Price, PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, ReceivedAt, SeriesKeyRule,
     Sha256, SourceRow, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
@@ -338,6 +338,63 @@ fn snapshot(client: &mut Client) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The day rows the projector keeps by deltas equal the sums of their minute rows: a feed's
+/// day, and its venue and currency breakdowns, with their counts of bars behind each sum.
+fn days_match_their_minutes(client: &mut Client) -> Result {
+    let same = |stored: &str, summed: &str| {
+        format!(
+            "SELECT NOT EXISTS (({stored}) EXCEPT ({summed})) AND NOT EXISTS (({summed}) EXCEPT ({stored}))"
+        )
+    };
+    check(
+        client,
+        &same(
+            "SELECT feed_id::text, day, quotes, reports, series_count, last_available_ns FROM serving_v2.feed_day",
+            "SELECT feed_id::text, (minute AT TIME ZONE 'UTC')::date, sum(quotes)::bigint, sum(reports)::bigint,
+                    count(DISTINCT series_id), max(last_available_ns)
+               FROM serving_v2.series_minute GROUP BY 1, 2",
+        ),
+    )?;
+    let sums = |m: &str| {
+        format!(
+            "sum({m}.reports)::bigint, count(DISTINCT {m}.series_id), max({m}.last_available_ns),
+             trim_scale(sum({m}.quantity)), count({m}.quantity), trim_scale(sum({m}.priced_quantity)),
+             count({m}.priced_quantity), trim_scale(sum({m}.price_quantity)), count({m}.price_quantity),
+             trim_scale(sum({m}.cash_turnover)), count({m}.cash_turnover)"
+        )
+    };
+    let stored = "reports, series_count, last_available_ns, trim_scale(quantity), quantity_bars,
+                  trim_scale(priced_quantity), priced_quantity_bars, trim_scale(price_quantity),
+                  price_quantity_bars, trim_scale(cash_turnover), cash_turnover_bars";
+    check(
+        client,
+        &same(
+            &format!("SELECT feed_id::text, day, mic::text, unit::text, notation, {stored} FROM serving_v2.venue_day"),
+            &format!(
+                "SELECT e.feed_id::text, (m.minute AT TIME ZONE 'UTC')::date, m.execution_mic::text, m.unit::text,
+                        m.notation, {}
+                   FROM serving_v2.trade_minute m JOIN ref.event_series e ON e.series_id = m.series_id
+                  WHERE m.execution_mic IS NOT NULL GROUP BY 1, 2, 3, 4, 5",
+                sums("m")
+            ),
+        ),
+    )?;
+    check(
+        client,
+        &same(
+            &format!(
+                "SELECT feed_id::text, day, currency::text, notation, {stored} FROM serving_v2.currency_day"
+            ),
+            &format!(
+                "SELECT e.feed_id::text, (m.minute AT TIME ZONE 'UTC')::date, m.unit::text, m.notation, {}
+                   FROM serving_v2.trade_minute m JOIN ref.event_series e ON e.series_id = m.series_id
+                  WHERE m.unit ~ '^[A-Z]{{3}}$' GROUP BY 1, 2, 3, 4",
+                sums("m")
+            ),
+        ),
+    )
+}
+
 /// One scratch database, and so one set of the cluster-wide roles, at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -347,6 +404,7 @@ fn serial() -> MutexGuard<'static, ()> {
 
 /// Truncates every projected table, projects again from empty and compares.
 fn replay_matches(admin: &mut Client, writer: &mut Client, head: i64) -> Result {
+    days_match_their_minutes(admin)?;
     let projected = snapshot(admin)?;
     admin.batch_execute(&format!(
         "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
@@ -424,6 +482,7 @@ fn projector() -> Result {
         ["cancelled", "effective", "cancellation", "effective"]
     );
     expected_tables(&mut admin)?;
+    days_match_their_minutes(&mut admin)?;
 
     // Replaying every batch from empty gives the same tables.
     let projected = snapshot(&mut admin)?;
@@ -556,7 +615,8 @@ fn reviews_extend_one_chain_per_file() -> Result {
             AND (SELECT reviewed = 2 FROM ingestion.heads)",
     )?;
     projector::project_pending(&mut writer)?;
-    counted(&mut admin, 175, "11.5")
+    counted(&mut admin, 175, "11.5")?;
+    days_match_their_minutes(&mut admin)
 }
 
 /// A review of one feed's files is applied under that feed, also when the next batch is
@@ -790,4 +850,317 @@ fn expected_tables(admin: &mut Client) -> Result {
            FROM serving_v2.latest_quote",
     )?;
     Ok(())
+}
+
+/// Synthetic files of realistic size for the measurements below: what a pre-trade feed delivers
+/// in a minute (quotes over many order books) and what a post-trade feed does (new reports, and
+/// amendments of reports a minute older, which resolve their chains and change older bars).
+mod synthetic {
+    use super::*;
+
+    pub(super) const PRE: &str = "bench-pre";
+    pub(super) const POST: &str = "bench-post";
+    pub(super) const MINUTE: i64 = 60 * SECOND;
+    const VENUES: [&str; 4] = ["ZXAA", "ZXBB", "ZXCC", "ZXDD"];
+
+    /// The version of file `name` of `feed`, received and available `delay` after `at`.
+    pub(super) fn version(client: &mut Client, feed: &str, name: &str, at: i64) -> Result<FileVersion> {
+        let feed = FeedId::parse(feed)?;
+        let mut digest = [0_u8; 32];
+        for (index, byte) in name.bytes().enumerate() {
+            digest[index % 32] ^= byte;
+        }
+        digest[31] ^= 0x5a;
+        let key = FileVersionKey {
+            feed,
+            name: FileName::parse(name)?,
+            sha256: Sha256::from_bytes(digest),
+        };
+        let Opened::Pending(id) = ledger::open(client, &key)? else {
+            return Err(format!("{name} is committed").into());
+        };
+        let received = at + MINUTE + 5 * SECOND;
+        Ok(FileVersion {
+            id,
+            key,
+            received: ReceivedAt::new(UtcNanos::from_nanos(received)),
+            available: AvailableAt::observed(UtcNanos::from_nanos(received)),
+        })
+    }
+
+    fn price(cents: i64) -> Decimal {
+        Decimal::from_parts(i128::from(cents), 2).unwrap()
+    }
+
+    /// `rows` quotes spread over `books` order books and the minute from `at`.
+    pub(super) fn quotes(version: &FileVersion, at: i64, rows: u32, books: u32) -> Vec<Event> {
+        let feed = &version.key.feed;
+        (1..=rows)
+            .map(|line| {
+                let book = (line % books).to_string();
+                let key = KeyFields {
+                    source_venue: "1",
+                    book: &book,
+                    scheme: IdScheme::Isin,
+                    instrument: "",
+                    mic: "",
+                    currency: "",
+                };
+                let level = |cents: i64| BookLevel {
+                    price: Price {
+                        value: price(cents),
+                        notation: None,
+                        unit: PriceUnit::BookUnit,
+                    },
+                    size: Quantity::new(Decimal::from_parts(i128::from(100 + line % 7), 0).unwrap()).unwrap(),
+                };
+                let mid = 1_000 + i64::from(line % 97);
+                Event::Quote(
+                    QuoteEvent::new(QuoteFields {
+                        source: source(version.id, line),
+                        series: SeriesKeyRule::VenueBook.key(feed, &key).unwrap(),
+                        instrument: None,
+                        distributed: DistributedAt::new(UtcNanos::from_nanos(
+                            at + i64::from(line) * (MINUTE / i64::from(rows + 1)),
+                        )),
+                        sequence: None,
+                        bid: Some(level(mid - 1)),
+                        offer: (line % 5 != 0).then(|| level(mid + 1)),
+                    })
+                    .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// One report of instrument `n` executed and published at `at`: new, or with `amend`, an
+    /// amendment of the report of the same transaction id.
+    fn report(version: &FileVersion, line: u32, n: u32, tid: &str, at: i64, amend: bool) -> Event {
+        let feed = &version.key.feed;
+        let instrument = format!("QZ{n:010}");
+        let venue = VENUES[n as usize % VENUES.len()];
+        let key = KeyFields {
+            source_venue: "",
+            book: "",
+            scheme: IdScheme::Upi,
+            instrument: &instrument,
+            mic: venue,
+            currency: "EUR",
+        };
+        let digest = {
+            let mut digest = [0_u8; 32];
+            for (index, byte) in format!("{tid}|{line}").bytes().enumerate() {
+                digest[index % 32] ^= byte;
+            }
+            Sha256::from_bytes(digest)
+        };
+        Event::Trade(
+            TradeEvent::new(TradeFields {
+                source: source(version.id, line),
+                series: SeriesKeyRule::InstrumentMicCurrency.key(feed, &key).unwrap(),
+                instrument: None,
+                lifecycle: if amend { Lifecycle::Amend } else { Lifecycle::New },
+                executed: Some(EventTime::new(UtcNanos::from_nanos(at))),
+                published: Some(PublishedAt::new(UtcNanos::from_nanos(at + SECOND))),
+                distributed: None,
+                sequence: None,
+                price: TradePrice::Reported(Price {
+                    value: price(2_000 + i64::from(line % 113) + i64::from(amend)),
+                    notation: Some(Notation::Monetary),
+                    unit: PriceUnit::Currency(Currency::parse("EUR").unwrap()),
+                }),
+                quantity: Some(
+                    Quantity::new(Decimal::from_parts(i128::from(10 + line % 50), 0).unwrap()).unwrap(),
+                ),
+                notional: None,
+                execution_venue: Some(Mic::parse(venue).unwrap()),
+                transaction_id: Some(TransactionId::parse(tid).unwrap()),
+                flags: TradeFlags::new(if amend {
+                    vec![FlagCode::parse("AMND").unwrap()]
+                } else {
+                    Vec::new()
+                }),
+                line_digest: Some(digest),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// `rows` reports of minute `minute` (from `at`) over `instruments` instruments, and one
+    /// amendment in twenty of a report of the minute before.
+    pub(super) fn trades(
+        version: &FileVersion,
+        minute: u32,
+        at: i64,
+        rows: u32,
+        instruments: u32,
+    ) -> Vec<Event> {
+        let step = MINUTE / i64::from(rows + 1);
+        let mut events: Vec<Event> = (1..=rows)
+            .map(|line| {
+                let tid = format!("P{minute}-{line}");
+                report(
+                    version,
+                    line,
+                    line % instruments,
+                    &tid,
+                    at + i64::from(line) * step,
+                    false,
+                )
+            })
+            .collect();
+        if minute > 0 {
+            for (offset, line) in (1..=rows).step_by(20).enumerate() {
+                let tid = format!("P{}-{line}", minute - 1);
+                let amended = rows + 1 + u32::try_from(offset).unwrap();
+                events.push(report(
+                    version,
+                    amended,
+                    line % instruments,
+                    &tid,
+                    at - MINUTE + i64::from(line) * step,
+                    true,
+                ));
+            }
+        }
+        events
+    }
+}
+
+/// Batches per minute through the projector, for the pull request and CI's log: `minutes`
+/// minutes of a pre-trade feed (one file a minute of 20,000 quotes over 4,000 books) and a
+/// post-trade feed (one file a minute of 3,000 reports over 1,000 instruments, and amendments),
+/// committed first, then projected. Run with
+/// `cargo test -p market-store --test projector -- --ignored --nocapture throughput`;
+/// `MARKETS_BENCH_MINUTES` sets the minutes (default 30), and `MARKETS_BENCH_MIN_RATE` a rate in
+/// batches a minute below which it fails.
+#[test]
+#[ignore = "a measurement; run on purpose against a disposable database"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "measures wall time; nothing is decided from it"
+)]
+fn throughput() -> Result {
+    use std::time::{Duration, Instant};
+    const QUOTES: u32 = 20_000;
+    const BOOKS: u32 = 4_000;
+    const REPORTS: u32 = 3_000;
+    const INSTRUMENTS: u32 = 1_000;
+    let minutes: u32 = match std::env::var("MARKETS_BENCH_MINUTES") {
+        Ok(text) => text.parse()?,
+        Err(_) => 30,
+    };
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Err("set MARKETS_TEST_DATABASE_URL to measure".into());
+    };
+    let mut writer = scratch.writer()?;
+    let committing = Instant::now();
+    let mut kinds = Vec::new();
+    for minute in 0..minutes {
+        let at = T0 + i64::from(minute) * synthetic::MINUTE;
+        let version = synthetic::version(&mut writer, synthetic::PRE, &format!("pre-{minute}"), at)?;
+        commit(
+            &mut writer,
+            &version,
+            &synthetic::quotes(&version, at, QUOTES, BOOKS),
+        )?;
+        kinds.push("quotes");
+        let version = synthetic::version(&mut writer, synthetic::POST, &format!("post-{minute}"), at)?;
+        let events = synthetic::trades(&version, minute, at, REPORTS, INSTRUMENTS);
+        commit(&mut writer, &version, &events)?;
+        kinds.push("trades");
+    }
+    println!(
+        "committed {} files in {:.1} s",
+        kinds.len(),
+        committing.elapsed().as_secs_f64()
+    );
+    let mut spent: BTreeMap<&str, Vec<Duration>> = BTreeMap::new();
+    let mut all = Vec::new();
+    let started = Instant::now();
+    for kind in &kinds {
+        let batch = Instant::now();
+        assert!(matches!(
+            projector::project_next(&mut writer)?,
+            Step::Projected(_)
+        ));
+        spent.entry(kind).or_default().push(batch.elapsed());
+        all.push(batch.elapsed());
+    }
+    let elapsed = started.elapsed();
+    let ms = |durations: &[Duration]| {
+        durations.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0 / durations.len().max(1) as f64
+    };
+    println!(
+        "projector: {} batches in {:.1} s: {:.0} batches a minute",
+        all.len(),
+        elapsed.as_secs_f64(),
+        all.len() as f64 * 60.0 / elapsed.as_secs_f64()
+    );
+    for (kind, durations) in &spent {
+        let fifth = (durations.len() / 5).max(1);
+        println!(
+            "  {kind}: {:.0} ms a batch on average; first fifth {:.0} ms, last fifth {:.0} ms",
+            ms(durations),
+            ms(&durations[..fifth]),
+            ms(&durations[durations.len() - fifth..])
+        );
+    }
+    let mut admin = scratch.admin()?;
+    days_match_their_minutes(&mut admin)?;
+    let rate = all.len() as f64 * 60.0 / elapsed.as_secs_f64();
+    if let Ok(floor) = std::env::var("MARKETS_BENCH_MIN_RATE") {
+        let floor: f64 = floor.parse()?;
+        if rate < floor {
+            return Err(format!("{rate:.0} batches a minute, below the floor of {floor:.0}").into());
+        }
+    }
+    Ok(())
+}
+
+/// The ledger commits files of new days (each opens new chunks) while the projector applies
+/// them: neither waits on a lock the other holds in the opposite order, so no transaction fails
+/// with a deadlock, Q reaches I, and a replay from empty gives the same tables.
+#[test]
+fn ingest_and_projection_run_concurrently() -> Result {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const DAYS: u32 = 12;
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut ingest, mut project) = (scratch.admin()?, scratch.writer()?, scratch.writer()?);
+    let done = AtomicBool::new(false);
+    let failures = std::thread::scope(|scope| -> Result<Vec<String>> {
+        let projector = scope.spawn(|| {
+            let mut failures = Vec::new();
+            loop {
+                let finished = done.load(Ordering::Acquire);
+                match projector::project_pending(&mut project) {
+                    Ok(_) if finished => return failures,
+                    Ok(_) => {}
+                    Err(error) => failures.push(error.to_string()),
+                }
+            }
+        });
+        let committed = (|| -> Result {
+            for day in 0..DAYS {
+                let at = T0 + i64::from(day) * 86_400 * SECOND;
+                let pre = synthetic::version(&mut ingest, synthetic::PRE, &format!("day-{day}-pre"), at)?;
+                commit(&mut ingest, &pre, &synthetic::quotes(&pre, at, 400, 50))?;
+                let post = synthetic::version(&mut ingest, synthetic::POST, &format!("day-{day}-post"), at)?;
+                commit(&mut ingest, &post, &synthetic::trades(&post, day, at, 200, 40))?;
+            }
+            Ok(())
+        })();
+        done.store(true, Ordering::Release);
+        let failures = projector.join().map_err(|_| "the projector thread panicked")?;
+        committed?;
+        Ok(failures)
+    })?;
+    assert!(failures.is_empty(), "{failures:#?}");
+    let head = i64::from(DAYS) * 2;
+    assert_eq!(heads(&mut admin)?, (Some(head), Some(head)));
+    replay_matches(&mut admin, &mut project, head)
 }

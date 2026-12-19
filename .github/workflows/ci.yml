@@ -19,7 +19,7 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: rust
@@ -54,6 +54,22 @@ jobs:
       # Reported in the log, not a gate: commits per second through the batch ledger.
       - name: Batch ledger throughput
         run: cargo test --locked -p market-store --test ledger -- --ignored --nocapture throughput
+      # Reported in the log and the summary: batches a minute through the projector, for
+      # synthetic files of realistic size, built as the engine is (release). Shared runners vary
+      # by half, so it fails only on a gross regression: below MIN_RATE.
+      - name: Projector throughput
+        if: ${{ !cancelled() }}
+        env:
+          MARKETS_BENCH_MIN_RATE: "40"
+        run: |
+          cargo test --release --locked -p market-store --test projector -- --ignored --nocapture throughput \
+            | tee "$RUNNER_TEMP/projector.txt"
+          {
+            echo "### Projector throughput, CI runner"
+            echo '```text'
+            grep -E '^(committed|projector|  )' "$RUNNER_TEMP/projector.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The failure drills (docs/DRILLS.md), one job each: the engine against TimescaleDB and a
   # stand-in feed, with one thing broken, and the outcome docs/DESIGN.md (section 12) promises

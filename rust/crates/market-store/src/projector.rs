@@ -9,19 +9,33 @@
 //!   │    their logical file has a batch)
 //!   ├─ trade chains (echo-tid-chain v1) of the batch's and the withdrawn transaction ids
 //!   │    → trade_lifecycle
-//!   ├─ every minute whose effective trades changed → trade_minute, latest_trade,
-//!   │    then its day → venue_day, currency_day
+//!   ├─ every minute whose effective trades changed → trade_minute, latest_trade;
+//!   │    venue_day, currency_day by the bars replaced and written
 //!   ├─ every minute with new or withdrawn quotes → quote_minute; latest_quote
-//!   ├─ every series and minute counted in (as published) → series_minute, feed_minute, feed_day
+//!   ├─ every series and minute counted in (as published) → series_minute, feed_minute;
+//!   │    feed_day from its minutes and the series that joined or left it
 //!   ├─ reviews due by Q + 1, as above
 //!   └─ Q = Q + 1, conditional on the Q read
 //! ```
 //!
-//! **Determinism.** Each changed row is recomputed whole from the events of batches up to the one
-//! projected (never `batch_id > Q + 1`, even when the writer has committed more), and chains are
-//! resolved in publication order over every report held. The serving tables at head Q are
-//! therefore a function of batches 1..=Q and of the reviewed replacements that count by then,
-//! and replaying from empty gives the same rows.
+//! **Work per batch.** Each step is a few set-based statements over all the keys the batch
+//! touches (one read, one delete, one insert), never a statement per key, and nothing reads a
+//! whole day: minute rows are recomputed whole from their events, and day rows change by what
+//! their minute rows lost and gained (see `days`).
+//!
+//! **Determinism.** Each changed minute row is recomputed whole from the events of batches up to
+//! the one projected (never `batch_id > Q + 1`, even when the writer has committed more), and
+//! chains are resolved in publication order over every report held. A day row is the stored row
+//! changed by the batch's minute rows, so it equals the sums of the day's minute rows. The
+//! serving tables at head Q are therefore a function of batches 1..=Q and of the reviewed
+//! replacements that count by then, and replaying from empty gives the same rows.
+//!
+//! **Locks.** The projector writes only its own tables, and they keep no foreign keys to the
+//! ledger's (migration 8): TimescaleDB copies a hypertable's keys onto each new chunk under a
+//! SHARE ROW EXCLUSIVE lock on the referenced tables, which a commit in progress blocks while it
+//! waits for the projector in turn. On the ledger's tables the projector takes nothing stronger
+//! than ROW SHARE, which no commit waits for; its one wait on the ledger is the heads row at the
+//! end, which a commit releases without waiting for anything the projector holds.
 //!
 //! **Replacements.** One version of a logical file counts at a time. A version committed after
 //! another of its logical file is held (`market.uncounted_versions`) and counts nowhere until a
@@ -40,25 +54,25 @@
 //! projector writes none, so it is false. Unresolved and orphan corrections are kept in
 //! `market.trade_lifecycle` and excluded from every effective figure.
 
+mod days;
 pub(crate) mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use market_core::{
-    BatchId, Decimal, IdError, Notation, OrderingKey, PriceUnit, QuoteEvent, SeriesId, SourceRow, UtcNanos,
+    BatchId, BookLevel, Decimal, IdError, Notation, OrderingKey, QuoteEvent, SeriesId, SourceRow, UtcNanos,
 };
 use market_engine::bars::{
-    self, BarError, Breakdown, DAY_NS, Effective, MINUTE_NS, QuoteStatus, SeriesBar, TradeBar, TradeBarKey,
-    bar_time, day_of, minute_of,
+    self, BarError, DAY_NS, Effective, MINUTE_NS, QuoteStatus, bar_time, day_of, minute_of,
 };
 use market_engine::lifecycle::{self, TradeStatus};
 use postgres::types::ToSql;
 use postgres::{Client, Row, Transaction};
 
-use crate::ledger::{side, trade as trade_columns};
 use crate::numeric::Numeric;
-use rows::{QUOTE, SeriesKeys, StoredTrade, TRADE, TRADE_BAR};
+use days::{Breakdowns, MinuteBar};
+use rows::{HEADER, QUOTE, SeriesKeys, StoredTrade, TRADE, TRADE_BAR};
 
 /// What one call did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +211,7 @@ fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId) -> Result<(), ProjectErr
         };
         let mut changes = projection.withdraw(previous)?;
         let quotes = projection.release(replacement, &mut changes)?;
-        projection.recompute(Vec::new(), &quotes, changes)?;
+        projection.recompute(Vec::new(), &quotes, replacement, changes)?;
     }
     Ok(())
 }
@@ -258,13 +272,6 @@ fn numeric(value: Option<Decimal>) -> Option<Numeric> {
     value.map(Numeric)
 }
 
-fn sequence(key: &OrderingKey) -> Result<Option<Numeric>, ProjectError> {
-    key.sequence
-        .map(|value| Decimal::from_parts(i128::from(value.get()), 0).map(Numeric))
-        .transpose()
-        .map_err(|_| ProjectError::Stored("source sequence".to_owned()))
-}
-
 /// One batch being applied inside the caller's transaction.
 struct Projection<'a, 'c> {
     tx: &'a mut Transaction<'c>,
@@ -314,7 +321,8 @@ impl<'a, 'c> Projection<'a, 'c> {
         if self.held()? {
             return self.hold(&trades);
         }
-        self.recompute(trades, &quotes, Changes::default())
+        let version = self.version;
+        self.recompute(trades, &quotes, version, Changes::default())
     }
 
     /// Whether the batch's version comes after another version of its logical file with a batch:
@@ -345,11 +353,13 @@ impl<'a, 'c> Projection<'a, 'c> {
     }
 
     /// Applies new reports and quotes (the batch's, or a released version's) and recomputes
-    /// everything they and `changes` touch.
+    /// everything they and `changes` touch. `quotes` are every quote of file version
+    /// `quotes_version`.
     fn recompute(
         &mut self,
         trades: Vec<StoredTrade>,
         quotes: &[(SeriesId, QuoteEvent)],
+        quotes_version: i64,
         changes: Changes,
     ) -> Result<(), ProjectError> {
         let mut counts = changes.counts;
@@ -367,11 +377,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         minutes.extend(changes.trade_minutes);
         self.trade_minutes(&minutes)?;
         self.latest_trades(minutes.iter().map(|&(series, _)| series).collect())?;
-        let days: BTreeSet<UtcNanos> = minutes.iter().map(|&(_, minute)| day_of(minute)).collect();
-        for day in days {
-            self.breakdowns(day)?;
-        }
-        self.quotes(quotes, changes.quote_minutes, &changes.withdrawn)?;
+        self.quotes(quotes, quotes_version, changes.quote_minutes, &changes.withdrawn)?;
         self.counts(&counts)?;
         Ok(())
     }
@@ -523,12 +529,12 @@ impl<'a, 'c> Projection<'a, 'c> {
     /// The batch's trade reports, kept on time or late.
     fn batch_trades(&mut self, first: i64, last: i64) -> Result<Vec<StoredTrade>, ProjectError> {
         let sql = format!(
-            "SELECT {TRADE}, false, f.available_ns, NULL::text, f.header FROM market.trade_reports t
+            "SELECT {TRADE}, false, f.available_ns, NULL::text, {HEADER} FROM market.trade_reports t
                JOIN ingestion.file_versions f ON f.file_version_id = t.file_version_id
               WHERE t.feed_id = $1::text AND t.batch_id = $2
                 AND t.chunk_time BETWEEN market.floor_micros($3) AND market.floor_micros($4)
              UNION ALL
-             SELECT {TRADE}, true, f.available_ns, NULL::text, f.header FROM market.late_events t
+             SELECT {TRADE}, true, f.available_ns, NULL::text, {HEADER} FROM market.late_events t
                JOIN ingestion.file_versions f ON f.file_version_id = t.file_version_id
               WHERE t.stream = 'trade' AND t.feed_id = $1::text AND t.batch_id = $2
                 AND t.chunk_time = market.floor_micros($5)"
@@ -540,21 +546,23 @@ impl<'a, 'c> Projection<'a, 'c> {
         self.decode_trades(&rows)
     }
 
-    /// Projected reports selected by `filter` over `market.trade_lifecycle l`, with their status.
+    /// Projected reports of the lifecycle rows `l` that `from` joins and `filter` keeps, with
+    /// their status.
     fn projected_trades(
         &mut self,
+        from: &str,
         filter: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<StoredTrade>, ProjectError> {
         let join = "t.feed_id = l.feed_id AND t.chunk_time = l.chunk_time
                     AND t.file_version_id = l.file_version_id AND t.line = l.line";
         let sql = format!(
-            "SELECT {TRADE}, l.late, f.available_ns, l.status::text, f.header FROM market.trade_lifecycle l
+            "SELECT {TRADE}, l.late, f.available_ns, l.status::text, {HEADER} FROM {from}
                JOIN market.trade_reports t ON NOT l.late AND {join}
                JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
               WHERE {filter}
              UNION ALL
-             SELECT {TRADE}, l.late, f.available_ns, l.status::text, f.header FROM market.trade_lifecycle l
+             SELECT {TRADE}, l.late, f.available_ns, l.status::text, {HEADER} FROM {from}
                JOIN market.late_events t ON l.late AND t.stream = 'trade' AND {join}
                JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
               WHERE {filter}"
@@ -562,7 +570,6 @@ impl<'a, 'c> Projection<'a, 'c> {
         let rows = self.tx.query(&sql, params)?;
         self.decode_trades(&rows)
     }
-
     /// The batch's quotes, kept on time or late.
     fn batch_quotes(&mut self, first: i64, last: i64) -> Result<Vec<(SeriesId, QuoteEvent)>, ProjectError> {
         let (batch, received) = (self.batch.get(), self.received);
@@ -594,7 +601,8 @@ impl<'a, 'c> Projection<'a, 'c> {
     }
 
     /// Counts as published per series and minute, recomputed from the events of batches up to this
-    /// one without withdrawn versions, then the feed's minutes and days they fall in.
+    /// one without withdrawn versions, then the feed's minutes, and its days by the series and
+    /// minutes that changed.
     fn counts(&mut self, keys: &BTreeSet<MinuteKey>) -> Result<(), ProjectError> {
         if keys.is_empty() {
             return Ok(());
@@ -602,41 +610,95 @@ impl<'a, 'c> Projection<'a, 'c> {
         let series: Vec<i64> = keys.iter().map(|(series, _)| series.get()).collect();
         let starts: Vec<i64> = keys.iter().map(|(_, minute)| minute.nanos()).collect();
         let (feed, batch) = (self.feed.clone(), self.batch.get());
-        self.tx.execute(
+        let replaced = UNCOUNTED;
+        let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
+            return Ok(());
+        };
+        // Joined set-wise, not per key: the bounds over all minutes let TimescaleDB leave out
+        // every other chunk when planning.
+        let counted = self.tx.query(
+            &format!(
+                "WITH k AS (SELECT * FROM unnest($2::bigint[], $3::bigint[]) AS k(series, minute)),
+                 e AS (
+                     SELECT k.series, k.minute, t.file_version_id, true AS quote
+                       FROM k JOIN market.quote_events t ON t.series_id = k.series
+                        AND t.chunk_time >= market.floor_micros(k.minute)
+                        AND t.chunk_time < market.floor_micros(k.minute + {MINUTE_NS})
+                      WHERE t.batch_id <= $1
+                        AND t.chunk_time >= market.floor_micros($4) AND t.chunk_time < market.floor_micros($5)
+                     UNION ALL
+                     SELECT k.series, k.minute, t.file_version_id, true
+                       FROM k JOIN market.late_events t ON t.stream = 'quote' AND t.series_id = k.series
+                        AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
+                      WHERE t.batch_id <= $1
+                     UNION ALL
+                     SELECT k.series, k.minute, l.file_version_id, false
+                       FROM k JOIN market.trade_lifecycle l ON l.series_id = k.series
+                        AND l.status NOT IN ('replaced', 'held')
+                        AND l.at_ns >= k.minute AND l.at_ns < k.minute + {MINUTE_NS})
+                 SELECT e.series, e.minute, count(*) FILTER (WHERE e.quote), count(*) FILTER (WHERE NOT e.quote),
+                        max(f.available_ns)
+                   FROM e JOIN ingestion.file_versions f ON f.file_version_id = e.file_version_id
+                  WHERE e.file_version_id NOT IN ({replaced})
+                  GROUP BY e.series, e.minute"
+            ),
+            &[&batch, &series, &starts, first, &plus(UtcNanos::from_nanos(*last), MINUTE_NS)?],
+        )?;
+        let mut new = Counted::default();
+        for row in &counted {
+            new.series.push(row.try_get(0)?);
+            new.minute.push(row.try_get(1)?);
+            new.quotes.push(row.try_get(2)?);
+            new.reports.push(row.try_get(3)?);
+            new.available.push(row.try_get(4)?);
+        }
+        let old = self.tx.query(
             "DELETE FROM serving_v2.series_minute s
               USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
-              WHERE s.series_id = k.series AND s.minute = market.floor_micros(k.minute)",
+              WHERE s.series_id = k.series AND s.minute = market.floor_micros(k.minute)
+             RETURNING k.series, k.minute",
             &[&series, &starts],
         )?;
-        let replaced = UNCOUNTED;
-        self.tx.execute(
-            &format!(
+        // Whether each series counts in each day in its touched minutes, before and after.
+        let mut presence: BTreeMap<(UtcNanos, i64), (bool, bool)> = BTreeMap::new();
+        for row in &old {
+            let day = day_of(UtcNanos::from_nanos(row.try_get(1)?));
+            presence.entry((day, row.try_get(0)?)).or_default().0 = true;
+        }
+        for (series, minute) in new.series.iter().zip(&new.minute) {
+            let day = day_of(UtcNanos::from_nanos(*minute));
+            presence.entry((day, *series)).or_default().1 = true;
+        }
+        let changed: Vec<(UtcNanos, i64, bool)> = presence
+            .iter()
+            .filter(|(_, (old, new))| old != new)
+            .map(|(&(day, series), &(_, new))| (day, series, new))
+            .collect();
+        let elsewhere = self.counted_elsewhere(&changed)?;
+        let mut joined: BTreeMap<UtcNanos, i64> =
+            keys.iter().map(|&(_, minute)| (day_of(minute), 0)).collect();
+        for ((day, _, joins), kept) in changed.iter().zip(elsewhere) {
+            if kept {
+                continue;
+            }
+            let delta = joined.entry(*day).or_default();
+            *delta = if *joins {
+                delta.checked_add(1)
+            } else {
+                delta.checked_sub(1)
+            }
+            .ok_or_else(|| ProjectError::Stored("feed day series".to_owned()))?;
+        }
+        if !new.series.is_empty() {
+            self.tx.execute(
                 "INSERT INTO serving_v2.series_minute
                      (series_id, feed_id, minute, batch_id, quotes, reports, last_available_ns)
-                 SELECT k.series, $1::text, market.floor_micros(k.minute), $2, c.quotes, c.reports, c.available
-                   FROM unnest($3::bigint[], $4::bigint[]) AS k(series, minute)
-                  CROSS JOIN LATERAL (
-                      SELECT count(*) FILTER (WHERE e.quote) AS quotes,
-                             count(*) FILTER (WHERE NOT e.quote) AS reports,
-                             max(f.available_ns) AS available
-                        FROM (SELECT true AS quote, t.file_version_id FROM market.quote_events t
-                               WHERE t.series_id = k.series AND t.batch_id <= $2
-                                 AND t.chunk_time >= market.floor_micros(k.minute)
-                                 AND t.chunk_time < market.floor_micros(k.minute + {MINUTE_NS})
-                              UNION ALL
-                              SELECT true, t.file_version_id FROM market.late_events t
-                               WHERE t.stream = 'quote' AND t.series_id = k.series AND t.batch_id <= $2
-                                 AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
-                              UNION ALL
-                              SELECT false, l.file_version_id FROM market.trade_lifecycle l
-                               WHERE l.series_id = k.series AND l.status NOT IN ('replaced', 'held')
-                                 AND l.at_ns >= k.minute AND l.at_ns < k.minute + {MINUTE_NS}) e
-                        JOIN ingestion.file_versions f ON f.file_version_id = e.file_version_id
-                       WHERE e.file_version_id NOT IN ({replaced})) c
-                  WHERE c.quotes + c.reports > 0"
-            ),
-            &[&feed, &batch, &series, &starts],
-        )?;
+                 SELECT r.series, $1::text, market.floor_micros(r.minute), $2, r.quotes, r.reports, r.available
+                   FROM unnest($3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
+                        AS r(series, minute, quotes, reports, available)",
+                &[&feed, &batch, &new.series, &new.minute, &new.quotes, &new.reports, &new.available],
+            )?;
+        }
         let minutes: Vec<i64> = starts
             .iter()
             .copied()
@@ -658,32 +720,79 @@ impl<'a, 'c> Projection<'a, 'c> {
               GROUP BY s.minute",
             &[&feed, &batch, &minutes],
         )?;
-        let days: BTreeSet<UtcNanos> = keys.iter().map(|&(_, minute)| day_of(minute)).collect();
-        for day in days {
-            let end = plus(day, DAY_NS)?;
-            let day_sql = "(market.floor_micros($3) AT TIME ZONE 'UTC')::date";
-            self.tx.execute(
-                "DELETE FROM serving_v2.feed_day
-                  WHERE feed_id = $1::text AND day = (market.floor_micros($2) AT TIME ZONE 'UTC')::date",
-                &[&feed, &day.nanos()],
-            )?;
-            self.tx.execute(
-                &format!(
-                    "INSERT INTO serving_v2.feed_day
-                         (feed_id, batch_id, last_available_ns, pending, quotes, reports, series_count, day)
-                     SELECT $1::text, $2, max(s.last_available_ns), false, sum(s.quotes), sum(s.reports),
-                            count(DISTINCT s.series_id), {day_sql}
-                       FROM serving_v2.series_minute s
-                      WHERE s.feed_id = $1::text
-                        AND s.minute >= market.floor_micros($3) AND s.minute < market.floor_micros($4)
-                     HAVING count(*) > 0"
-                ),
-                &[&feed, &batch, &day.nanos(), &end],
-            )?;
+        for (day, delta) in joined {
+            self.feed_day(day, delta)?;
         }
         Ok(())
     }
 
+    /// For each (day, series), whether the series has a count in another minute of that day.
+    fn counted_elsewhere(&mut self, probes: &[(UtcNanos, i64, bool)]) -> Result<Vec<bool>, ProjectError> {
+        if probes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let days: Vec<i64> = probes.iter().map(|(day, _, _)| day.nanos()).collect();
+        let series: Vec<i64> = probes.iter().map(|(_, series, _)| *series).collect();
+        let found = self.tx.query(
+            &format!(
+                "SELECT k.n FROM unnest($1::bigint[], $2::bigint[]) WITH ORDINALITY AS k(series, day, n)
+                  WHERE EXISTS (SELECT 1 FROM serving_v2.series_minute s
+                                 WHERE s.series_id = k.series AND s.minute >= market.floor_micros(k.day)
+                                   AND s.minute < market.floor_micros(k.day + {DAY_NS}))"
+            ),
+            &[&series, &days],
+        )?;
+        let found: BTreeSet<i64> = found.iter().map(|row| row.try_get(0)).collect::<Result<_, _>>()?;
+        Ok((1_i64..).take(probes.len()).map(|n| found.contains(&n)).collect())
+    }
+
+    /// A feed's day: the sums of its minutes, and its series as before plus those that joined
+    /// less those that left.
+    fn feed_day(&mut self, day: UtcNanos, joined: i64) -> Result<(), ProjectError> {
+        let feed = self.feed.clone();
+        let day_sql = "(market.floor_micros($2) AT TIME ZONE 'UTC')::date";
+        let before: i64 = self
+            .tx
+            .query_opt(
+                &format!("SELECT series_count FROM serving_v2.feed_day WHERE feed_id = $1::text AND day = {day_sql}"),
+                &[&feed, &day.nanos()],
+            )?
+            .map(|row| row.try_get(0))
+            .transpose()?
+            .unwrap_or(0);
+        let series = before
+            .checked_add(joined)
+            .filter(|series| *series >= 0)
+            .ok_or_else(|| ProjectError::Stored("feed day series".to_owned()))?;
+        self.tx.execute(
+            &format!("DELETE FROM serving_v2.feed_day WHERE feed_id = $1::text AND day = {day_sql}"),
+            &[&feed, &day.nanos()],
+        )?;
+        let written = self.tx.execute(
+            &format!(
+                "INSERT INTO serving_v2.feed_day
+                     (feed_id, batch_id, last_available_ns, pending, quotes, reports, series_count, day)
+                 SELECT $1::text, $3, max(m.last_available_ns), false, sum(m.quotes), sum(m.reports), $5,
+                        {day_sql}
+                   FROM serving_v2.feed_minute m
+                  WHERE m.feed_id = $1::text
+                    AND m.minute >= market.floor_micros($2) AND m.minute < market.floor_micros($4)
+                 HAVING count(*) > 0"
+            ),
+            &[
+                &feed,
+                &day.nanos(),
+                &self.batch.get(),
+                &plus(day, DAY_NS)?,
+                &series,
+            ],
+        )?;
+        // A day with minutes has series, and one without has none.
+        if (written == 1) != (series > 0) {
+            return Err(ProjectError::Stored("feed day series".to_owned()));
+        }
+        Ok(())
+    }
     /// Records the batch's reports in their chains, resolves every chain they or the withdrawn
     /// reports touch again, and returns the minutes whose effective trades changed.
     fn lifecycles(
@@ -704,6 +813,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         } else {
             let feed = self.feed.clone();
             self.projected_trades(
+                "market.trade_lifecycle l",
                 "l.feed_id = $1::text AND l.transaction_id = ANY($2::text[])
                  AND l.status NOT IN ('replaced', 'held')",
                 &[&feed, &ids],
@@ -832,237 +942,210 @@ impl<'a, 'c> Projection<'a, 'c> {
         Ok(())
     }
 
-    /// Recomputes each minute's trade bars from its effective reports.
+    /// Recomputes the trade bars of every minute in `minutes` from its effective reports, and
+    /// the day breakdowns by the bars replaced and written: one read, one delete and one insert
+    /// for all the minutes.
     fn trade_minutes(&mut self, minutes: &BTreeSet<MinuteKey>) -> Result<(), ProjectError> {
-        for &(series, minute) in minutes {
-            let end = plus(minute, MINUTE_NS)?;
-            let effective = self.projected_trades(
-                "l.series_id = $1 AND l.status = 'effective' AND l.bar_ns >= $2 AND l.bar_ns < $3",
-                &[&series.get(), &minute.nanos(), &end],
-            )?;
-            let inputs: Vec<Effective<'_>> = effective
-                .iter()
-                .map(|trade| Effective {
+        if minutes.is_empty() {
+            return Ok(());
+        }
+        let series: Vec<i64> = minutes.iter().map(|(series, _)| series.get()).collect();
+        let starts: Vec<i64> = minutes.iter().map(|(_, minute)| minute.nanos()).collect();
+        let effective = self.projected_trades(
+            &format!(
+                "unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+                 JOIN market.trade_lifecycle l ON l.series_id = k.series AND l.status = 'effective'
+                  AND l.bar_ns >= k.minute AND l.bar_ns < k.minute + {MINUTE_NS}"
+            ),
+            "true",
+            &[&series, &starts],
+        )?;
+        let mut by_minute: BTreeMap<MinuteKey, Vec<Effective<'_>>> = BTreeMap::new();
+        for trade in &effective {
+            by_minute
+                .entry((trade.series, minute_of(bar_time(&trade.event))))
+                .or_default()
+                .push(Effective {
                     report: &trade.event,
                     available: trade.available,
-                })
-                .collect();
-            let bars = bars::trade_bars(minute, &inputs)?;
-            self.tx.execute(
-                "DELETE FROM serving_v2.trade_minute WHERE series_id = $1 AND minute = market.floor_micros($2)",
-                &[&series.get(), &minute.nanos()],
-            )?;
-            for (key, bar) in &bars {
-                self.insert_trade_bar(series, minute, key, bar)?;
+                });
+        }
+        let mut new = Vec::new();
+        for &(series, minute) in minutes {
+            let inputs = by_minute.get(&(series, minute)).map_or(&[][..], Vec::as_slice);
+            for (key, bar) in bars::trade_bars(minute, inputs)? {
+                new.push(MinuteBar {
+                    series,
+                    minute,
+                    key,
+                    bar,
+                });
             }
         }
-        Ok(())
+        let old = self
+            .tx
+            .query(
+                &format!(
+                    "DELETE FROM serving_v2.trade_minute m USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+                      WHERE m.series_id = k.series AND m.minute = market.floor_micros(k.minute)
+                     RETURNING {TRADE_BAR}, k.minute"
+                ),
+                &[&series, &starts],
+            )?
+            .iter()
+            .map(|row| {
+                let (series, key, bar) = rows::trade_bar(row)?;
+                Ok(MinuteBar {
+                    series,
+                    minute: UtcNanos::from_nanos(row.try_get(18)?),
+                    key,
+                    bar,
+                })
+            })
+            .collect::<Result<Vec<_>, ProjectError>>()?;
+        let breakdowns = Breakdowns::prepare(self.tx, &old, &new)?;
+        self.insert_trade_bars(&new)?;
+        breakdowns.apply(self.tx, &self.feed, self.batch.get())
     }
 
-    fn insert_trade_bar(
-        &mut self,
-        series: SeriesId,
-        minute: UtcNanos,
-        key: &TradeBarKey,
-        bar: &TradeBar,
-    ) -> Result<(), ProjectError> {
-        let prices = bar.prices;
-        let price = |pick: fn(&bars::Range) -> Decimal| prices.as_ref().map(|range| Numeric(pick(range)));
+    fn insert_trade_bars(&mut self, bars: &[MinuteBar]) -> Result<(), ProjectError> {
+        if bars.is_empty() {
+            return Ok(());
+        }
+        let mut c = TradeBars::default();
+        for MinuteBar {
+            series,
+            minute,
+            key,
+            bar,
+        } in bars
+        {
+            let price =
+                |pick: fn(&bars::Range) -> Decimal| bar.prices.as_ref().map(|range| pick(range).to_string());
+            let text = |value: Option<Decimal>| value.map(|value| value.to_string());
+            c.minute.push(minute.nanos());
+            c.series.push(series.get());
+            c.unit.push(key.unit.code().to_owned());
+            c.notation.push(key.notation.map(Notation::code));
+            c.first.push(bar.first.nanos());
+            c.last.push(bar.last.nanos());
+            c.open.push(price(|range| range.open));
+            c.high.push(price(|range| range.high));
+            c.low.push(price(|range| range.low));
+            c.close.push(price(|range| range.close));
+            c.mic.push(key.venue.as_ref().map(|mic| mic.as_str().to_owned()));
+            c.reports.push(count(bar.reports)?);
+            c.priced_first.push(bar.prices.map(|range| range.first.nanos()));
+            c.priced_last.push(bar.prices.map(|range| range.last.nanos()));
+            c.quantity.push(text(bar.quantity));
+            c.priced_quantity.push(text(bar.priced_quantity));
+            c.price_quantity.push(text(bar.price_quantity));
+            c.cash_turnover.push(text(bar.cash_turnover));
+            c.available.push(bar.last_available.nanos());
+        }
         self.tx.execute(
             "INSERT INTO serving_v2.trade_minute (minute, series_id, unit, notation, batch_id, first_ns, last_ns,
                  open, high, low, close, execution_mic, reports, priced_first_ns, priced_last_ns,
                  quantity, priced_quantity, price_quantity, cash_turnover, last_available_ns)
-             VALUES (market.floor_micros($1), $2, $3::text, $4::text::market.notation, $5, $6, $7,
-                 $8::numeric, $9::numeric, $10::numeric, $11::numeric, $12::text, $13, $14, $15,
-                 $16::numeric, $17::numeric, $18::numeric, $19::numeric, $20)",
+             SELECT market.floor_micros(r.minute), r.series, r.unit, r.notation::market.notation, $1, r.first,
+                    r.last, r.open::numeric, r.high::numeric, r.low::numeric, r.close::numeric, r.mic, r.reports,
+                    r.priced_first, r.priced_last, r.quantity::numeric, r.priced_quantity::numeric,
+                    r.price_quantity::numeric, r.cash_turnover::numeric, r.available
+               FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], $7::bigint[],
+                           $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[],
+                           $14::bigint[], $15::bigint[], $16::text[], $17::text[], $18::text[], $19::text[],
+                           $20::bigint[])
+                    AS r(minute, series, unit, notation, first, last, open, high, low, close, mic, reports,
+                         priced_first, priced_last, quantity, priced_quantity, price_quantity, cash_turnover,
+                         available)",
             &[
-                &minute.nanos(),
-                &series.get(),
-                &key.unit.code(),
-                &key.notation.map(Notation::code),
                 &self.batch.get(),
-                &bar.first.nanos(),
-                &bar.last.nanos(),
-                &price(|range| range.open),
-                &price(|range| range.high),
-                &price(|range| range.low),
-                &price(|range| range.close),
-                &key.venue.as_ref().map(|mic| mic.as_str()),
-                &count(bar.reports)?,
-                &prices.map(|range| range.first.nanos()),
-                &prices.map(|range| range.last.nanos()),
-                &numeric(bar.quantity),
-                &numeric(bar.priced_quantity),
-                &numeric(bar.price_quantity),
-                &numeric(bar.cash_turnover),
-                &bar.last_available.nanos(),
+                &c.minute,
+                &c.series,
+                &c.unit,
+                &c.notation,
+                &c.first,
+                &c.last,
+                &c.open,
+                &c.high,
+                &c.low,
+                &c.close,
+                &c.mic,
+                &c.reports,
+                &c.priced_first,
+                &c.priced_last,
+                &c.quantity,
+                &c.priced_quantity,
+                &c.price_quantity,
+                &c.cash_turnover,
+                &c.available,
             ],
         )?;
         Ok(())
     }
 
-    /// The latest effective report of each series, by publication order.
+    /// The latest effective report of each series, by publication order, copied from its stored
+    /// row; a series without one has none. One statement each for all the series.
     fn latest_trades(&mut self, series: BTreeSet<SeriesId>) -> Result<(), ProjectError> {
-        for series in series {
-            let latest = self.projected_trades(
-                "(l.file_version_id, l.line) = (
-                     SELECT file_version_id, line FROM market.trade_lifecycle
-                      WHERE series_id = $1 AND status = 'effective'
-                      ORDER BY at_ns DESC, source_sequence DESC NULLS LAST, file_version_id DESC, line DESC
-                      LIMIT 1)",
-                &[&series.get()],
-            )?;
-            let Some(trade) = latest.first() else {
-                self.tx.execute(
-                    "DELETE FROM serving_v2.latest_trade WHERE series_id = $1",
-                    &[&series.get()],
-                )?;
-                continue;
-            };
-            let fields = trade.event.fields();
-            let columns = trade_columns(fields);
-            self.tx.execute(
-                "INSERT INTO serving_v2.latest_trade (series_id, batch_id, file_version_id, line, status,
-                     published_ns, executed_ns, execution_mic, lifecycle, transaction_id, flags, price, price_unit,
-                     notation, missing_price, quantity, notional, notional_currency)
-                 VALUES ($1, $2, $3, $4::bigint, $5, $6, $7, $8::text, $9::text::market.lifecycle, $10::text, $11::text[],
-                     $12::numeric, $13::text, $14::text::market.notation, $15::text::market.missing_price,
-                     $16::numeric, $17::numeric, $18::text)
+        if series.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let columns = "published_ns, executed_ns, execution_mic, lifecycle, transaction_id, flags, price,
+                       price_unit, notation, missing_price, quantity, notional, notional_currency";
+        let reported =
+            "t.published_ns, t.executed_ns, t.execution_mic, t.lifecycle, t.transaction_id, t.flags,
+                        t.price, t.price_unit, t.notation, t.missing_price, t.quantity, t.notional,
+                        t.notional_currency";
+        let join = "t.feed_id = x.feed_id AND t.chunk_time = x.chunk_time
+                    AND t.file_version_id = x.file_version_id AND t.line = x.line";
+        self.tx.execute(
+            &format!(
+                "WITH latest AS (
+                     SELECT x.* FROM unnest($2::bigint[]) AS k(series)
+                      CROSS JOIN LATERAL (
+                          SELECT l.series_id, l.feed_id, l.chunk_time, l.file_version_id, l.line, l.late
+                            FROM market.trade_lifecycle l
+                           WHERE l.series_id = k.series AND l.status = 'effective'
+                           ORDER BY l.at_ns DESC, l.source_sequence DESC NULLS LAST, l.file_version_id DESC,
+                                    l.line DESC
+                           LIMIT 1) x),
+                 report AS (
+                     SELECT x.series_id, x.file_version_id, x.line, {reported}
+                       FROM latest x JOIN market.trade_reports t ON NOT x.late AND {join}
+                     UNION ALL
+                     SELECT x.series_id, x.file_version_id, x.line, {reported}
+                       FROM latest x JOIN market.late_events t ON x.late AND t.stream = 'trade' AND {join})
+                 INSERT INTO serving_v2.latest_trade
+                     (series_id, batch_id, file_version_id, line, status, {columns})
+                 SELECT series_id, $1::bigint, file_version_id, line, $3::text, {columns} FROM report
                  ON CONFLICT (series_id) DO UPDATE SET
-                     (batch_id, file_version_id, line, status, published_ns, executed_ns, execution_mic,
-                      lifecycle, transaction_id, flags, price, price_unit, notation, missing_price, quantity,
-                      notional, notional_currency) =
+                     (batch_id, file_version_id, line, status, {columns}) =
                      (EXCLUDED.batch_id, EXCLUDED.file_version_id, EXCLUDED.line, EXCLUDED.status,
                       EXCLUDED.published_ns, EXCLUDED.executed_ns, EXCLUDED.execution_mic, EXCLUDED.lifecycle,
                       EXCLUDED.transaction_id, EXCLUDED.flags, EXCLUDED.price, EXCLUDED.price_unit,
                       EXCLUDED.notation, EXCLUDED.missing_price, EXCLUDED.quantity, EXCLUDED.notional,
                       EXCLUDED.notional_currency)
                  WHERE (latest_trade.file_version_id, latest_trade.line)
-                       IS DISTINCT FROM (EXCLUDED.file_version_id, EXCLUDED.line)",
-                &[
-                    &series.get(),
-                    &self.batch.get(),
-                    &fields.source.file_version.get(),
-                    &i64::from(fields.source.line.get()),
-                    &TradeStatus::Effective.code(),
-                    &columns.published,
-                    &columns.executed,
-                    &columns.mic,
-                    &columns.lifecycle,
-                    &columns.transaction,
-                    &columns.flags,
-                    &columns.price,
-                    &columns.unit,
-                    &columns.notation,
-                    &columns.missing,
-                    &columns.quantity,
-                    &columns.notional,
-                    &columns.notional_currency,
-                ],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// A day's venue and currency breakdowns, summed again from its trade minutes.
-    fn breakdowns(&mut self, day: UtcNanos) -> Result<(), ProjectError> {
-        let end = plus(day, DAY_NS)?;
-        let feed = self.feed.clone();
-        let rows = self.tx.query(
-            &format!(
-                "SELECT {TRADE_BAR} FROM serving_v2.trade_minute m
-                   JOIN ref.event_series e ON e.series_id = m.series_id
-                  WHERE e.feed_id = $1::text
-                    AND m.minute >= market.floor_micros($2) AND m.minute < market.floor_micros($3)
-                  ORDER BY m.series_id, m.minute, m.unit, m.notation, m.execution_mic"
+                       IS DISTINCT FROM (EXCLUDED.file_version_id, EXCLUDED.line)"
             ),
-            &[&feed, &day.nanos(), &end],
+            &[&self.batch.get(), &ids, &TradeStatus::Effective.code()],
         )?;
-        let stored = rows.iter().map(rows::trade_bar).collect::<Result<Vec<_>, _>>()?;
-        let day_bars: Vec<SeriesBar<'_>> = stored
-            .iter()
-            .map(|(series, key, bar)| (*series, key, bar))
-            .collect();
-        let venues = bars::venue_day(&day_bars)?;
-        let currencies = bars::currency_day(&day_bars)?;
-        let day_sql = "(market.floor_micros($2) AT TIME ZONE 'UTC')::date";
-        for table in ["venue_day", "currency_day"] {
-            self.tx.execute(
-                &format!("DELETE FROM serving_v2.{table} WHERE feed_id = $1::text AND day = {day_sql}"),
-                &[&feed, &day.nanos()],
-            )?;
-        }
-        for ((mic, unit, notation), sums) in &venues {
-            self.insert_breakdown(
-                "venue_day",
-                "mic",
-                mic.as_str(),
-                day,
-                unit.code(),
-                *notation,
-                sums,
-            )?;
-        }
-        for ((currency, notation), sums) in &currencies {
-            self.insert_breakdown(
-                "currency_day",
-                "currency",
-                currency.as_str(),
-                day,
-                currency.as_str(),
-                *notation,
-                sums,
-            )?;
-        }
-        Ok(())
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one row of a breakdown table, column by column"
-    )]
-    fn insert_breakdown(
-        &mut self,
-        table: &str,
-        column: &str,
-        value: &str,
-        day: UtcNanos,
-        unit: &str,
-        notation: Option<Notation>,
-        sums: &Breakdown,
-    ) -> Result<(), ProjectError> {
         self.tx.execute(
-            &format!(
-                "INSERT INTO serving_v2.{table} (feed_id, batch_id, last_available_ns, pending, quotes, reports,
-                     series_count, day, unit, notation, quantity, priced_quantity, price_quantity, cash_turnover,
-                     {column})
-                 VALUES ($1::text, $2, $3, false, 0, $4, $5, (market.floor_micros($6) AT TIME ZONE 'UTC')::date,
-                     $7::text, $8::text::market.notation, $9::numeric, $10::numeric, $11::numeric, $12::numeric,
-                     $13::text)"
-            ),
-            &[
-                &self.feed,
-                &self.batch.get(),
-                &sums.last_available.nanos(),
-                &count(sums.reports)?,
-                &count(sums.series)?,
-                &day.nanos(),
-                &unit,
-                &notation.map(Notation::code),
-                &numeric(sums.quantity),
-                &numeric(sums.priced_quantity),
-                &numeric(sums.price_quantity),
-                &numeric(sums.cash_turnover),
-                &value,
-            ],
+            "DELETE FROM serving_v2.latest_trade d
+              WHERE d.series_id = ANY($1::bigint[])
+                AND NOT EXISTS (SELECT 1 FROM market.trade_lifecycle l
+                                 WHERE l.series_id = d.series_id AND l.status = 'effective')",
+            &[&ids],
         )?;
         Ok(())
     }
-
-    /// The latest quote of each series, and every minute the batch's quotes fall in.
+    /// The latest quote of each series, and every minute the batch's quotes fall in. `quotes`
+    /// are every quote of file version `version`.
     fn quotes(
         &mut self,
         quotes: &[(SeriesId, QuoteEvent)],
+        version: i64,
         mut minutes: BTreeSet<MinuteKey>,
         withdrawn: &[i64],
     ) -> Result<(), ProjectError> {
@@ -1088,70 +1171,151 @@ impl<'a, 'c> Projection<'a, 'c> {
         if !latest.is_empty() {
             self.latest_quotes(&latest)?;
         }
-        for (series, minute) in minutes {
-            let end = plus(minute, MINUTE_NS)?;
-            let replaced = UNCOUNTED;
-            let sql = format!(
-                "SELECT {QUOTE} FROM market.quote_events t
-                  WHERE t.series_id = $1 AND t.batch_id <= $2
-                    AND t.chunk_time >= market.floor_micros($3) AND t.chunk_time < market.floor_micros($4)
-                    AND t.file_version_id NOT IN ({replaced})
-                 UNION ALL
-                 SELECT {QUOTE} FROM market.late_events t
-                  WHERE t.stream = 'quote' AND t.series_id = $1 AND t.batch_id <= $2
-                    AND t.distributed_ns >= $3 AND t.distributed_ns < $4
-                    AND t.file_version_id NOT IN ({replaced})"
-            );
-            let rows = self
-                .tx
-                .query(&sql, &[&series.get(), &self.batch.get(), &minute.nanos(), &end])?;
-            let held = self.decode_quotes(&rows)?;
-            let refs: Vec<&QuoteEvent> = held.iter().map(|(_, quote)| quote).collect();
-            let bars = bars::quote_bars(minute, &refs)?;
-            self.tx.execute(
-                "DELETE FROM serving_v2.quote_minute WHERE series_id = $1 AND minute = market.floor_micros($2)",
-                &[&series.get(), &minute.nanos()],
-            )?;
-            for (key, bar) in &bars {
+        self.quote_minutes(&minutes, quotes, version)
+    }
+
+    /// Recomputes the quote bars of every minute in `minutes` from its quotes of batches up to
+    /// this one, without withdrawn versions: one read, one delete and one insert for all. The
+    /// quotes of `version`, every one of them in `known` when it holds any, are not read again.
+    fn quote_minutes(
+        &mut self,
+        minutes: &BTreeSet<MinuteKey>,
+        known: &[(SeriesId, QuoteEvent)],
+        version: i64,
+    ) -> Result<(), ProjectError> {
+        let (Some(&(_, first)), Some(&(_, last))) = (
+            minutes.iter().min_by_key(|(_, minute)| *minute),
+            minutes.iter().max_by_key(|(_, minute)| *minute),
+        ) else {
+            return Ok(());
+        };
+        let series: Vec<i64> = minutes.iter().map(|(series, _)| series.get()).collect();
+        let starts: Vec<i64> = minutes.iter().map(|(_, minute)| minute.nanos()).collect();
+        let replaced = UNCOUNTED;
+        // The bounds over all minutes let TimescaleDB leave out every other chunk when planning.
+        let sql = format!(
+            "SELECT {QUOTE} FROM unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+               JOIN market.quote_events t ON t.series_id = k.series
+                AND t.chunk_time >= market.floor_micros(k.minute)
+                AND t.chunk_time < market.floor_micros(k.minute + {MINUTE_NS})
+              WHERE t.batch_id <= $3 AND ($6::bigint IS NULL OR t.file_version_id <> $6)
+                AND t.chunk_time >= market.floor_micros($4) AND t.chunk_time < market.floor_micros($5)
+                AND t.file_version_id NOT IN ({replaced})
+             UNION ALL
+             SELECT {QUOTE} FROM unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+               JOIN market.late_events t ON t.stream = 'quote' AND t.series_id = k.series
+                AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
+              WHERE t.batch_id <= $3 AND ($6::bigint IS NULL OR t.file_version_id <> $6) AND t.file_version_id NOT IN ({replaced})"
+        );
+        let rows = self.tx.query(
+            &sql,
+            &[
+                &series,
+                &starts,
+                &self.batch.get(),
+                &first.nanos(),
+                &plus(last, MINUTE_NS)?,
+                &(!known.is_empty()).then_some(version),
+            ],
+        )?;
+        let held = self.decode_quotes(&rows)?;
+        let mut by_minute: BTreeMap<MinuteKey, Vec<&QuoteEvent>> = BTreeMap::new();
+        for (series, quote) in held.iter().chain(known) {
+            by_minute
+                .entry((*series, minute_of(quote.ordering_key().at)))
+                .or_default()
+                .push(quote);
+        }
+        let mut c = QuoteBars::default();
+        for &(series, minute) in minutes {
+            let quotes = by_minute.get(&(series, minute)).map_or(&[][..], Vec::as_slice);
+            for (key, bar) in bars::quote_bars(minute, quotes)? {
                 let mids = bar.mids;
-                let mid = |pick: fn(&bars::Range) -> Decimal| mids.as_ref().map(|range| Numeric(pick(range)));
-                let (bid, offer) = (side(bar.bid.as_ref()), side(bar.offer.as_ref()));
-                self.tx.execute(
-                    "INSERT INTO serving_v2.quote_minute (minute, series_id, unit, notation, batch_id, first_ns,
-                         last_ns, open, high, low, close, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
-                         offer_notation, offer_size, updates, spread_time_sum, valid_ns)
-                     VALUES (market.floor_micros($1), $2, $3::text, $4::text::market.notation, $5, $6, $7,
-                         $8::numeric, $9::numeric, $10::numeric, $11::numeric,
-                         $12::numeric, $13::text, $14::text::market.notation, $15::numeric,
-                         $16::numeric, $17::text, $18::text::market.notation, $19::numeric,
-                         $20, $21::numeric, $22)",
-                    &[
-                        &minute.nanos(),
-                        &series.get(),
-                        &key.unit.as_ref().map(PriceUnit::code),
-                        &key.notation.map(Notation::code),
-                        &self.batch.get(),
-                        &bar.first.nanos(),
-                        &bar.last.nanos(),
-                        &mid(|range| range.open),
-                        &mid(|range| range.high),
-                        &mid(|range| range.low),
-                        &mid(|range| range.close),
-                        &bid.0,
-                        &bid.1,
-                        &bid.2,
-                        &bid.3,
-                        &offer.0,
-                        &offer.1,
-                        &offer.2,
-                        &offer.3,
-                        &count(bar.updates)?,
-                        &numeric(bar.spread_time),
-                        &bar.valid_ns,
-                    ],
-                )?;
+                let mid =
+                    |pick: fn(&bars::Range) -> Decimal| mids.as_ref().map(|range| pick(range).to_string());
+                let level = |level: Option<&BookLevel>| {
+                    level.map_or((None, None, None, None), |level| {
+                        (
+                            Some(level.price.value.to_string()),
+                            Some(level.price.unit.code().to_owned()),
+                            level.price.notation.map(Notation::code),
+                            Some(level.size.value().to_string()),
+                        )
+                    })
+                };
+                let (bid, offer) = (level(bar.bid.as_ref()), level(bar.offer.as_ref()));
+                c.minute.push(minute.nanos());
+                c.series.push(series.get());
+                c.unit.push(key.unit.as_ref().map(|unit| unit.code().to_owned()));
+                c.notation.push(key.notation.map(Notation::code));
+                c.first.push(bar.first.nanos());
+                c.last.push(bar.last.nanos());
+                c.open.push(mid(|range| range.open));
+                c.high.push(mid(|range| range.high));
+                c.low.push(mid(|range| range.low));
+                c.close.push(mid(|range| range.close));
+                c.bid.push(bid.0);
+                c.bid_unit.push(bid.1);
+                c.bid_notation.push(bid.2);
+                c.bid_size.push(bid.3);
+                c.offer.push(offer.0);
+                c.offer_unit.push(offer.1);
+                c.offer_notation.push(offer.2);
+                c.offer_size.push(offer.3);
+                c.updates.push(count(bar.updates)?);
+                c.spread_time.push(bar.spread_time.map(|sum| sum.to_string()));
+                c.valid.push(bar.valid_ns);
             }
         }
+        self.tx.execute(
+            "DELETE FROM serving_v2.quote_minute m USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+              WHERE m.series_id = k.series AND m.minute = market.floor_micros(k.minute)",
+            &[&series, &starts],
+        )?;
+        if c.minute.is_empty() {
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT INTO serving_v2.quote_minute (minute, series_id, unit, notation, batch_id, first_ns,
+                 last_ns, open, high, low, close, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
+                 offer_notation, offer_size, updates, spread_time_sum, valid_ns)
+             SELECT market.floor_micros(r.minute), r.series, r.unit, r.notation::market.notation, $1, r.first,
+                    r.last, r.open::numeric, r.high::numeric, r.low::numeric, r.close::numeric,
+                    r.bid::numeric, r.bid_unit, r.bid_notation::market.notation, r.bid_size::numeric,
+                    r.offer::numeric, r.offer_unit, r.offer_notation::market.notation, r.offer_size::numeric,
+                    r.updates, r.spread::numeric, r.valid
+               FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], $7::bigint[],
+                           $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[],
+                           $14::text[], $15::text[], $16::text[], $17::text[], $18::text[], $19::text[],
+                           $20::bigint[], $21::text[], $22::bigint[])
+                    AS r(minute, series, unit, notation, first, last, open, high, low, close, bid, bid_unit,
+                         bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size, updates,
+                         spread, valid)",
+            &[
+                &self.batch.get(),
+                &c.minute,
+                &c.series,
+                &c.unit,
+                &c.notation,
+                &c.first,
+                &c.last,
+                &c.open,
+                &c.high,
+                &c.low,
+                &c.close,
+                &c.bid,
+                &c.bid_unit,
+                &c.bid_notation,
+                &c.bid_size,
+                &c.offer,
+                &c.offer_unit,
+                &c.offer_notation,
+                &c.offer_size,
+                &c.updates,
+                &c.spread_time,
+                &c.valid,
+            ],
+        )?;
         Ok(())
     }
 
@@ -1186,16 +1350,15 @@ impl<'a, 'c> Projection<'a, 'c> {
                 },
             );
         }
-        for (series, quote) in latest {
-            if held
-                .get(&series.get())
-                .is_some_and(|stored| *stored >= quote.ordering_key())
-            {
-                continue;
-            }
-            self.write_latest_quote(*series, quote)?;
-        }
-        Ok(())
+        let later: Vec<(SeriesId, &QuoteEvent)> = latest
+            .iter()
+            .filter(|(series, quote)| {
+                held.get(&series.get())
+                    .is_none_or(|stored| *stored < quote.ordering_key())
+            })
+            .map(|(series, quote)| (*series, *quote))
+            .collect();
+        self.write_latest_quotes(&later)
     }
 
     /// The latest quote of `series` found again among the events of batches up to this one,
@@ -1221,7 +1384,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         )?;
         let found = self.decode_quotes(&rows)?;
         match found.first() {
-            Some((_, quote)) => self.write_latest_quote(series, quote),
+            Some((_, quote)) => self.write_latest_quotes(&[(series, quote)]),
             None => {
                 self.tx.execute(
                     "DELETE FROM serving_v2.latest_quote WHERE series_id = $1",
@@ -1232,16 +1395,53 @@ impl<'a, 'c> Projection<'a, 'c> {
         }
     }
 
-    fn write_latest_quote(&mut self, series: SeriesId, quote: &QuoteEvent) -> Result<(), ProjectError> {
-        let key = quote.ordering_key();
-        let fields = quote.fields();
-        let (bid, offer) = (side(fields.bid.as_ref()), side(fields.offer.as_ref()));
+    /// Writes each series' latest quote, in one statement.
+    fn write_latest_quotes(&mut self, quotes: &[(SeriesId, &QuoteEvent)]) -> Result<(), ProjectError> {
+        if quotes.is_empty() {
+            return Ok(());
+        }
+        let mut c = LatestQuotes::default();
+        for (series, quote) in quotes {
+            let key = quote.ordering_key();
+            let fields = quote.fields();
+            let level = |level: Option<&BookLevel>| {
+                level.map_or((None, None, None, None), |level| {
+                    (
+                        Some(level.price.value.to_string()),
+                        Some(level.price.unit.code().to_owned()),
+                        level.price.notation.map(Notation::code),
+                        Some(level.size.value().to_string()),
+                    )
+                })
+            };
+            let (bid, offer) = (level(fields.bid.as_ref()), level(fields.offer.as_ref()));
+            c.series.push(series.get());
+            c.file_version.push(key.source.file_version.get());
+            c.line.push(i64::from(key.source.line.get()));
+            c.distributed.push(key.at.nanos());
+            c.status.push(QuoteStatus::of(quote)?.code());
+            c.sequence.push(key.sequence.map(|value| value.get().to_string()));
+            c.bid.push(bid.0);
+            c.bid_unit.push(bid.1);
+            c.bid_notation.push(bid.2);
+            c.bid_size.push(bid.3);
+            c.offer.push(offer.0);
+            c.offer_unit.push(offer.1);
+            c.offer_notation.push(offer.2);
+            c.offer_size.push(offer.3);
+        }
         self.tx.execute(
             "INSERT INTO serving_v2.latest_quote (series_id, batch_id, file_version_id, line, distributed_ns,
                  status, source_sequence, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
                  offer_notation, offer_size)
-             VALUES ($1, $2, $3, $4::bigint, $5, $6, $7::numeric, $8::numeric, $9::text, $10::text::market.notation,
-                 $11::numeric, $12::numeric, $13::text, $14::text::market.notation, $15::numeric)
+             SELECT r.series, $1, r.fv, r.line, r.distributed, r.status, r.seq::numeric, r.bid::numeric,
+                    r.bid_unit, r.bid_notation::market.notation, r.bid_size::numeric, r.offer::numeric,
+                    r.offer_unit, r.offer_notation::market.notation, r.offer_size::numeric
+               FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::text[], $7::text[],
+                           $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[],
+                           $14::text[], $15::text[])
+                    AS r(series, fv, line, distributed, status, seq, bid, bid_unit, bid_notation, bid_size,
+                         offer, offer_unit, offer_notation, offer_size)
              ON CONFLICT (series_id) DO UPDATE SET
                  (batch_id, file_version_id, line, distributed_ns, status, source_sequence, bid, bid_unit,
                   bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size) =
@@ -1250,23 +1450,102 @@ impl<'a, 'c> Projection<'a, 'c> {
                   EXCLUDED.bid_notation, EXCLUDED.bid_size, EXCLUDED.offer, EXCLUDED.offer_unit,
                   EXCLUDED.offer_notation, EXCLUDED.offer_size)",
             &[
-                &series.get(),
                 &self.batch.get(),
-                &key.source.file_version.get(),
-                &i64::from(key.source.line.get()),
-                &key.at.nanos(),
-                &QuoteStatus::of(quote)?.code(),
-                &sequence(&key)?,
-                &bid.0,
-                &bid.1,
-                &bid.2,
-                &bid.3,
-                &offer.0,
-                &offer.1,
-                &offer.2,
-                &offer.3,
+                &c.series,
+                &c.file_version,
+                &c.line,
+                &c.distributed,
+                &c.status,
+                &c.sequence,
+                &c.bid,
+                &c.bid_unit,
+                &c.bid_notation,
+                &c.bid_size,
+                &c.offer,
+                &c.offer_unit,
+                &c.offer_notation,
+                &c.offer_size,
             ],
         )?;
         Ok(())
     }
+}
+
+/// Counts per series and minute, column by column, for one insert.
+#[derive(Default)]
+struct Counted {
+    series: Vec<i64>,
+    minute: Vec<i64>,
+    quotes: Vec<i64>,
+    reports: Vec<i64>,
+    available: Vec<i64>,
+}
+
+/// Quote bars, column by column, for one insert.
+#[derive(Default)]
+struct QuoteBars {
+    minute: Vec<i64>,
+    series: Vec<i64>,
+    unit: Vec<Option<String>>,
+    notation: Vec<Option<&'static str>>,
+    first: Vec<i64>,
+    last: Vec<i64>,
+    open: Vec<Option<String>>,
+    high: Vec<Option<String>>,
+    low: Vec<Option<String>>,
+    close: Vec<Option<String>>,
+    bid: Vec<Option<String>>,
+    bid_unit: Vec<Option<String>>,
+    bid_notation: Vec<Option<&'static str>>,
+    bid_size: Vec<Option<String>>,
+    offer: Vec<Option<String>>,
+    offer_unit: Vec<Option<String>>,
+    offer_notation: Vec<Option<&'static str>>,
+    offer_size: Vec<Option<String>>,
+    updates: Vec<i64>,
+    spread_time: Vec<Option<String>>,
+    valid: Vec<i64>,
+}
+
+/// Latest quotes, column by column, for one upsert.
+#[derive(Default)]
+struct LatestQuotes {
+    series: Vec<i64>,
+    file_version: Vec<i64>,
+    line: Vec<i64>,
+    distributed: Vec<i64>,
+    status: Vec<&'static str>,
+    sequence: Vec<Option<String>>,
+    bid: Vec<Option<String>>,
+    bid_unit: Vec<Option<String>>,
+    bid_notation: Vec<Option<&'static str>>,
+    bid_size: Vec<Option<String>>,
+    offer: Vec<Option<String>>,
+    offer_unit: Vec<Option<String>>,
+    offer_notation: Vec<Option<&'static str>>,
+    offer_size: Vec<Option<String>>,
+}
+
+/// Trade bars, column by column, for one insert.
+#[derive(Default)]
+struct TradeBars {
+    minute: Vec<i64>,
+    series: Vec<i64>,
+    unit: Vec<String>,
+    notation: Vec<Option<&'static str>>,
+    first: Vec<i64>,
+    last: Vec<i64>,
+    open: Vec<Option<String>>,
+    high: Vec<Option<String>>,
+    low: Vec<Option<String>>,
+    close: Vec<Option<String>>,
+    mic: Vec<Option<String>>,
+    reports: Vec<i64>,
+    priced_first: Vec<Option<i64>>,
+    priced_last: Vec<Option<i64>>,
+    quantity: Vec<Option<String>>,
+    priced_quantity: Vec<Option<String>>,
+    price_quantity: Vec<Option<String>>,
+    cash_turnover: Vec<Option<String>>,
+    available: Vec<i64>,
 }

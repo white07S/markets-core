@@ -146,9 +146,12 @@ discover ─▶ keep bytes ─▶ parse + validate ─▶ COPY + commit (batch n
    lock: claim the file version, take the next batch number, route rows by the sealed-time cutoff
    (§6), write lineage, affected ranges and a projection work item, and advance the ingestion head
    **I**. An aborted transaction advances nothing.
-5. **Project.** Recompute every serving row the batch changes from the events of batches up to it,
-   write those rows and advance the visible head **Q** in one transaction. The state is the
-   tables, so a crash leaves Q at the last batch applied and projection resumes after it.
+5. **Project.** Recompute every minute row the batch changes from the events of batches up to it,
+   change each day row by what its minute rows lost and gained (never by summing the whole day
+   again), write those rows and advance the visible head **Q** in one transaction. The state is
+   the tables, so a crash leaves Q at the last batch applied and projection resumes after it.
+   The projector takes no lock on the ledger's tables that a commit waits for, so ingestion and
+   projection never deadlock.
 
 **Gaps are explicit.** Batch numbers can be contiguous while a vendor file is missing, so coverage
 is tracked per feed: expected sessions, files seen, files confirmed empty, gaps. Readers see
