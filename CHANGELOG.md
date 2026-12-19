@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
 - `markets-engine`: every wait on the database has a deadline. A connection attempt as a whole
   (TCP, TLS and the login) ends after `connect_timeout` (default 10 s), also against a server
   that accepts and never answers; with several hosts, each is tried in turn with the whole
