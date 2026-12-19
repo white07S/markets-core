@@ -26,7 +26,9 @@ CI builds the wheel on every pull request and keeps it as the artifact `market-p
 from datetime import UTC, datetime, timedelta
 import market_py
 
-store = market_py.Store("postgresql://research@db.example.com:5432/markets", password_env="MARKETS_DATABASE_PASSWORD")
+store = market_py.Store(
+    "postgresql://research@db.example.com:5432/markets", password_env="MARKETS_DATABASE_PASSWORD"
+)
 start, end = datetime(2026, 1, 5, 8, tzinfo=UTC), datetime(2026, 1, 5, 16, 30, tzinfo=UTC)
 decision = datetime(2026, 1, 5, 16, 45, tzinfo=UTC)
 
@@ -38,8 +40,16 @@ for batch in market_py.replay(store, [7], start, end, knowledge="latest", kind="
 
 # The same answer again, whatever has been committed since:
 meta = bars.schema.metadata
-again = market_py.bars(store, [7, 8], start, end, knowledge=decision, kind="trades", minutes=5,
-                       version=(int(meta[b"revision.batch"]), int(meta[b"revision.reviews"])))
+again = market_py.bars(
+    store,
+    [7, 8],
+    start,
+    end,
+    knowledge=decision,
+    kind="trades",
+    minutes=5,
+    version=(int(meta[b"revision.batch"]), int(meta[b"revision.reviews"])),
+)
 ```
 
 `market_py.pyi` documents every signature.
