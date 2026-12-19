@@ -57,6 +57,8 @@ let again = Request { version: Version::Pinned(bars.revision.expect("a batch is 
 | `quote_bars(&request)` | Quote minute bars by series, minute and key. The range must be on minutes. |
 | `trades(&request)` | Trade reports in time order, each with its status, batch and availability (instant and method). |
 | `quotes(&request)` | Quotes in the ordering key, each with its batch and availability. |
+| `latest_trades(&request)` | The effective report of each series published last among the request's trades on its basis (by the ordering key, as the projector keeps its latest trade), by series. |
+| `latest_quotes(&request)` | The last quote of each series among the request's (by the ordering key), by series. |
 
 Each call reads in one snapshot of its own, so the rows and the revision it names agree. Trade
 bars come from the serving tables when they hold exactly the answer: as of the visible revision,

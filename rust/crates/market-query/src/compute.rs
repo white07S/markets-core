@@ -124,6 +124,63 @@ pub fn quotes<S: Source>(
     Ok(rows)
 }
 
+/// The last quote of each series among the request's as of `revision` (by the ordering key),
+/// by series.
+///
+/// # Errors
+/// The source could not be read.
+pub fn latest_quotes<S: Source>(
+    source: &mut S,
+    request: &Request,
+    revision: Revision,
+) -> Result<Vec<QuoteRow>, QueryError<S::Error>> {
+    let rows = quotes(source, request, revision)?;
+    Ok(last_of_each_series(
+        rows,
+        |row| row.series,
+        |row| row.quote.ordering_key(),
+    ))
+}
+
+/// The effective report of each series published last (by the ordering key, as the projector
+/// keeps its latest trade) among the request's trades on its basis as of `revision`, by series.
+///
+/// # Errors
+/// The source could not be read.
+pub fn latest_trades<S: Source>(
+    source: &mut S,
+    request: &Request,
+    revision: Revision,
+) -> Result<Vec<TradeRow>, QueryError<S::Error>> {
+    let rows = trades(source, request, revision)?
+        .into_iter()
+        .filter(|row| row.status == TradeStatus::Effective)
+        .collect();
+    Ok(last_of_each_series(
+        rows,
+        |row| row.series,
+        |row| row.report.ordering_key(),
+    ))
+}
+
+/// The row of each series with the greatest `key`, by series.
+fn last_of_each_series<R, K: Ord>(
+    rows: Vec<R>,
+    series: impl Fn(&R) -> SeriesId,
+    key: impl Fn(&R) -> K,
+) -> Vec<R> {
+    let mut last: BTreeMap<SeriesId, R> = BTreeMap::new();
+    for row in rows {
+        match last.get(&series(&row)) {
+            Some(held) if key(held) >= key(&row) => {}
+            Some(_) | None => {
+                last.insert(series(&row), row);
+            }
+        }
+    }
+    last.into_values().collect()
+}
+
 /// The effective trade bars of the request as of `revision`, rolled up to `resolution`, by series,
 /// start and key.
 ///

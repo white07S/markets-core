@@ -485,3 +485,39 @@ fn a_replacement_chain_counts_once_without_estimates() {
         [8]
     );
 }
+
+#[test]
+fn latest_keeps_the_last_of_each_series_that_counts() {
+    let mut memory = store();
+    let latest = |memory: &mut Memory, knowledge| -> Vec<String> {
+        compute::latest_trades(memory, &request(TRADES, Basis::Effective, knowledge), rev(3))
+            .unwrap()
+            .iter()
+            .map(price)
+            .collect()
+    };
+    // Published last among what counts: the trade published at 71, at a cutoff that admits it.
+    assert_eq!(latest(&mut memory, cutoff(150, Estimates::Admit)), ["12"]);
+    // Without estimates it does not count; the trade published at 21 is the last.
+    assert_eq!(latest(&mut memory, cutoff(150, Estimates::Exclude)), ["11"]);
+    // Once the amendment counts, it is the last effective report published (151); the
+    // cancellation published at 150 is not a trade.
+    assert_eq!(latest(&mut memory, cutoff(250, Estimates::Exclude)), ["10.5"]);
+    let quotes = compute::latest_quotes(
+        &mut memory,
+        &request(QUOTES, Basis::Effective, cutoff(100, Estimates::Admit)),
+        rev(5),
+    )
+    .unwrap();
+    assert_eq!(quotes.len(), 1);
+    assert_eq!(quotes[0].quote.ordering_key().at, at(50));
+    assert!(
+        compute::latest_quotes(
+            &mut memory,
+            &request(QUOTES, Basis::Effective, cutoff(89, Estimates::Admit)),
+            rev(5)
+        )
+        .unwrap()
+        .is_empty()
+    );
+}

@@ -127,6 +127,32 @@ impl<'c> RecentStore<'c> {
         })
     }
 
+    /// The last quote of each series among `request`'s, by series.
+    ///
+    /// # Errors
+    /// See [`QueryError`].
+    pub fn latest_quotes(
+        &mut self,
+        request: &Request,
+    ) -> Result<Answer<Vec<QuoteRow>>, QueryError<ReadError>> {
+        self.answer(request, |snapshot, revision, _| {
+            Ok((Read::Events, compute::latest_quotes(snapshot, request, revision)?))
+        })
+    }
+
+    /// The effective report of each series published last among `request`'s trades, by series.
+    ///
+    /// # Errors
+    /// See [`QueryError`].
+    pub fn latest_trades(
+        &mut self,
+        request: &Request,
+    ) -> Result<Answer<Vec<TradeRow>>, QueryError<ReadError>> {
+        self.answer(request, |snapshot, revision, _| {
+            Ok((Read::Events, compute::latest_trades(snapshot, request, revision)?))
+        })
+    }
+
     /// Opens a snapshot, checks the series exist, finds the revision to answer as of, and runs
     /// `body` with it and the visible revision (Q and the reviews recorded). Before any batch is
     /// visible, an unpinned request has an empty answer.
