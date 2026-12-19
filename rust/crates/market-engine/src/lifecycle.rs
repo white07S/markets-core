@@ -18,8 +18,8 @@
 //! - **An amendment** is a full new version and is accepted only after a cancellation (cancel
 //!   and replace). It may move the trade to another time or series.
 //! - **A supplement**: a plain report reusing the code is accepted only as the publication of
-//!   deferred full details: the live version carries `VOLO` (volume omitted), the new report does
-//!   not and states a quantity, and both agree on series, execution time and price. The live
+//!   deferred full details: the live version carries `VOLO` and states no quantity (volume
+//!   omitted), the new report does not carry `VOLO` and states a quantity, and both agree on series, execution time and price. The live
 //!   version becomes [`TradeStatus::Superseded`].
 //! - **Orphans**: a correction before any original (in publication order) is
 //!   [`TradeStatus::Orphan`]: kept as observed, excluded from totals, and resolved again when an
@@ -170,10 +170,11 @@ pub fn same_line(version: &TradeFields, cancel: &TradeFields) -> bool {
         && without_cancel(version) == without_cancel(cancel)
 }
 
-/// Whether `full` publishes the deferred full details of `omitted`: `omitted` carries `VOLO`,
-/// `full` does not and states a quantity, and both agree on series, execution time and price.
+/// Whether `full` publishes the deferred full details of `omitted`: `omitted` carries `VOLO` and
+/// states no quantity, `full` does not carry `VOLO` and states one, and both agree on series, execution time and price.
 fn completes(omitted: &TradeFields, full: &TradeFields) -> bool {
     omitted.flags.contains("VOLO")
+        && omitted.quantity.is_none()
         && !full.flags.contains("VOLO")
         && full.quantity.is_some()
         && omitted.series == full.series

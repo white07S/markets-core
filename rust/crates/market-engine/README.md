@@ -26,7 +26,7 @@ again.
 | Chain state | New | Cancel | Amend |
 | --- | --- | --- | --- |
 | no original yet | effective; live | orphan | orphan |
-| live version | supplement of a `VOLO` report (old one superseded), else unresolved | equal on the line: version cancelled, this one a cancellation; else unresolved | unresolved |
+| live version | full details of a `VOLO` report without a quantity (old one superseded), else unresolved | equal on the line: version cancelled, this one a cancellation; else unresolved | unresolved |
 | withdrawn | unresolved | unresolved | effective; live |
 
 A cancellation must repeat the live version on the whole line apart from its publication and

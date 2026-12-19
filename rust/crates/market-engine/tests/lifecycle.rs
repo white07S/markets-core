@@ -150,6 +150,22 @@ fn every_state_and_report() {
     );
 }
 
+/// A `VOLO` report that states its volume did not omit it: a later plain report is not its full
+/// details, and replacing it would change the effective volume without a correction.
+#[test]
+fn a_volo_report_with_a_quantity_is_not_supplemented() {
+    let stated = report(Lifecycle::New, 1, "1.5", &["VOLO"]);
+    let stated = with_quantity(stated, Some("10"));
+    let larger = with_quantity(new(2), Some("20"));
+    assert_eq!(statuses(&[stated, larger]), [Effective, Unresolved]);
+}
+
+fn with_quantity(event: TradeEvent, quantity: Option<&str>) -> TradeEvent {
+    let mut fields = event.into_fields();
+    fields.quantity = quantity.map(|q| Quantity::new(q.parse().unwrap()).unwrap());
+    TradeEvent::new(fields).unwrap()
+}
+
 #[test]
 fn cancel_and_replace_repeats() {
     let chain = [
