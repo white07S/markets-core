@@ -34,6 +34,8 @@ pub enum MigrationError {
     UnexpectedVersion(i32),
     /// The applied SQL differs from the embedded migration.
     ChecksumMismatch(i32),
+    /// This migration is not applied yet ([`verify`] only).
+    Pending(i32),
 }
 
 impl From<postgres::Error> for MigrationError {
@@ -48,6 +50,10 @@ impl fmt::Display for MigrationError {
             Self::Database(error) => write!(f, "migrating market store: {error}"),
             Self::UnexpectedVersion(v) => write!(f, "unexpected market store schema version {v}"),
             Self::ChecksumMismatch(v) => write!(f, "market store migration {v} changed after application"),
+            Self::Pending(v) => write!(
+                f,
+                "market store migration {v} is not applied; run the migration first"
+            ),
         }
     }
 }
@@ -56,7 +62,7 @@ impl std::error::Error for MigrationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Database(error) => Some(error),
-            Self::UnexpectedVersion(_) | Self::ChecksumMismatch(_) => None,
+            Self::UnexpectedVersion(_) | Self::ChecksumMismatch(_) | Self::Pending(_) => None,
         }
     }
 }
@@ -108,5 +114,51 @@ pub fn migrate(client: &mut impl GenericClient) -> Result<(), MigrationError> {
         return Err(MigrationError::UnexpectedVersion(row.try_get(0)?));
     }
     tx.commit()?;
+    Ok(())
+}
+
+/// Checks, without changing anything, that the store's schema is exactly the one this build
+/// migrates to: every embedded migration applied with its SHA-256, and nothing newer. For a
+/// program that writes to the store, at start, under its own login.
+///
+/// # Errors
+/// [`MigrationError::Pending`] for the first migration not applied (an empty store included),
+/// [`MigrationError::UnexpectedVersion`] for an unknown or newer one,
+/// [`MigrationError::ChecksumMismatch`] for a changed one, and [`MigrationError::Database`] when
+/// the history cannot be read.
+pub fn verify(client: &mut impl GenericClient) -> Result<(), MigrationError> {
+    let exists: bool = client
+        .query_one(
+            "SELECT pg_catalog.to_regclass('ingestion.schema_version') IS NOT NULL",
+            &[],
+        )?
+        .try_get(0)?;
+    let history = if exists {
+        client.query(
+            "SELECT version, checksum FROM ingestion.schema_version ORDER BY version",
+            &[],
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut applied = history.iter();
+    for &(version, sql) in MIGRATIONS {
+        let Some(row) = applied.next() else {
+            return Err(MigrationError::Pending(version));
+        };
+        let stored: i32 = row.try_get(0)?;
+        if stored != version {
+            return Err(MigrationError::UnexpectedVersion(stored));
+        }
+        let checksum: Vec<u8> = client
+            .query_one("SELECT pg_catalog.sha256($1)", &[&sql.as_bytes()])?
+            .try_get(0)?;
+        if row.try_get::<_, Vec<u8>>(1)? != checksum {
+            return Err(MigrationError::ChecksumMismatch(version));
+        }
+    }
+    if let Some(row) = applied.next() {
+        return Err(MigrationError::UnexpectedVersion(row.try_get(0)?));
+    }
     Ok(())
 }

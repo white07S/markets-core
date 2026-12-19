@@ -18,6 +18,11 @@ pending DDL and history together with synchronous commit enabled. Retry after an
 unknown commit outcome. Add a new numbered entry for changes to the format.
 Never edit the files of an applied migration.
 
+A program that writes to the store checks it at start with
+`market_store::verify(&mut client)?`, which changes nothing: every embedded
+migration applied with its digest and nothing newer, or `Pending`,
+`UnexpectedVersion` or `ChecksumMismatch` naming the version.
+
 | Schema | Contents |
 | --- | --- |
 | `ref.event_series` | Numeric series by feed and venue/book or scheme/identifier/MIC/currency. The prototype's `ref.series` includes notation and cannot represent both keys. Its links stay separate. |

@@ -5,7 +5,7 @@ mod common;
 use std::error::Error;
 
 use market_core::{EstimateRule, UtcNanos};
-use market_store::{MigrationError, migrate};
+use market_store::{MigrationError, migrate, verify};
 use postgres::{Transaction, error::SqlState};
 
 type Result = std::result::Result<(), Box<dyn Error>>;
@@ -16,7 +16,10 @@ fn timescaledb_migrations() -> Result {
         return Ok(());
     };
     let mut tx = client.transaction()?;
+    assert!(matches!(verify(&mut tx), Err(MigrationError::Pending(2))));
     migrate(&mut tx)?;
+    verify(&mut tx)?;
+    verify_refusals(&mut tx)?;
     layout(&mut tx)?;
     ingest(&mut tx)?;
     migrate(&mut tx)?;
@@ -71,6 +74,32 @@ fn timescaledb_migrations() -> Result {
     )?;
     tx.rollback()?;
     upgrade_from_v2(&mut client)?;
+    Ok(())
+}
+
+/// `verify` refuses a newer, a changed and a missing migration, and changes nothing.
+fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
+    for (change, expected) in [
+        (
+            "INSERT INTO ingestion.schema_version VALUES (99, sha256('newer'))",
+            "UnexpectedVersion(99)",
+        ),
+        (
+            "UPDATE ingestion.schema_version SET checksum = sha256('changed') WHERE version = 3",
+            "ChecksumMismatch(3)",
+        ),
+        (
+            "DELETE FROM ingestion.schema_version WHERE version = 4",
+            "Pending(4)",
+        ),
+    ] {
+        let mut savepoint = tx.transaction()?;
+        savepoint.batch_execute(change)?;
+        let refused = verify(&mut savepoint).err().map(|error| format!("{error:?}"));
+        assert_eq!(refused.as_deref(), Some(expected), "{change}");
+        savepoint.rollback()?;
+    }
+    verify(tx)?;
     Ok(())
 }
 
