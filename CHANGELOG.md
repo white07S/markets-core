@@ -6,7 +6,7 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
-- Both collectors leave the feeds' daily archives (`<prefix>-<day>.csv.gz`) out of the files to
+- Both collectors leave the feeds' daily archives (`<MIC>-<pre|post>-<YYYY-MM-DD>.csv.gz`) out of the files to
   take in, instead of listing them each round and refusing them; they count them as
   `archives_listed` (the engine's round log, and a debug line in `markets-collect`).
   Breaking (Rust): `FeedAdapter::discover` returns a `market_ingest::Discovery` (the listings

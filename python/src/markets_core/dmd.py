@@ -8,10 +8,13 @@ The site's data comes from its API (`https://dmd.lseg.com/api/web`, collector.dm
 import gzip
 import re
 from dataclasses import dataclass
+from datetime import date
 
 import httpx
 
 from markets_core.feeds import Feed
+
+_DAILY_ARCHIVE = re.compile(r"[A-Z]{4}-(?:pre|post)-([0-9]{4}-[0-9]{2}-[0-9]{2})\.csv\.gz")
 
 
 class DownloadError(Exception):
@@ -29,6 +32,19 @@ class FileRef:
     @property
     def archive(self) -> bool:
         return self.name.endswith(".gz")
+
+    @property
+    def daily_archive(self) -> bool:
+        """A feed's archive of one day, `<MIC>-<pre|post>-<YYYY-MM-DD>.csv.gz`, its minute files
+        again. Any other compressed name is not one."""
+        m = _DAILY_ARCHIVE.fullmatch(self.name)
+        if m is None:
+            return False
+        try:
+            date.fromisoformat(m[1])
+        except ValueError:
+            return False
+        return True
 
 
 Catalogue = dict[str, list[FileRef]]  # by market title

@@ -144,25 +144,8 @@ impl MinuteFile {
     /// Reads a minute file's name; `None` for any other name (a daily archive included).
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        let rest = name.strip_suffix(".csv")?;
-        let (mic, rest) = rest.split_once('-')?;
-        if mic.len() != 4 || !mic.bytes().all(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        let (kind, stamp) = rest.split_once('-')?;
-        let kind = match kind {
-            "pre" => Kind::PreTrade,
-            "post" => Kind::PostTrade,
-            _ => return None,
-        };
-        // `YYYY-MM-DDTHH_MM`, digits where the pattern has them.
-        let shape = "dddd-dd-ddTdd_dd";
-        if stamp.len() != shape.len()
-            || !stamp.bytes().zip(shape.bytes()).all(|(b, s)| match s {
-                b'd' => b.is_ascii_digit(),
-                other => b == other,
-            })
-        {
+        let (kind, stamp) = split_name(name.strip_suffix(".csv")?)?;
+        if !has_shape(stamp, "dddd-dd-ddTdd_dd") {
             return None;
         }
         let (date, time) = stamp.split_once('T')?;
@@ -171,6 +154,40 @@ impl MinuteFile {
         let start = UtcNanos::from_nanos(i64::try_from(at.as_nanosecond()).ok()?);
         Some(Self { kind, start })
     }
+}
+
+/// Whether `name` is a feed's archive of one day, `<MIC>-<pre|post>-<YYYY-MM-DD>.csv.gz`: that
+/// day's minute files again. Any other compressed name is not one.
+#[must_use]
+fn is_daily_archive(name: &str) -> bool {
+    name.strip_suffix(".csv.gz")
+        .and_then(split_name)
+        .is_some_and(|(_, day)| has_shape(day, "dddd-dd-dd") && day.parse::<jiff::civil::Date>().is_ok())
+}
+
+/// `<MIC>-<pre|post>-<rest>` into the kind and the rest; `None` for any other shape.
+fn split_name(name: &str) -> Option<(Kind, &str)> {
+    let (mic, rest) = name.split_once('-')?;
+    if mic.len() != 4 || !mic.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let (kind, rest) = rest.split_once('-')?;
+    let kind = match kind {
+        "pre" => Kind::PreTrade,
+        "post" => Kind::PostTrade,
+        _ => return None,
+    };
+    Some((kind, rest))
+}
+
+/// Whether `text` has `shape`'s length, with an ASCII digit wherever `shape` has `d` and the
+/// same byte elsewhere.
+fn has_shape(text: &str, shape: &str) -> bool {
+    text.len() == shape.len()
+        && text.bytes().zip(shape.bytes()).all(|(b, s)| match s {
+            b'd' => b.is_ascii_digit(),
+            other => b == other,
+        })
 }
 
 /// An HTTP GET, as the DMD adapter needs it. The implementation follows redirects, sets its own
@@ -313,7 +330,8 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
 
     /// The feed's files in the catalogue, in the catalogue's order. A file the catalogue lists
     /// twice is listed once. A daily archive (`<prefix>-<day>.csv.gz`, the day's minute files
-    /// again) is only counted: [`parse`](Self::parse) would refuse it.
+    /// again, [`is_daily_archive`]) is only counted: [`parse`](Self::parse) would refuse it. Any
+    /// other name is listed, so that one the parser refuses is reported.
     fn discover(&self) -> Result<Discovery, DmdError> {
         let body = self.get(&format!("{}/files", self.api))?;
         let body: CatalogueBody = serde_json::from_slice(&body)
@@ -329,8 +347,7 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
         let mut listings: Vec<Listing> = Vec::with_capacity(files.len());
         let mut archives: u64 = 0;
         for file in files {
-            // The same test as the Python collector's: an archive is the one compressed file.
-            if file.file_name.ends_with(".gz") {
+            if is_daily_archive(&file.file_name) {
                 archives = archives.saturating_add(1);
                 continue;
             }
@@ -378,7 +395,7 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FEEDS, MinuteFile, dmd_feed};
+    use super::{FEEDS, MinuteFile, dmd_feed, is_daily_archive};
     use crate::layout::Kind;
 
     #[test]
@@ -396,6 +413,23 @@ mod tests {
             "XLON-pre-2026-01-05T10:01.csv",
         ] {
             assert_eq!(MinuteFile::parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn daily_archive_names() {
+        assert!(is_daily_archive("XLON-pre-2026-01-05.csv.gz"));
+        assert!(is_daily_archive("TRQX-post-2026-12-31.csv.gz"));
+        for name in [
+            "XLON-pre-2026-01-05T10_01.csv.gz",
+            "XLON-pre-2026-01-05.csv",
+            "XLON-pre-2026-02-30.csv.gz",
+            "XLON-mid-2026-01-05.csv.gz",
+            "xlon-pre-2026-01-05.csv.gz",
+            "XLON-pre-2026-1-05.csv.gz",
+            "notes.gz",
+        ] {
+            assert!(!is_daily_archive(name), "{name}");
         }
     }
 

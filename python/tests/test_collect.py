@@ -73,6 +73,27 @@ def test_discovery_counts_daily_archives_and_leaves_them_out(caplog):
     assert "archives_listed=2" in caplog.text
 
 
+def test_only_a_daily_archive_name_is_left_out_of_discovery(caplog):
+    """A compressed file that is not `<MIC>-<pre|post>-<day>.csv.gz` is taken in (and refused
+    visibly) rather than set aside as an archive."""
+    feed = BY_ID["lse-pre"]
+    settings = replace(load(ROOT / "examples" / "minimal.toml", {}), feeds=(feed,), rechecks_per_round=0)
+    archive = FileRef("XLON-pre-2026-01-05.csv.gz", "key", "2026-01-05", None)
+    others = [
+        FileRef("XLON-pre-2026-01-05T10_01.csv.gz", "key", "2026-01-05", "10:01"),
+        FileRef("notes.gz", "key", "2026-01-05", None),
+        FileRef("XLON-pre-2026-02-30.csv.gz", "key", "2026-01-05", None),
+    ]
+    client = Mock()
+    client.catalogue.return_value = {feed.title: [archive, *others]}
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.execute.return_value = []
+    with caplog.at_level("DEBUG", logger="markets_core.collect"):
+        todo, _ = collect.discover(conn, client, settings, date(2026, 1, 6), ("", ""))
+    assert {ref.name for _, ref in todo} == {ref.name for ref in others}
+    assert "archives_listed=1" in caplog.text
+
+
 def test_rechecks_resume_across_feeds_after_restart(tmp_path, monkeypatch):
     feeds = (BY_ID["lse-pre"], BY_ID["trq-uk-pre"])
     settings = replace(

@@ -257,6 +257,31 @@ fn daily_archives_are_counted_and_not_listed() {
     assert_eq!(discovery.archives, 2);
 }
 
+/// Only `<MIC>-<pre|post>-<YYYY-MM-DD>.csv.gz` is an archive; any other compressed name is
+/// listed, so the parser refuses it visibly.
+#[test]
+fn only_a_daily_archive_name_is_left_out() {
+    let catalogue = r#"{"result":{"initialPayloadResponse":{"fileDetails":{"LSE Pre-Trade Documents":[
+        {"fileName":"XLON-pre-2026-01-05.csv.gz","fileKey":"a1","fileDate":"2026-01-05"},
+        {"fileName":"XLON-pre-2026-01-05T10_01.csv.gz","fileKey":"g1","fileDate":"2026-01-05"},
+        {"fileName":"notes.gz","fileKey":"g2","fileDate":"2026-01-05"},
+        {"fileName":"XLON-pre-2026-02-30.csv.gz","fileKey":"g3","fileDate":"2026-01-05"}
+    ]}}}}"#;
+    let http = Scripted::new(&[(&format!("{API}/files"), Ok(catalogue.as_bytes()))]);
+    let adapter = Dmd::new(API, &dmd_feed("lse-pre").unwrap(), http).unwrap();
+    let discovery = adapter.discover().unwrap();
+    let names: Vec<&str> = discovery.listings.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "XLON-pre-2026-01-05T10_01.csv.gz",
+            "notes.gz",
+            "XLON-pre-2026-02-30.csv.gz"
+        ]
+    );
+    assert_eq!(discovery.archives, 1);
+}
+
 #[test]
 fn the_dmd_adapter_parses_only_minute_files_of_its_kind() {
     let adapter = dmd(Ok(CSV.as_bytes()));

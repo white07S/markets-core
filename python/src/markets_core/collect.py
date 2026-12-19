@@ -78,7 +78,7 @@ def discover(
     archives_listed = 0
     for feed in settings.feeds:
         for ref in files(catalogue, feed):
-            if ref.archive:
+            if ref.daily_archive:
                 archives_listed += 1
                 continue
             key = (feed.id, ref.name)
