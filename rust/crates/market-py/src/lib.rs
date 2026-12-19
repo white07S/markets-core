@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use arrow_pyarrow::{IntoPyArrow, Table};
+use arrow_pyarrow::{IntoPyArrow, Table, ToPyArrow};
 use market_core::UtcNanos;
 use market_query::{Answer, Basis, QueryError, RecentStore, Request, Resolution, Revision, TimeRange};
 use market_store::recent::ReadError;
@@ -85,6 +85,12 @@ impl From<QueryError<ReadError>> for Failure {
 impl From<market_query::RequestError> for Failure {
     fn from(error: market_query::RequestError) -> Self {
         Self::Query(QueryError::Request(error))
+    }
+}
+
+impl From<arrow_schema::ArrowError> for Failure {
+    fn from(error: arrow_schema::ArrowError) -> Self {
+        Self::Columns(ColumnError::Arrow(error))
     }
 }
 
@@ -409,15 +415,19 @@ fn replay<'py>(
     let chunk = chunk.map_or(Ok(HOUR_NS), |chunk| args::span("chunk", chunk))?;
     let what = Ask::rows(args::kind(kind)?);
     let client = Arc::clone(&store.client);
-    let reader = py.detach(|| stream::Replay::start(client, request, what, chunk))?;
-    let reader: Box<dyn arrow_array::RecordBatchReader + Send> = Box::new(reader);
-    reader.into_pyarrow(py)
+    let replay = py.detach(|| stream::Replay::start(client, request, what, chunk))?;
+    let schema = replay.schema().to_pyarrow(py)?;
+    let chunks = Bound::new(py, stream::Chunks::new(replay))?;
+    py.import("pyarrow")?
+        .getattr("RecordBatchReader")?
+        .call_method1("from_batches", (schema, chunks))
 }
 
 #[pymodule]
 fn market_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     module.add_class::<Store>()?;
+    module.add_class::<stream::Chunks>()?;
     module.add_function(wrap_pyfunction!(latest, module)?)?;
     module.add_function(wrap_pyfunction!(bars, module)?)?;
     module.add_function(wrap_pyfunction!(events, module)?)?;

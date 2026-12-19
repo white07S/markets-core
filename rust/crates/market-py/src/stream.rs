@@ -6,11 +6,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_array::RecordBatch;
+use arrow_pyarrow::ToPyArrow;
+use arrow_schema::SchemaRef;
 use market_core::UtcNanos;
 use market_query::{Request, TimeRange, Version};
 use postgres::Client;
+use pyo3::prelude::*;
 
 use crate::{Answered, Ask, Failure, ask};
 
@@ -75,34 +77,56 @@ impl Replay {
     }
 }
 
-impl Iterator for Replay {
-    type Item = Result<RecordBatch, ArrowError>;
-
-    /// The next chunk that has rows.
-    fn next(&mut self) -> Option<Self::Item> {
+impl Replay {
+    /// The next chunk that has rows, `None` once the range is read.
+    fn next_batch(&mut self) -> Result<Option<RecordBatch>, Failure> {
         if let Some(first) = self.first.take().filter(|batch| batch.num_rows() > 0) {
-            return Some(Ok(first));
+            return Ok(Some(first));
         }
         while self.next < self.request.range.end() {
-            match self.read() {
-                Ok(answered) if answered.batch.num_rows() == 0 => {}
-                Ok(answered) => {
-                    // The batch's schema differs from the first's only in the revision the
-                    // metadata names, which is the same: it is pinned.
-                    return Some(answered.batch.with_schema(Arc::clone(&self.schema)));
-                }
-                Err(failure) => {
-                    self.next = self.request.range.end();
-                    return Some(Err(ArrowError::ExternalError(Box::new(failure))));
-                }
+            let answered = self
+                .read()
+                .inspect_err(|_| self.next = self.request.range.end())?;
+            if answered.batch.num_rows() > 0 {
+                // The batch's schema differs from the first's only in the revision the
+                // metadata names, which is the same: it is pinned.
+                return Ok(Some(answered.batch.with_schema(Arc::clone(&self.schema))?));
             }
         }
-        None
+        Ok(None)
+    }
+
+    /// The schema every chunk has.
+    pub(crate) fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
     }
 }
 
-impl RecordBatchReader for Replay {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
+/// The chunks of a replay, as a Python iterator of `pyarrow.RecordBatch`. `replay` wraps it
+/// in a `pyarrow.RecordBatchReader`; a chunk that fails raises the same exceptions as the other
+/// functions (`MarketError` and its subclasses), which pyarrow passes on as they are.
+#[pyclass(module = "market_py")]
+pub(crate) struct Chunks {
+    replay: Replay,
+}
+
+impl Chunks {
+    pub(crate) const fn new(replay: Replay) -> Self {
+        Self { replay }
+    }
+}
+
+#[pymethods]
+impl Chunks {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let replay = &mut self.replay;
+        match py.detach(|| replay.next_batch())? {
+            Some(batch) => Ok(Some(batch.to_pyarrow(py)?)),
+            None => Ok(None),
+        }
     }
 }

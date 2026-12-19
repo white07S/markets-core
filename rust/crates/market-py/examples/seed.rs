@@ -1,10 +1,16 @@
 //! Made-up data for the Python tests (`tests/`): a scratch database, migrated, with a feed of
-//! three trade files and one quote file committed by the ledger and projected.
+//! four trade files and two quote files committed by the ledger and projected.
 //!
 //! ```text
-//! seed create <server url> <database>   prints {"trades": <series id>, "quotes": <series id>}
-//! seed drop <server url> <database>     drops the database and the roles the migration made
+//! seed create <database>   prints the series ids: {"trades": .., "quotes": .., "mixed": .., "wide": ..}
+//! seed drop <database>     drops the database and the roles the migration made
 //! ```
+//!
+//! The server comes from `MARKETS_TEST_DATABASE_URL`, never from the command line, where a
+//! password would show in process listings and in a failed command's message. `create` refuses
+//! a server where the database or the `markets_*` roles exist, and when it fails after creating
+//! them it drops them again: it removes only what it made. `drop` is for after a `create` that
+//! succeeded.
 //!
 //! Times are seconds after 2026-01-05T10:00Z:
 //!
@@ -13,8 +19,13 @@
 //! - `trades-2`, available at 200 (observed): T1 cancelled (published at 150) and amended to
 //!   10.5 (published at 151).
 //! - `trades-3`, available at 120 (estimated): a trade executed at 70, published at 71, 10 at 12.
-//! - `quotes-1`, available at 90 (observed): quotes of a book at 5 (9.9 / 10.1), 50
-//!   (9.95 / 10.05) and 65 (10 / 10.2), each side 10.
+//! - `quotes-1`, available 1 ns after 90 (observed): quotes of book 42 at 5 (9.9 / 10.1), 50
+//!   (9.95 / 10.05) and 65 (10 / 10.2), each side 10, in the book's unit.
+//! - `quotes-2`, available at 90 (observed): a quote of book 43 at 30, bid 9.9 EUR and offer
+//!   10.1 USD (series `mixed`).
+//! - `trades-4`, available at 100 (observed): the instrument in USD (series `wide`), a trade
+//!   executed at 10 for 10 and one executed at 200 for 21 integer digits, wider than the
+//!   bindings' decimal columns hold.
 #![allow(
     clippy::arithmetic_side_effects,
     reason = "made-up times computed from small constants"
@@ -59,6 +70,7 @@ fn source(version: FileVersionId, line: u32) -> Result<SourceRow> {
 
 /// A trade of the instrument-keyed series.
 fn trade(
+    currency: &str,
     version: FileVersionId,
     line: u32,
     (transaction, lifecycle): (Option<&str>, Lifecycle),
@@ -71,7 +83,7 @@ fn trade(
         scheme: IdScheme::Isin,
         instrument: "QZ4417020139",
         mic: "ZXAA",
-        currency: "EUR",
+        currency,
     };
     let flags = match lifecycle {
         Lifecycle::Cancel => vec![FlagCode::parse("CANC")?],
@@ -101,7 +113,7 @@ fn trade(
         price: TradePrice::Reported(Price {
             value: price.parse()?,
             notation: Some(Notation::Monetary),
-            unit: PriceUnit::Currency(Currency::parse("EUR")?),
+            unit: PriceUnit::Currency(Currency::parse(currency)?),
         }),
         quantity: Some(Quantity::new(quantity.parse()?)?),
         notional: None,
@@ -113,21 +125,32 @@ fn trade(
 }
 
 /// A quote of the book-keyed series.
-fn quote(version: FileVersionId, line: u32, seconds: i64, bid: &str, offer: &str) -> Result<Event> {
+/// A quote of the book-keyed series `book`, its sides in `units` (the book's own unit when
+/// `None`).
+fn quote(
+    (book, units): (&str, Option<(&str, &str)>),
+    version: FileVersionId,
+    line: u32,
+    seconds: i64,
+    (bid, offer): (&str, &str),
+) -> Result<Event> {
     let key = KeyFields {
         source_venue: "1",
-        book: "42",
+        book,
         scheme: IdScheme::Isin,
         instrument: "",
         mic: "",
         currency: "",
     };
-    let level = |price: &str| -> Result<BookLevel> {
+    let level = |price: &str, unit: Option<&str>| -> Result<BookLevel> {
         Ok(BookLevel {
             price: Price {
                 value: price.parse()?,
                 notation: None,
-                unit: PriceUnit::BookUnit,
+                unit: match unit {
+                    Some(currency) => PriceUnit::Currency(Currency::parse(currency)?),
+                    None => PriceUnit::BookUnit,
+                },
             },
             size: Quantity::new("10".parse()?)?,
         })
@@ -138,8 +161,8 @@ fn quote(version: FileVersionId, line: u32, seconds: i64, bid: &str, offer: &str
         instrument: None,
         distributed: DistributedAt::new(at(seconds)),
         sequence: None,
-        bid: Some(level(bid)?),
-        offer: Some(level(offer)?),
+        bid: Some(level(bid, units.map(|(bid, _)| bid))?),
+        offer: Some(level(offer, units.map(|(_, offer)| offer))?),
     })?))
 }
 
@@ -207,34 +230,52 @@ fn series_where(client: &mut Client, condition: &str) -> Result<i64> {
         .try_get(0)?)
 }
 
-fn create(server: &Config, database: &str) -> Result {
-    let mut admin = server.connect(NoTls)?;
-    admin.batch_execute(&format!("CREATE DATABASE {database}"))?;
-    let mut config = server.clone();
-    config.dbname(database);
-    let mut writer = config.connect(NoTls)?;
-    market_store::migrate(&mut writer)?;
+/// The data, in the migrated database `writer` is in.
+fn fill(writer: &mut Client) -> Result<String> {
+    market_store::migrate(writer)?;
     writer.batch_execute("SET ROLE markets_ingest")?;
 
     let observed = |seconds| AvailableAt::observed(at(seconds));
-    commit(&mut writer, "trades-1", observed(100), |id| {
+    commit(writer, "trades-1", observed(100), |id| {
         Ok(vec![
-            trade(id, 1, (Some("T1"), Lifecycle::New), (10, 11), ("10", "100"))?,
-            trade(id, 2, (None, Lifecycle::New), (20, 21), ("11", "50"))?,
+            trade(
+                "EUR",
+                id,
+                1,
+                (Some("T1"), Lifecycle::New),
+                (10, 11),
+                ("10", "100"),
+            )?,
+            trade("EUR", id, 2, (None, Lifecycle::New), (20, 21), ("11", "50"))?,
         ])
     })?;
-    commit(&mut writer, "trades-2", observed(200), |id| {
+    commit(writer, "trades-2", observed(200), |id| {
         Ok(vec![
-            trade(id, 1, (Some("T1"), Lifecycle::Cancel), (10, 150), ("10", "100"))?,
-            trade(id, 2, (Some("T1"), Lifecycle::Amend), (10, 151), ("10.5", "100"))?,
+            trade(
+                "EUR",
+                id,
+                1,
+                (Some("T1"), Lifecycle::Cancel),
+                (10, 150),
+                ("10", "100"),
+            )?,
+            trade(
+                "EUR",
+                id,
+                2,
+                (Some("T1"), Lifecycle::Amend),
+                (10, 151),
+                ("10.5", "100"),
+            )?,
         ])
     })?;
     let estimated = AvailableAt {
         at: at(120),
         method: Availability::Estimated(EstimateRule::DmdMinutePlusDelayV1),
     };
-    commit(&mut writer, "trades-3", estimated, |id| {
+    commit(writer, "trades-3", estimated, |id| {
         Ok(vec![trade(
+            "EUR",
             id,
             1,
             (None, Lifecycle::New),
@@ -242,19 +283,82 @@ fn create(server: &Config, database: &str) -> Result {
             ("12", "10"),
         )?])
     })?;
-    commit(&mut writer, "quotes-1", observed(90), |id| {
+    // One nanosecond after a whole second: a cutoff must keep its nanoseconds to admit it.
+    let just_after = AvailableAt::observed(UtcNanos::from_nanos(at(90).nanos() + 1));
+    commit(writer, "quotes-1", just_after, |id| {
+        let book = ("42", None);
         Ok(vec![
-            quote(id, 1, 5, "9.9", "10.1")?,
-            quote(id, 2, 50, "9.95", "10.05")?,
-            quote(id, 3, 65, "10", "10.2")?,
+            quote(book, id, 1, 5, ("9.9", "10.1"))?,
+            quote(book, id, 2, 50, ("9.95", "10.05"))?,
+            quote(book, id, 3, 65, ("10", "10.2"))?,
         ])
     })?;
-    market_store::projector::project_pending(&mut writer)?;
+    commit(writer, "quotes-2", observed(90), |id| {
+        Ok(vec![quote(
+            ("43", Some(("EUR", "USD"))),
+            id,
+            1,
+            30,
+            ("9.9", "10.1"),
+        )?])
+    })?;
+    commit(writer, "trades-4", observed(100), |id| {
+        Ok(vec![
+            trade("USD", id, 1, (None, Lifecycle::New), (10, 11), ("10", "1"))?,
+            trade(
+                "USD",
+                id,
+                2,
+                (None, Lifecycle::New),
+                (200, 201),
+                ("123456789012345678901", "1"),
+            )?,
+        ])
+    })?;
+    market_store::projector::project_pending(writer)?;
 
-    let trades = series_where(&mut writer, "instrument = 'QZ4417020139'")?;
-    let quotes = series_where(&mut writer, "book_id = '42'")?;
-    println!("{{\"trades\": {trades}, \"quotes\": {quotes}}}");
-    Ok(())
+    let trades = series_where(writer, "instrument = 'QZ4417020139' AND currency = 'EUR'")?;
+    let wide = series_where(writer, "instrument = 'QZ4417020139' AND currency = 'USD'")?;
+    let quotes = series_where(writer, "book_id = '42'")?;
+    let mixed = series_where(writer, "book_id = '43'")?;
+    Ok(format!(
+        "{{\"trades\": {trades}, \"quotes\": {quotes}, \"mixed\": {mixed}, \"wide\": {wide}}}"
+    ))
+}
+
+/// Creates `database` and fills it; refuses when it or the roles exist, and on a failure after
+/// creating them, drops what it created.
+fn create(server: &Config, database: &str) -> Result {
+    let mut admin = server.connect(NoTls)?;
+    let roles: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM pg_roles WHERE rolname = ANY(string_to_array($1, ', '))",
+            &[&ROLES],
+        )?
+        .try_get(0)?;
+    if roles > 0 {
+        return Err("the markets_* roles exist on this server; seed needs a server without them".into());
+    }
+    // Refused, and nothing else done, when the database exists.
+    admin.batch_execute(&format!("CREATE DATABASE {database}"))?;
+    let mut config = server.clone();
+    config.dbname(database);
+    let filled = config
+        .connect(NoTls)
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|mut writer| fill(&mut writer));
+    match filled {
+        Ok(series) => {
+            println!("{series}");
+            Ok(())
+        }
+        Err(error) => {
+            if let Err(cleanup) = drop(server, database) {
+                eprintln!("could not drop what seed created: {cleanup}");
+            }
+            Err(error)
+        }
+    }
 }
 
 fn drop(server: &Config, database: &str) -> Result {
@@ -266,13 +370,17 @@ fn drop(server: &Config, database: &str) -> Result {
 
 fn main() -> Result {
     let args: Vec<String> = std::env::args().collect();
-    let [_, action, url, database] = args.as_slice() else {
-        return Err("usage: seed create|drop <server url> <database>".into());
+    let [_, action, database] = args.as_slice() else {
+        return Err("usage: seed create|drop <database>, with MARKETS_TEST_DATABASE_URL set".into());
     };
     if !database.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
         return Err("the database name is lowercase letters and underscores".into());
     }
-    let server: Config = url.parse()?;
+    // The parser's message is not shown: it can quote the URL, which may hold a password.
+    let server: Config = std::env::var("MARKETS_TEST_DATABASE_URL")
+        .map_err(|_| "MARKETS_TEST_DATABASE_URL is not set")?
+        .parse()
+        .map_err(|_| "MARKETS_TEST_DATABASE_URL is not a PostgreSQL URL")?;
     match action.as_str() {
         "create" => create(&server, database),
         "drop" => drop(&server, database),

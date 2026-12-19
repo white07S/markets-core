@@ -11,7 +11,7 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use market_core::{Availability, AvailableAt, BookLevel, Decimal, TradePrice, UtcNanos};
-use market_engine::bars::{QuoteBarKey, Range};
+use market_engine::bars::Range;
 use market_query::{QuoteBarRow, QuoteRow, Read, Revision, TradeBarRow, TradeRow};
 
 /// What an answer is as of, as the schema's metadata.
@@ -125,7 +125,15 @@ impl Columns {
         Ok(())
     }
 
+    /// The batch. Two columns of one name are refused: pyarrow could not tell them apart.
     fn finish(self, metadata: Metadata) -> Result<RecordBatch, ColumnError> {
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(twice) = self.fields.iter().find(|field| !names.insert(field.name())) {
+            return Err(ColumnError::Arrow(ArrowError::SchemaError(format!(
+                "the column {} is named twice",
+                twice.name()
+            ))));
+        }
         let schema: SchemaRef = Arc::new(Schema::new_with_metadata(self.fields, metadata));
         Ok(RecordBatch::try_new(schema, self.arrays)?)
     }
@@ -248,6 +256,8 @@ pub(crate) fn trades(rows: &[TradeRow], metadata: Metadata) -> Result<RecordBatc
     columns.finish(metadata)
 }
 
+/// A book side's price, size, unit and notation: each side carries its own unit, which a quote
+/// of a book may give differently for its bid and its offer.
 fn level_columns<'a>(
     columns: &mut Columns,
     side: &str,
@@ -257,7 +267,21 @@ fn level_columns<'a>(
         &format!("{side}_price"),
         levels.clone().map(|l| l.map(|l| l.price.value)),
     )?;
-    columns.exact(&format!("{side}_size"), levels.map(|l| l.map(|l| l.size.value())))
+    columns.exact(
+        &format!("{side}_size"),
+        levels.clone().map(|l| l.map(|l| l.size.value())),
+    )?;
+    columns.text(
+        &format!("{side}_unit"),
+        levels.clone().map(|l| l.map(|l| l.price.unit.code())),
+        true,
+    );
+    columns.text(
+        &format!("{side}_notation"),
+        levels.map(|l| l.and_then(|l| l.price.notation).map(|n| n.code())),
+        true,
+    );
+    Ok(())
 }
 
 /// Quotes, one row each.
@@ -285,17 +309,6 @@ pub(crate) fn quotes(rows: &[QuoteRow], metadata: Metadata) -> Result<RecordBatc
     columns.count("sequence", fields().map(|f| f.sequence.map(|s| s.get())), true);
     level_columns(&mut columns, "bid", fields().map(|f| f.bid.as_ref()))?;
     level_columns(&mut columns, "offer", fields().map(|f| f.offer.as_ref()))?;
-    let keys: Vec<QuoteBarKey> = rows.iter().map(|row| QuoteBarKey::of(&row.quote)).collect();
-    columns.text(
-        "price_unit",
-        keys.iter().map(|k| k.unit.as_ref().map(|u| u.code())),
-        true,
-    );
-    columns.text(
-        "notation",
-        keys.iter().map(|k| k.notation.map(|n| n.code())),
-        true,
-    );
     columns.text(
         "instrument",
         fields().map(|f| f.instrument.as_ref().map(|i| i.as_str())),
@@ -304,31 +317,28 @@ pub(crate) fn quotes(rows: &[QuoteRow], metadata: Metadata) -> Result<RecordBatc
     columns.finish(metadata)
 }
 
+/// A bar's open, high, low and close, named after `prices`, and the times of its first and last
+/// price, named after `times`.
 fn range_columns<'a>(
     columns: &mut Columns,
-    prefix: &str,
+    (prices, times): (&str, &str),
     ranges: impl Iterator<Item = Option<&'a Range>> + Clone,
 ) -> Result<(), ColumnError> {
-    columns.exact(
-        &format!("{prefix}open"),
-        ranges.clone().map(|r| r.map(|r| r.open)),
-    )?;
-    columns.exact(
-        &format!("{prefix}high"),
-        ranges.clone().map(|r| r.map(|r| r.high)),
-    )?;
-    columns.exact(&format!("{prefix}low"), ranges.clone().map(|r| r.map(|r| r.low)))?;
-    columns.exact(
-        &format!("{prefix}close"),
-        ranges.clone().map(|r| r.map(|r| r.close)),
-    )?;
+    for (name, pick) in [
+        ("open", (|r: &Range| r.open) as fn(&Range) -> Decimal),
+        ("high", |r| r.high),
+        ("low", |r| r.low),
+        ("close", |r| r.close),
+    ] {
+        columns.exact(&format!("{prices}{name}"), ranges.clone().map(|r| r.map(pick)))?;
+    }
     columns.time(
-        &format!("{prefix}first_at"),
+        &format!("{times}first_at"),
         ranges.clone().map(|r| r.map(|r| r.first)),
         true,
     );
     columns.time(
-        &format!("{prefix}last_at"),
+        &format!("{times}last_at"),
         ranges.map(|r| r.map(|r| r.last)),
         true,
     );
@@ -359,7 +369,7 @@ pub(crate) fn trade_bars(rows: &[TradeBarRow], metadata: Metadata) -> Result<Rec
     columns.time("first_at", bars().map(|b| Some(b.first)), false);
     columns.time("last_at", bars().map(|b| Some(b.last)), false);
     columns.count("reports", bars().map(|b| Some(b.reports)), false);
-    range_columns(&mut columns, "", bars().map(|b| b.prices.as_ref()))?;
+    range_columns(&mut columns, ("", "priced_"), bars().map(|b| b.prices.as_ref()))?;
     columns.exact("quantity", bars().map(|b| b.quantity))?;
     columns.exact("priced_quantity", bars().map(|b| b.priced_quantity))?;
     columns.exact("price_quantity", bars().map(|b| b.price_quantity))?;
@@ -387,7 +397,7 @@ pub(crate) fn quote_bars(rows: &[QuoteBarRow], metadata: Metadata) -> Result<Rec
     columns.time("first_at", bars().map(|b| Some(b.first)), false);
     columns.time("last_at", bars().map(|b| Some(b.last)), false);
     columns.count("updates", bars().map(|b| Some(b.updates)), false);
-    range_columns(&mut columns, "mid_", bars().map(|b| b.mids.as_ref()))?;
+    range_columns(&mut columns, ("mid_", "mid_"), bars().map(|b| b.mids.as_ref()))?;
     level_columns(&mut columns, "bid", bars().map(|b| b.bid.as_ref()))?;
     level_columns(&mut columns, "offer", bars().map(|b| b.offer.as_ref()))?;
     columns.exact("spread_time", bars().map(|b| b.spread_time))?;

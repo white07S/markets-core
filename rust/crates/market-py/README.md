@@ -60,21 +60,27 @@ again = market_py.bars(
 | `bars(store, series, start, end, *, knowledge, kind, minutes=1)` | Effective trade bars of `minutes` minutes (a whole number dividing a day; the range on its boundaries), or quote minute bars, by series, start and key (unit, notation, venue). VWAP is `price_quantity / priced_quantity`. |
 | `latest(store, series, start, end, *, knowledge, kind, basis="effective")` | Per series, the last quote in the range, or the effective trade published last. |
 | `snapshot(store, series, at, *, knowledge, lookback)` | Per series, the book at the instant `at`: its last quote distributed in `(at - lookback, at]`. |
-| `replay(store, series, start, end, *, knowledge, kind, basis="effective", chunk=1 hour)` | `events` as a `pyarrow.RecordBatchReader`, read a `chunk` of time at a time. The first chunk names the revision and every later one is pinned to it, so the stream is one answer however long it takes to read. |
+| `replay(store, series, start, end, *, knowledge, kind, basis="effective", chunk=1 hour)` | `events` as a `pyarrow.RecordBatchReader`, read a `chunk` of time at a time. The first chunk names the revision and every later one is pinned to it, so the stream is one answer however long it takes to read. A chunk that fails raises the same exceptions as the other functions, when it is read. |
 
 **Point in time.** `knowledge` is required: an instant, so only rows whose file was available
 (`available_at`) by then count and a correction published later withdraws nothing before it, or
 `"latest"`, said explicitly. `estimates="exclude"` (the default) admits only availabilities
-that were observed; `"admit"` also takes those estimated by a rule, which may be early.
+that were observed; `"admit"` also takes those estimated by a rule, which may be early. With
+`"latest"` every row counts, its availability observed or estimated: `estimates` is checked but
+has nothing to decide.
 
 **Arguments.** `series` is a list of series ids. Instants are `datetime`s with a time zone (a
 naive one is refused) or integers of nanoseconds since the epoch, UTC; spans are `timedelta`s
-or integers of nanoseconds. `version=(batch, reviews)` pins the revision an earlier answer named.
+or integers of nanoseconds. A pandas `Timestamp` or `Timedelta` keeps its nanoseconds. `version=(batch, reviews)` pins the revision an earlier answer named.
 
 **Columns.** Times are `timestamp[ns, UTC]`. Prices, sizes, quantities and sums are
 `decimal128(38, 18)` (`market_py.DECIMAL_SCALE`), exact: a value with more than 18 digits after
-the point or 20 before it is refused, never rounded. Codes (`status`, `lifecycle`, `price_unit`,
-`notation`, `missing_price`) are the store's. Each row of `events`, `latest` and `snapshot`
+the point or 20 before it is refused, never rounded. Codes (`status`, `lifecycle`, units,
+notations, `missing_price`) are the store's. Each book side has its own unit and notation
+(`bid_unit`, `bid_notation`, `offer_unit`, `offer_notation`): a quote may give them apart. A
+quote bar's `price_unit` and `notation` are its key (the bid's, else the offer's); a trade
+bar's `first_at` and `last_at` are its first and last report's, `priced_first_at` and
+`priced_last_at` those of its first and last report with a price. Each row of `events`, `latest` and `snapshot`
 carries its `batch`, `available_at`, `available_by` (`observed`, or the estimating rule as
 `name/version`), `file_version` and `line`.
 
@@ -109,7 +115,10 @@ remote store through a tunnel. A deployment's own `markets.toml` gives the URL
 
 `tests/` (pytest) calls each function against a scratch database the crate's example `seed`
 creates, fills with made-up data through the ledger and the projector, and drops. They run when
-`MARKETS_TEST_DATABASE_URL` names a PostgreSQL server with TimescaleDB, as in CI:
+`MARKETS_TEST_DATABASE_URL` names a PostgreSQL server with TimescaleDB, as in CI. `seed` reads
+that variable itself, so the password never appears on a command line; it refuses a server
+where the database `market_py_test` or the `markets_*` roles exist, and removes only what it
+created.
 
 ```sh
 cd rust/crates/market-py

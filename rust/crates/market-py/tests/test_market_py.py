@@ -1,11 +1,12 @@
 """Each function of market_py against the made-up store of conftest.py (see examples/seed.rs for
 the rows). Times are seconds after T0, 2026-01-05T10:00Z; the store's visible revision is batch
-4 with no reviews.
+6 with no reviews.
 """
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -32,7 +33,7 @@ def revision(table: pa.Table | pa.Schema) -> tuple[int, int] | None:
 
 @pytest.fixture(scope="module")
 def store(seeded: dict) -> market_py.Store:
-    return market_py.Store(seeded["url"])
+    return market_py.Store(seeded["url"], password_env=seeded["password_env"])
 
 
 @pytest.fixture(scope="module")
@@ -45,6 +46,18 @@ def quotes(seeded: dict) -> list[int]:
     return [seeded["quotes"]]
 
 
+@pytest.fixture(scope="module")
+def mixed(seeded: dict) -> list[int]:
+    """A book whose quote has its bid in EUR and its offer in USD."""
+    return [seeded["mixed"]]
+
+
+@pytest.fixture(scope="module")
+def wide(seeded: dict) -> list[int]:
+    """Trades at 10 (for 10) and at 200 (for 21 integer digits, wider than a decimal column)."""
+    return [seeded["wide"]]
+
+
 def prices(table: pa.Table, column: str = "price") -> list[Decimal]:
     return [value.normalize() for value in table.column(column).to_pylist()]
 
@@ -52,7 +65,7 @@ def prices(table: pa.Table, column: str = "price") -> list[Decimal]:
 def test_events_are_point_in_time(store, trades):
     latest = market_py.events(store, trades, T0, END, knowledge="latest", kind="trades")
     assert prices(latest) == [Decimal("10.5"), Decimal(11), Decimal(12)]
-    assert revision(latest) == (4, 0)
+    assert revision(latest) == (6, 0)
     assert latest.schema.metadata[b"read"] == b"events"
     assert latest.schema.field("price").type == pa.decimal128(38, 18)
     assert latest.schema.field("executed_at").type == pa.timestamp("ns", tz="UTC")
@@ -85,7 +98,8 @@ def test_events_as_published_carry_their_status(store, trades):
 def test_quote_events(store, quotes):
     table = market_py.events(store, quotes, T0, END, knowledge="latest", kind="quotes")
     assert prices(table, "bid_price") == [Decimal("9.9"), Decimal("9.95"), Decimal(10)]
-    assert table.column("price_unit").to_pylist() == ["book"] * 3
+    assert table.column("bid_unit").to_pylist() == ["book"] * 3
+    assert table.column("offer_unit").to_pylist() == ["book"] * 3
     assert market_py.events(store, quotes, T0, END, knowledge=at(89), kind="quotes").num_rows == 0
 
 
@@ -146,7 +160,7 @@ def test_replay_streams_the_same_rows_as_one_request(store, trades, quotes):
             store, series, T0, END, knowledge="latest", kind=kind, basis=basis, chunk=timedelta(seconds=30)
         )
         assert isinstance(reader, pa.RecordBatchReader)
-        assert revision(reader.schema) == (4, 0)
+        assert revision(reader.schema) == (6, 0)
         streamed = reader.read_all()
         assert streamed.num_rows == whole.num_rows
         assert streamed.select(["file_version", "line"]).equals(whole.select(["file_version", "line"]))
@@ -155,8 +169,8 @@ def test_replay_streams_the_same_rows_as_one_request(store, trades, quotes):
 
 
 def test_a_pinned_version_repeats_the_answer(store, trades):
-    pinned = market_py.events(store, trades, T0, END, knowledge="latest", kind="trades", version=(4, 0))
-    assert revision(pinned) == (4, 0)
+    pinned = market_py.events(store, trades, T0, END, knowledge="latest", kind="trades", version=(6, 0))
+    assert revision(pinned) == (6, 0)
     earlier = market_py.events(store, trades, T0, END, knowledge="latest", kind="trades", version=(1, 0))
     assert prices(earlier) == [Decimal(10), Decimal(11)]
     with pytest.raises(market_py.NotVisibleError):
@@ -179,3 +193,69 @@ def test_requests_are_refused_before_reading(store, trades):
     with pytest.raises(market_py.UnknownSeriesError):
         market_py.events(store, [999_999], T0, END, knowledge="latest", kind="trades")
     assert issubclass(market_py.UnknownSeriesError, market_py.MarketError)
+
+
+def test_every_column_has_a_name_of_its_own(store, trades, quotes):
+    tables = [
+        market_py.events(store, trades, T0, END, knowledge="latest", kind="trades"),
+        market_py.events(store, quotes, T0, END, knowledge="latest", kind="quotes"),
+        market_py.bars(store, trades, T0, END, knowledge="latest", kind="trades"),
+        market_py.bars(store, quotes, T0, END, knowledge="latest", kind="quotes"),
+        market_py.latest(store, quotes, T0, END, knowledge="latest", kind="quotes"),
+        market_py.snapshot(store, quotes, at(65), knowledge="latest", lookback=60_000_000_000),
+    ]
+    for table in tables:
+        assert len(set(table.column_names)) == len(table.column_names), table.column_names
+    # A trade bar's report times and its priced reports' times are apart.
+    bars = market_py.bars(store, trades, T0, END, knowledge="latest", kind="trades").to_pydict()
+    assert bars["first_at"] == [at(10), at(70)]
+    assert bars["priced_first_at"] == [at(10), at(70)]
+    assert bars["priced_last_at"] == [at(20), at(70)]
+
+
+def test_a_cutoff_keeps_its_nanoseconds(store, quotes):
+    # The quotes' file was available one nanosecond after 90.
+    just_after = pd.Timestamp(T0) + pd.Timedelta(seconds=90, nanoseconds=1)
+    assert just_after.nanosecond == 1
+    for cutoff, rows in [
+        (just_after, 3),
+        (just_after - pd.Timedelta(nanoseconds=1), 0),
+        (nanos(90) + 1, 3),
+        (nanos(90), 0),
+    ]:
+        table = market_py.events(store, quotes, T0, END, knowledge=cutoff, kind="quotes")
+        assert table.num_rows == rows, cutoff
+    # A span keeps them too: a lookback of a second and a nanosecond from 51 reaches 50.
+    for lookback, rows in [(pd.Timedelta(seconds=1, nanoseconds=1), 1), (pd.Timedelta(seconds=1), 0)]:
+        book = market_py.snapshot(store, quotes, at(51), knowledge="latest", lookback=lookback)
+        assert book.num_rows == rows, lookback
+
+
+def test_each_side_of_a_quote_keeps_its_unit(store, mixed):
+    table = market_py.events(store, mixed, T0, END, knowledge="latest", kind="quotes").to_pydict()
+    assert table["bid_unit"] == ["EUR"]
+    assert table["offer_unit"] == ["USD"]
+    assert "price_unit" not in table
+    bars = market_py.bars(store, mixed, T0, END, knowledge="latest", kind="quotes").to_pydict()
+    assert (bars["bid_unit"], bars["offer_unit"]) == (["EUR"], ["USD"])
+
+
+def test_a_later_chunk_that_fails_raises_a_market_error(store, wide):
+    with pytest.raises(market_py.MarketError, match="does not fit"):
+        market_py.events(store, wide, T0, END, knowledge="latest", kind="trades")
+    # The first chunk holds the trade at 10 and is read when the replay starts; the trade at
+    # 200 is in a later one.
+    reader = market_py.replay(
+        store, wide, T0, END, knowledge="latest", kind="trades", chunk=timedelta(minutes=1)
+    )
+    assert reader.read_next_batch().num_rows == 1
+    with pytest.raises(market_py.MarketError, match="does not fit"):
+        reader.read_all()
+
+
+def test_estimates_are_checked_with_latest_knowledge(store, trades):
+    with pytest.raises(market_py.RequestError, match="estimates"):
+        market_py.events(store, trades, T0, END, knowledge="latest", kind="trades", estimates="bogus")
+    # With "latest" every row counts, its availability estimated or not.
+    table = market_py.events(store, trades, T0, END, knowledge="latest", kind="trades", estimates="exclude")
+    assert "dmd-minute-plus-delay/1" in table.column("available_by").to_pylist()

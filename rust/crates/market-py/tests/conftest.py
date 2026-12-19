@@ -1,26 +1,13 @@
-"""A scratch store for the tests: created, migrated and filled with made-up data by the crate's
-`seed` example (examples/seed.rs), dropped at the end. The database tests run when
+"""A scratch store for the database tests (scratch.py), made once per session. They run when
 MARKETS_TEST_DATABASE_URL names a PostgreSQL server with TimescaleDB, and are skipped otherwise.
 """
 
-import json
 import os
-import subprocess
-from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 import pytest
+import scratch
 
-DATABASE = "market_py_test"
-RUST = Path(__file__).resolve().parents[3]
-
-
-def seed(action: str, url: str) -> str:
-    command = ["cargo", "run", "--locked", "--quiet", "-p", "market-py", "--example", "seed", "--"]
-    done = subprocess.run(
-        [*command, action, url, DATABASE], cwd=RUST, check=True, capture_output=True, text=True
-    )
-    return done.stdout
+PASSWORD_ENV = "MARKET_PY_TEST_PASSWORD"
 
 
 @pytest.fixture(scope="session")
@@ -34,15 +21,14 @@ def server_url() -> str:
 
 
 @pytest.fixture(scope="session")
-def seeded(server_url: str) -> dict:
-    """The series ids of the made-up data, and the URL of its database read as `markets_read`."""
-    try:
-        series = json.loads(seed("create", server_url))
-        parts = urlsplit(server_url)
-        query = "&".join(q for q in [parts.query, "options=-c%20role%3Dmarkets_read"] if q)
-        url = urlunsplit((parts.scheme, parts.netloc, f"/{DATABASE}", query, ""))
-        yield {**series, "url": url}
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"seed failed: {error.stderr}") from error
-    finally:
-        seed("drop", server_url)
+def seeded(server_url: str):
+    """The series ids of the made-up data, and how to read it as `markets_read`: a URL without
+    the password, which is handed over in the environment variable PASSWORD_ENV."""
+    url, password = scratch.reader(server_url)
+    with scratch.store(server_url) as series:
+        if password is not None:
+            os.environ[PASSWORD_ENV] = password
+        try:
+            yield {**series, "url": url, "password_env": PASSWORD_ENV if password is not None else None}
+        finally:
+            os.environ.pop(PASSWORD_ENV, None)

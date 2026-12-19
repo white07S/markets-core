@@ -18,21 +18,35 @@ fn refuse(argument: &str, why: &str) -> PyErr {
     RequestError::new_err(format!("{argument}: {why}"))
 }
 
-/// A `datetime.timedelta` in nanoseconds, exactly; `None` beyond the range.
+/// A `datetime.timedelta` in nanoseconds, exactly; `None` beyond the range. A subclass that
+/// holds nanoseconds below the microsecond (pandas' `Timedelta`, also what subtracting from a
+/// pandas `Timestamp` gives) has them in `nanoseconds`, which is added: they are never dropped.
 fn delta_nanos(delta: &Bound<'_, PyDelta>) -> PyResult<Option<i64>> {
     // The limited API has no accessors: the attributes are read.
     let part = |name: &str| -> PyResult<i64> { delta.getattr(name)?.extract() };
     let (days, seconds, micros) = (part("days")?, part("seconds")?, part("microseconds")?);
+    let nanos = if delta.hasattr("nanoseconds")? {
+        part("nanoseconds")?
+    } else {
+        0
+    };
+    if !(0..NANOS_PER_MICRO).contains(&nanos) {
+        return Err(RequestError::new_err(
+            "a timedelta's nanoseconds are below a microsecond",
+        ));
+    }
     Ok(days
         .checked_mul(SECONDS_PER_DAY)
         .and_then(|total| total.checked_add(seconds))
         .and_then(|total| total.checked_mul(MICROS_PER_SECOND))
         .and_then(|total| total.checked_add(micros))
-        .and_then(|total| total.checked_mul(NANOS_PER_MICRO)))
+        .and_then(|total| total.checked_mul(NANOS_PER_MICRO))
+        .and_then(|total| total.checked_add(nanos)))
 }
 
-/// An instant: a `datetime` with a time zone, or an integer of nanoseconds since the Unix epoch
-/// in UTC. A naive `datetime` is refused: it names no instant.
+/// An instant: a `datetime` with a time zone (a pandas `Timestamp` keeps its nanoseconds), or an
+/// integer of nanoseconds since the Unix epoch in UTC. A naive `datetime` is refused: it names
+/// no instant.
 pub(crate) fn instant(argument: &str, value: &Bound<'_, PyAny>) -> PyResult<UtcNanos> {
     if let Ok(datetime) = value.cast::<PyDateTime>() {
         if datetime.get_tzinfo().is_none() {
@@ -85,7 +99,14 @@ pub(crate) fn series(ids: Vec<i64>) -> PyResult<SeriesSet> {
 }
 
 /// What may be known: `"latest"`, or a cutoff instant with how estimated availabilities count.
+/// `estimates` is checked either way; with `"latest"` every row counts, its availability
+/// observed or estimated, so it has nothing to decide.
 pub(crate) fn knowledge(value: &Bound<'_, PyAny>, estimates: &str) -> PyResult<Knowledge> {
+    let estimates = match estimates {
+        "exclude" => Estimates::Exclude,
+        "admit" => Estimates::Admit,
+        _ => return Err(refuse("estimates", "\"exclude\" or \"admit\"")),
+    };
     if let Ok(text) = value.extract::<String>() {
         return if text == "latest" {
             Ok(Knowledge::Latest)
@@ -96,11 +117,6 @@ pub(crate) fn knowledge(value: &Bound<'_, PyAny>, estimates: &str) -> PyResult<K
             ))
         };
     }
-    let estimates = match estimates {
-        "exclude" => Estimates::Exclude,
-        "admit" => Estimates::Admit,
-        _ => return Err(refuse("estimates", "\"exclude\" or \"admit\"")),
-    };
     Ok(Knowledge::Cutoff(Cutoff {
         at: instant("knowledge", value)?,
         estimates,

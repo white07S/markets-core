@@ -2,8 +2,10 @@
 
 Every function takes a knowledge cutoff (`knowledge=`): an instant, so only rows whose file was
 available by then count and corrections published later withdraw nothing, or `"latest"`, said
-explicitly. Instants are `datetime`s with a time zone or integers of nanoseconds since the
-epoch (UTC); spans are `timedelta`s or integers of nanoseconds. Ranges are half-open,
+explicitly (every row counts then, its availability observed or estimated). Instants are
+`datetime`s with a time zone or integers of nanoseconds since the epoch (UTC); spans are
+`timedelta`s or integers of nanoseconds; a pandas `Timestamp` or `Timedelta` keeps its
+nanoseconds. Ranges are half-open,
 `[start, end)`.
 
 Each table's schema metadata names the revision it is as of (`revision.batch`,
@@ -104,4 +106,6 @@ def replay(
     estimates: Estimates = "exclude",
     version: tuple[int, int] | None = None,
 ) -> pa.RecordBatchReader:
-    """`events` as a stream, read a `chunk` (an hour by default) at a time, as of one revision."""
+    """`events` as a stream, read a `chunk` (an hour by default) at a time, as of one revision.
+
+    A chunk that fails raises `MarketError` or a subclass when it is read."""

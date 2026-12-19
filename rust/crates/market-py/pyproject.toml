@@ -16,6 +16,7 @@ module-name = "market_py"
 
 [dependency-groups]
 dev = [
+    "pandas>=2.2",
     "pytest>=8",
     "ruff>=0.8",
 ]
