@@ -134,11 +134,25 @@ In that transaction it records the batch's reports in `market.trade_lifecycle`,
 resolves again every chain they touch (`echo-tid-chain` v1, see
 [market-engine](../market-engine/README.md#trade-lifecycles-echo-tid-chain-v1)),
 recomputes each minute whose effective trades or quotes changed from the events
-of batches up to the one projected, rewrites the day breakdowns of those
-minutes, recounts each series and minute it touched as published, and advances
-`projected` only from the value it read and never past `ingested`. The tables
-at head Q are a function of batches 1..=Q and the replacements that count by
-then, so replaying from empty gives the same rows.
+of batches up to the one projected, changes the day rows of those minutes by
+what their minute rows lost and gained, recounts each series and minute it
+touched as published, and advances `projected` only from the value it read and
+never past `ingested`. The tables at head Q are a function of batches 1..=Q and
+the replacements that count by then, so replaying from empty gives the same
+rows.
+
+Each step is a few set-based statements over all the keys a batch touches, and
+nothing reads a whole day, so a batch costs about the same at the end of a day
+as at its start. On CI's runner, files of a realistic size (a minute of 20,000
+quotes over 4,000 books, or of 3,000 trade reports over 1,000 instruments)
+project at about 200 batches a minute; `cargo test --release -p market-store
+--test projector -- --ignored --nocapture throughput` measures it against the
+database in `MARKETS_TEST_DATABASE_URL`.
+
+The projector and the ledger can run side by side: the projector's tables keep
+no foreign keys to the ledger's (migration 8), so the projector takes no lock on
+the ledger's tables that a commit waits for, and a commit takes none that the
+projector waits for except the heads row, which it releases without waiting.
 
 One version of a logical file counts at a time. A version committed after
 another version of its logical file is held: listed in
@@ -170,7 +184,7 @@ there, visible as I − Q.
 | `trade_minute` | Effective reports by execution minute per series, unit, notation and venue: OHLC, quantity, priced quantity, Σ price × quantity, cash turnover, latest availability. |
 | `series_minute` | Quotes and reports as published per series and minute, without replaced versions. |
 | `feed_minute`, `feed_day` | Sums of `series_minute`, with distinct series. |
-| `venue_day`, `currency_day` | A day's `trade_minute` rows summed per venue or currency, unit and notation. |
+| `venue_day`, `currency_day` | A day's `trade_minute` rows summed per venue or currency, unit and notation, with how many bars give each optional sum (`quantity_bars` and the like), so a sum is absent exactly when none does. |
 
 `pending` is false: it marks results waiting for an archive rebuild, which the
 projector does not do. `instrument_day` is not written yet; it needs series
