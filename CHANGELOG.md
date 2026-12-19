@@ -27,9 +27,10 @@ no stable API: a minor version may change any public item, and the entry says ho
   the rule `echo-tid-chain` v1 (`market_engine::lifecycle`): orphan cancellations and
   amendments are kept, excluded from totals, and resolved again when their original arrives.
   A cancellation must repeat its original's whole line: the parser keeps a digest of each
-  trade line (`TradeFields::line_digest`, a new field) and the store keeps it with the report. A
-  reviewed replacement in `ingestion.replacements` withdraws the version it replaces from the
-  batch after the review. Replaying from empty gives identical tables. Store migration 4 adds
+  trade line (`TradeFields::line_digest`, a new field) and the store keeps it with the report;
+  for reports stored earlier it is rebuilt from the kept line and header. One version of a
+  logical file counts at a time: a later version is held until a review in
+  `ingestion.replacements` names it the replacement, which takes effect at once. Replaying from empty gives identical tables. Store migration 4 adds
   `market.trade_lifecycle`, `serving_v2.series_minute`, `line_digest` on trade reports and
   `effective_batch` on replacements.
 - The Python collector resumes correction checks after a restart, distinguishes unknown

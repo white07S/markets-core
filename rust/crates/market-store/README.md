@@ -134,18 +134,22 @@ minutes, recounts each series and minute it touched as published, and advances
 at head Q are a function of batches 1..=Q and the replacements that count by
 then, so replaying from empty gives the same rows.
 
-One version of a logical file counts at a time. A row inserted into
-`ingestion.replacements` (previous and replacement version of one feed and
-logical name) gets `effective_batch`, the batch after the ingestion head at
-the review. When the projector reaches the later of that batch and the
-replacement's own, the previous version is withdrawn: its reports become
-`replaced` in `market.trade_lifecycle` and leave their chains, and every bar,
-count and latest row it was in is recomputed without it.
+One version of a logical file counts at a time. A version committed after
+another version of its logical file is held: listed in
+`market.uncounted_versions`, its reports `held`, it counts nowhere. A row
+inserted into `ingestion.replacements` (previous and replacement version of one
+feed and logical name) gets `effective_batch`, the ingestion head at the review.
+As soon as Q has reached it, the next projector call applies the review under
+its own feed, with no later batch needed: the previous version is withdrawn
+(its reports `replaced`) and the replacement released, and every bar, count and
+latest row either was in is recomputed.
 
 A cancellation is matched against its original on the whole line: each trade
 report keeps `line_digest`, the SHA-256 the parser takes of its line apart from
-the publication and distribution times and the `CANC` and `AMND` flags.
-Reports committed before migration 4 have none, so no cancellation matches them.
+the publication and distribution times and the `CANC` and `AMND` flags. For a
+report committed before migration 4, which has none, the projector takes the
+same digest of its kept raw line read with its file's header
+(`market_ingest::trade_line_digest`).
 
 Nothing is held in memory between batches. After a crash or an error, Q and
 the tables are as the last committed batch left them, and the next call

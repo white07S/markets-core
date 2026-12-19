@@ -307,8 +307,9 @@ fn check(client: &mut Client, sql: &str) -> Result {
     Ok(())
 }
 
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "market.trade_lifecycle",
+    "market.uncounted_versions",
     "serving_v2.latest_quote",
     "serving_v2.latest_trade",
     "serving_v2.quote_minute",

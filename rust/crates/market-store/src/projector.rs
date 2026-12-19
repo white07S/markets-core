@@ -3,15 +3,17 @@
 //!
 //! ```text
 //! project_next ─ one transaction, one projector at a time (advisory lock)
+//!   ├─ reviews due by Q: withdraw the replaced version, release its replacement
 //!   ├─ Q + 1 ≤ I, else up to date
-//!   ├─ versions whose reviewed replacement counts from this batch: withdrawn
-//!   ├─ the batch's events, rebuilt into domain values
+//!   ├─ the batch's events, rebuilt into domain values (held if an earlier version of
+//!   │    their logical file has a batch)
 //!   ├─ trade chains (echo-tid-chain v1) of the batch's and the withdrawn transaction ids
 //!   │    → trade_lifecycle
 //!   ├─ every minute whose effective trades changed → trade_minute, latest_trade,
 //!   │    then its day → venue_day, currency_day
 //!   ├─ every minute with new or withdrawn quotes → quote_minute; latest_quote
 //!   ├─ every series and minute counted in (as published) → series_minute, feed_minute, feed_day
+//!   ├─ reviews due by Q + 1, as above
 //!   └─ Q = Q + 1, conditional on the Q read
 //! ```
 //!
@@ -21,11 +23,13 @@
 //! therefore a function of batches 1..=Q and of the reviewed replacements that count by then,
 //! and replaying from empty gives the same rows.
 //!
-//! **Replacements.** One version of a logical file counts at a time. A row of
-//! `ingestion.replacements` takes effect at the later of the batch after its review (recorded as
-//! `effective_batch` when it is inserted) and the replacement's own batch: from then the replaced
-//! version's reports are `replaced` and its quotes and reports count nowhere. A review with no
-//! later batch waits for the next one.
+//! **Replacements.** One version of a logical file counts at a time. A version committed after
+//! another of its logical file is held (`market.uncounted_versions`) and counts nowhere until a
+//! row of `ingestion.replacements` names it the replacement. The review counts from the
+//! ingestion head at its insertion (`effective_batch`): the projector applies it at the next call
+//! once Q has reached that batch, without waiting for another batch, under the review's own
+//! feed. The replaced version is then withdrawn and the replacement released. A replay applies
+//! the review right after that batch, so it changes the same rows with the same batch number.
 //!
 //! **Recovery.** Nothing is kept in memory between batches: the state is the tables, committed
 //! with Q in one transaction. A crash leaves Q at the last batch fully applied, and the next call
@@ -122,7 +126,8 @@ impl std::error::Error for ProjectError {
 }
 
 /// Applies the batch after Q, if one is committed, in one transaction of its own on `client`,
-/// durably before it returns.
+/// durably before it returns. Reviews of replacements that count by Q are applied first, so a
+/// review needs no later batch to show.
 ///
 /// # Errors
 /// [`ProjectError`] leaves Q and every table as they were; a retry is safe.
@@ -138,11 +143,17 @@ pub fn project_next(client: &mut Client) -> Result<Step, ProjectError> {
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(IdError::NotPositive(0))?;
+    let head = projected.map(BatchId::new).transpose()?;
+    if let Some(head) = head {
+        apply_reviews(&mut tx, head)?;
+    }
     if ingested.is_none_or(|ingested| next > ingested) {
-        return Ok(Step::UpToDate(projected.map(BatchId::new).transpose()?));
+        tx.commit()?;
+        return Ok(Step::UpToDate(head));
     }
     let batch = BatchId::new(next)?;
     Projection::open(&mut tx, batch)?.run()?;
+    apply_reviews(&mut tx, batch)?;
     tx.execute(
         "UPDATE ingestion.projection_work
             SET projected_ns = (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000
@@ -160,6 +171,35 @@ pub fn project_next(client: &mut Client) -> Result<Step, ProjectError> {
     }
     tx.commit()?;
     Ok(Step::Projected(batch))
+}
+
+/// Applies the reviews that count by `at` and are not applied yet, each under its own feed, with
+/// `at` as the batch that changed what they change.
+fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId) -> Result<(), ProjectError> {
+    let due = tx.query(
+        "SELECT r.previous_id, r.replacement_id, r.feed_id::text FROM ingestion.replacements r
+          WHERE r.effective_batch <= $1
+            AND NOT EXISTS (SELECT 1 FROM market.uncounted_versions u
+                             WHERE u.file_version_id = r.previous_id AND u.reason = 'replaced')
+          ORDER BY r.effective_batch, r.previous_id",
+        &[&at.get()],
+    )?;
+    for review in due {
+        let (previous, replacement, feed): (i64, i64, String) =
+            (review.try_get(0)?, review.try_get(1)?, review.try_get(2)?);
+        let mut projection = Projection {
+            tx: &mut *tx,
+            batch: at,
+            feed,
+            version: previous,
+            received: 0,
+            keys: SeriesKeys::default(),
+        };
+        let mut changes = projection.withdraw(previous)?;
+        let quotes = projection.release(replacement, &mut changes)?;
+        projection.recompute(Vec::new(), &quotes, changes)?;
+    }
+    Ok(())
 }
 
 /// Applies every committed batch after Q, one transaction each, until Q reaches I. Returns Q.
@@ -183,30 +223,26 @@ fn unchained() -> ProjectError {
 /// A (series, minute) whose bars must be recomputed.
 type MinuteKey = (SeriesId, UtcNanos);
 
-/// The file versions [`ingestion.replacements`] withdraws at a batch, and what they counted in.
+/// What a review changes besides the batch's own events, to be recomputed.
 #[derive(Debug, Default)]
-struct Withdrawn {
-    /// The withdrawn versions.
-    versions: Vec<i64>,
-    /// Minutes of their reports and quotes as published.
+struct Changes {
+    /// Versions withdrawn.
+    withdrawn: Vec<i64>,
+    /// Minutes of reports and quotes as published.
     counts: BTreeSet<MinuteKey>,
-    /// Minutes where one of their reports was effective.
+    /// Minutes where a report was or becomes effective.
     trade_minutes: BTreeSet<MinuteKey>,
-    /// Minutes of their quotes.
+    /// Minutes of quotes.
     quote_minutes: BTreeSet<MinuteKey>,
-    /// Transaction ids of their reports, whose chains resolve again without them.
+    /// Transaction ids whose chains resolve again.
     transactions: BTreeSet<String>,
 }
 
-/// The file versions withdrawn by a reviewed replacement as of batch `$n` (`param`): a replacement
-/// counts from the later of the batch after its review and its own batch.
-fn replaced(param: &str) -> String {
-    format!(
-        "SELECT r.previous_id FROM ingestion.replacements r
-           JOIN ingestion.batches b ON b.file_version_id = r.replacement_id
-          WHERE greatest(r.effective_batch, b.batch_id) <= {param}"
-    )
-}
+/// The stored status of a report of a held version.
+const HELD: &str = "held";
+
+/// The file versions that count nowhere: held until their review, or replaced.
+const UNCOUNTED: &str = "SELECT file_version_id FROM market.uncounted_versions";
 
 fn plus(at: UtcNanos, span: i64) -> Result<i64, ProjectError> {
     at.nanos()
@@ -234,6 +270,8 @@ struct Projection<'a, 'c> {
     tx: &'a mut Transaction<'c>,
     batch: BatchId,
     feed: String,
+    /// The batch's file version (for a review, the version withdrawn).
+    version: i64,
     received: i64,
     keys: SeriesKeys,
 }
@@ -241,7 +279,7 @@ struct Projection<'a, 'c> {
 impl<'a, 'c> Projection<'a, 'c> {
     fn open(tx: &'a mut Transaction<'c>, batch: BatchId) -> Result<Self, ProjectError> {
         let row = tx.query_one(
-            "SELECT f.feed_id::text, f.received_ns
+            "SELECT f.feed_id::text, f.received_ns, f.file_version_id
                FROM ingestion.batches b JOIN ingestion.file_versions f ON f.file_version_id = b.file_version_id
               WHERE b.batch_id = $1",
             &[&batch.get()],
@@ -251,6 +289,7 @@ impl<'a, 'c> Projection<'a, 'c> {
             batch,
             feed: row.try_get(0)?,
             received: row.try_get(1)?,
+            version: row.try_get(2)?,
             keys: SeriesKeys::default(),
         })
     }
@@ -272,8 +311,48 @@ impl<'a, 'c> Projection<'a, 'c> {
                 _ => return Err(ProjectError::Stored("stream".to_owned())),
             }
         }
-        let withdrawn = self.withdraw()?;
-        let mut counts = withdrawn.counts;
+        if self.held()? {
+            return self.hold(&trades);
+        }
+        self.recompute(trades, &quotes, Changes::default())
+    }
+
+    /// Whether the batch's version comes after another version of its logical file with a batch:
+    /// it then counts only once a review names it the replacement.
+    fn held(&mut self) -> Result<bool, ProjectError> {
+        Ok(self
+            .tx
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM ingestion.file_versions me
+                       JOIN ingestion.file_versions f
+                         ON f.feed_id = me.feed_id AND f.logical_name = me.logical_name
+                       JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
+                      WHERE me.file_version_id = $1 AND b.batch_id < $2)",
+                &[&self.version, &self.batch.get()],
+            )?
+            .try_get(0)?)
+    }
+
+    /// Records a held version: its reports, all `held`, and the version among the uncounted.
+    fn hold(&mut self, trades: &[StoredTrade]) -> Result<(), ProjectError> {
+        self.tx.execute(
+            "INSERT INTO market.uncounted_versions (file_version_id, reason, changed_batch)
+             VALUES ($1, 'held', $2)",
+            &[&self.version, &self.batch.get()],
+        )?;
+        self.record(trades, &BTreeMap::new(), &mut BTreeSet::new(), true)
+    }
+
+    /// Applies new reports and quotes (the batch's, or a released version's) and recomputes
+    /// everything they and `changes` touch.
+    fn recompute(
+        &mut self,
+        trades: Vec<StoredTrade>,
+        quotes: &[(SeriesId, QuoteEvent)],
+        changes: Changes,
+    ) -> Result<(), ProjectError> {
+        let mut counts = changes.counts;
         counts.extend(
             quotes
                 .iter()
@@ -284,38 +363,98 @@ impl<'a, 'c> Projection<'a, 'c> {
                 .iter()
                 .map(|trade| (trade.series, minute_of(trade.event.ordering_key().at))),
         );
-        let mut minutes = self.lifecycles(trades, &withdrawn.transactions)?;
-        minutes.extend(withdrawn.trade_minutes);
+        let mut minutes = self.lifecycles(trades, &changes.transactions)?;
+        minutes.extend(changes.trade_minutes);
         self.trade_minutes(&minutes)?;
         self.latest_trades(minutes.iter().map(|&(series, _)| series).collect())?;
         let days: BTreeSet<UtcNanos> = minutes.iter().map(|&(_, minute)| day_of(minute)).collect();
         for day in days {
             self.breakdowns(day)?;
         }
-        self.quotes(&quotes, withdrawn.quote_minutes, &withdrawn.versions)?;
+        self.quotes(quotes, changes.quote_minutes, &changes.withdrawn)?;
         self.counts(&counts)?;
         Ok(())
     }
 
-    /// Withdraws the file versions whose reviewed replacement counts from this batch: their
-    /// reports leave their chains (status `replaced`), and what they counted in is returned to
-    /// be recomputed without them.
-    fn withdraw(&mut self) -> Result<Withdrawn, ProjectError> {
-        let mut withdrawn = Withdrawn::default();
+    /// Releases a held version a review names the replacement: its reports join their chains
+    /// (resolved again with the rest) and its quotes are returned to be applied.
+    fn release(
+        &mut self,
+        version: i64,
+        changes: &mut Changes,
+    ) -> Result<Vec<(SeriesId, QuoteEvent)>, ProjectError> {
+        let released = self.tx.execute(
+            "DELETE FROM market.uncounted_versions WHERE file_version_id = $1 AND reason = 'held'",
+            &[&version],
+        )?;
+        if released == 0 {
+            return Ok(Vec::new());
+        }
+        let reports = self.tx.query(
+            "UPDATE market.trade_lifecycle
+                SET status = CASE WHEN transaction_id IS NULL THEN 'effective' ELSE 'unresolved' END
+                               ::market.trade_status,
+                    changed_batch = $1
+              WHERE file_version_id = $2 AND status = 'held'
+             RETURNING series_id, at_ns, bar_ns, transaction_id::text",
+            &[&self.batch.get(), &version],
+        )?;
+        for report in reports {
+            let series = SeriesId::new(report.try_get(0)?)?;
+            changes
+                .counts
+                .insert((series, minute_of(UtcNanos::from_nanos(report.try_get(1)?))));
+            match report.try_get::<_, Option<String>>(3)? {
+                Some(id) => {
+                    changes.transactions.insert(id);
+                }
+                None => {
+                    changes
+                        .trade_minutes
+                        .insert((series, minute_of(UtcNanos::from_nanos(report.try_get(2)?))));
+                }
+            }
+        }
+        let row = self.tx.query_one(
+            "SELECT b.batch_id, f.received_ns FROM ingestion.batches b
+               JOIN ingestion.file_versions f ON f.file_version_id = b.file_version_id
+              WHERE b.file_version_id = $1",
+            &[&version],
+        )?;
+        let (batch, received): (i64, i64) = (row.try_get(0)?, row.try_get(1)?);
+        let range = self.tx.query_one(
+            "SELECT min(first_ns), max(last_ns) FROM ingestion.affected_ranges
+              WHERE batch_id = $1 AND stream = 'quote'",
+            &[&batch],
+        )?;
+        match (
+            range.try_get::<_, Option<i64>>(0)?,
+            range.try_get::<_, Option<i64>>(1)?,
+        ) {
+            (Some(first), Some(last)) => self.quotes_of(batch, first, last, received),
+            (_, _) => Ok(Vec::new()),
+        }
+    }
+
+    /// Withdraws a version a review replaces: its reports leave their chains (status
+    /// `replaced`), and what it counted in is returned to be recomputed without it.
+    fn withdraw(&mut self, version: i64) -> Result<Changes, ProjectError> {
+        let mut withdrawn = Changes::default();
+        self.tx.execute(
+            "INSERT INTO market.uncounted_versions (file_version_id, reason, changed_batch)
+             VALUES ($1, 'replaced', $2)
+             ON CONFLICT (file_version_id) DO UPDATE SET reason = 'replaced', changed_batch = $2",
+            &[&version, &self.batch.get()],
+        )?;
         let pending = self.tx.query(
-            "SELECT r.previous_id, p.batch_id, f.received_ns
-               FROM ingestion.replacements r
-               JOIN ingestion.batches b ON b.file_version_id = r.replacement_id
-               JOIN ingestion.batches p ON p.file_version_id = r.previous_id
-               JOIN ingestion.file_versions f ON f.file_version_id = r.previous_id
-              WHERE greatest(r.effective_batch, b.batch_id) = $1
-              ORDER BY r.previous_id",
-            &[&self.batch.get()],
+            "SELECT b.batch_id, f.received_ns FROM ingestion.batches b
+               JOIN ingestion.file_versions f ON f.file_version_id = b.file_version_id
+              WHERE b.file_version_id = $1",
+            &[&version],
         )?;
         for row in pending {
-            let (version, batch, received): (i64, i64, i64) =
-                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
-            withdrawn.versions.push(version);
+            let (batch, received): (i64, i64) = (row.try_get(0)?, row.try_get(1)?);
+            withdrawn.withdrawn.push(version);
             let reports = self.tx.query(
                 "WITH old AS (
                      SELECT file_version_id, line, status FROM market.trade_lifecycle
@@ -426,6 +565,19 @@ impl<'a, 'c> Projection<'a, 'c> {
 
     /// The batch's quotes, kept on time or late.
     fn batch_quotes(&mut self, first: i64, last: i64) -> Result<Vec<(SeriesId, QuoteEvent)>, ProjectError> {
+        let (batch, received) = (self.batch.get(), self.received);
+        self.quotes_of(batch, first, last, received)
+    }
+
+    /// The quotes of `batch`, whose events lie between `first` and `last` and whose file was
+    /// received at `received`.
+    fn quotes_of(
+        &mut self,
+        batch: i64,
+        first: i64,
+        last: i64,
+        received: i64,
+    ) -> Result<Vec<(SeriesId, QuoteEvent)>, ProjectError> {
         let sql = format!(
             "SELECT {QUOTE} FROM market.quote_events t
               WHERE t.feed_id = $1::text AND t.batch_id = $2
@@ -435,10 +587,9 @@ impl<'a, 'c> Projection<'a, 'c> {
               WHERE t.stream = 'quote' AND t.feed_id = $1::text AND t.batch_id = $2
                 AND t.chunk_time = market.floor_micros($5)"
         );
-        let rows = self.tx.query(
-            &sql,
-            &[&self.feed, &self.batch.get(), &first, &last, &self.received],
-        )?;
+        let rows = self
+            .tx
+            .query(&sql, &[&self.feed, &batch, &first, &last, &received])?;
         self.decode_quotes(&rows)
     }
 
@@ -457,7 +608,7 @@ impl<'a, 'c> Projection<'a, 'c> {
               WHERE s.series_id = k.series AND s.minute = market.floor_micros(k.minute)",
             &[&series, &starts],
         )?;
-        let replaced = replaced("$2");
+        let replaced = UNCOUNTED;
         self.tx.execute(
             &format!(
                 "INSERT INTO serving_v2.series_minute
@@ -478,7 +629,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                                  AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
                               UNION ALL
                               SELECT false, l.file_version_id FROM market.trade_lifecycle l
-                               WHERE l.series_id = k.series AND l.status <> 'replaced'
+                               WHERE l.series_id = k.series AND l.status NOT IN ('replaced', 'held')
                                  AND l.at_ns >= k.minute AND l.at_ns < k.minute + {MINUTE_NS}) e
                         JOIN ingestion.file_versions f ON f.file_version_id = e.file_version_id
                        WHERE e.file_version_id NOT IN ({replaced})) c
@@ -553,7 +704,8 @@ impl<'a, 'c> Projection<'a, 'c> {
         } else {
             let feed = self.feed.clone();
             self.projected_trades(
-                "l.feed_id = $1::text AND l.transaction_id = ANY($2::text[]) AND l.status <> 'replaced'",
+                "l.feed_id = $1::text AND l.transaction_id = ANY($2::text[])
+                 AND l.status NOT IN ('replaced', 'held')",
                 &[&feed, &ids],
             )?
         };
@@ -593,7 +745,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                 &[&self.batch.get(), &changed.0, &changed.1, &changed.2],
             )?;
         }
-        self.record(&trades, &decided, &mut minutes)?;
+        self.record(&trades, &decided, &mut minutes, false)?;
         Ok(minutes)
     }
 
@@ -603,6 +755,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         trades: &[StoredTrade],
         decided: &BTreeMap<SourceRow, TradeStatus>,
         minutes: &mut BTreeSet<MinuteKey>,
+        held: bool,
     ) -> Result<(), ProjectError> {
         if trades.is_empty() {
             return Ok(());
@@ -624,12 +777,14 @@ impl<'a, 'c> Projection<'a, 'c> {
         for trade in trades {
             let fields = trade.event.fields();
             let key = trade.event.ordering_key();
-            let status = match &fields.transaction_id {
-                None => TradeStatus::Effective,
-                Some(_) => decided.get(&fields.source).copied().ok_or_else(unchained)?,
+            // A held report is in no chain: its status is not the rule's.
+            let status = match (&fields.transaction_id, held) {
+                (_, true) => HELD,
+                (None, false) => TradeStatus::Effective.code(),
+                (Some(_), false) => decided.get(&fields.source).copied().ok_or_else(unchained)?.code(),
             };
             let at = bar_time(&trade.event);
-            if status == TradeStatus::Effective {
+            if status == TradeStatus::Effective.code() {
                 minutes.insert((trade.series, minute_of(at)));
             }
             c.fv.push(fields.source.file_version.get());
@@ -642,7 +797,7 @@ impl<'a, 'c> Projection<'a, 'c> {
             c.bar.push(at.nanos());
             c.transaction
                 .push(fields.transaction_id.as_ref().map(|id| id.as_str()));
-            c.status.push(status.code());
+            c.status.push(status);
         }
         let version = i32::from(lifecycle::RULE_VERSION);
         self.tx.execute(
@@ -935,7 +1090,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         }
         for (series, minute) in minutes {
             let end = plus(minute, MINUTE_NS)?;
-            let replaced = replaced("$2");
+            let replaced = UNCOUNTED;
             let sql = format!(
                 "SELECT {QUOTE} FROM market.quote_events t
                   WHERE t.series_id = $1 AND t.batch_id <= $2
@@ -1048,7 +1203,7 @@ impl<'a, 'c> Projection<'a, 'c> {
     fn refresh_latest_quote(&mut self, series: SeriesId) -> Result<(), ProjectError> {
         let columns = "file_version_id, line, series_id, source_sequence, scheme, instrument, distributed_ns,
                        bid, bid_unit, bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size";
-        let replaced = replaced("$2");
+        let replaced = UNCOUNTED;
         let rows = self.tx.query(
             &format!(
                 "SELECT {QUOTE} FROM (
