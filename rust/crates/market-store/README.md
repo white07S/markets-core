@@ -55,12 +55,33 @@ cluster-wide role names and refuses pre-existing roles with those names.
 | `markets_read` | None |
 | `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads |
 | `markets_publish` | Advance the verified head |
-| `markets_evict` | Call `market.drop_chunks(target, before_time, after_time)` for event and minute bar hypertables |
+| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through)` (migration 8) |
 
-The last function delegates a bounded TimescaleDB drop to the owner without
-giving the caller ownership. For example, after checking archive coverage and
-leases, use `SELECT market.drop_chunks('market.quote_events', '2025-01-02 00:00Z', '2025-01-01 00:00Z');`.
-The caller owns those safety checks. The migration does not schedule eviction.
+## Evict a day
+
+Migration 8 lets the eviction role drop event chunks only through
+`market.evict_day(target_day, through)`, a function that runs as the owner (the
+role's earlier `market.drop_chunks` grant is revoked). `target_day` is a UTC day
+as days since 1970-01-01, `through` the release head B the caller verified
+against. In the caller's transaction it:
+
+1. takes `ingestion.heads` in ACCESS EXCLUSIVE mode (`market.lock_for_eviction()`,
+   which the caller may call first to hold the lock while it checks more);
+2. refuses (SQLSTATE `55000`, nothing dropped) unless B is `through`, the
+   release ending at B is recorded, no row of the day in `market.quote_events`,
+   `market.trade_reports` or `market.late_events` is in a batch after B, and,
+   for each table, each release's rows of the day are as many as the
+   `ingestion.release_files` row of that release, table and day records;
+3. drops the day's chunks of the three tables, checks that no row of the day is
+   left (a chunk not aligned to the day is refused), and records the day, B and
+   the rows dropped per table in `ingestion.evictions`. It returns the rows
+   dropped per table.
+
+It does not compare the rows with the archive's objects: that is the caller's
+part (`markets-evict` verifies every file again just before). The trade
+lifecycle, file versions, reviews and serving tables stay. The highest
+`through_batch` in `ingestion.evictions` is how far the store no longer holds
+every row of its batches. Every role may read `ingestion.evictions`.
 
 ## Commit a file version
 
@@ -176,6 +197,12 @@ the tables are as the last committed batch left them, and the next call
 projects the batch after Q. A batch that keeps failing stops the projection
 there, visible as I − Q.
 
+A batch that would recompute anything of an evicted day (a minute of it, a
+chain with a report whose row is gone, the quotes of a withdrawn or released
+version there, a latest quote found again among older events) is refused with
+`ProjectError::Evicted(day)`: its rows are not in the store to recompute from,
+and rebuilding them from the archive is not implemented. Q stays before it.
+
 | Table | Rows |
 | --- | --- |
 | `latest_quote` | The latest quote per series in the ordering key, with its status (`two_sided`, `crossed`, `bid_only`, `offer_only`, `empty`). |
@@ -194,7 +221,11 @@ linked to instruments.
 
 `market_store::recent::Snapshot` reads the recent store for `market-query`, under the
 `markets_read` role, in one read-only REPEATABLE READ transaction, so the heads and every row
-read are of the same committed state. `Snapshot::open(&mut client)?` starts it and
+read are of the same committed state. Its first statement locks `ingestion.heads` in ACCESS
+SHARE mode, before the snapshot is taken: an eviction holding that row has then either
+committed or not dropped anything, and it waits for open snapshots to end. A read of trade
+reports or quotes of a range of batches that includes a batch up to the last one evicted
+(`Snapshot::evicted`) fails with `ReadError::Evicted`: read those batches from the archive. `Snapshot::open(&mut client)?` starts it and
 `close()` ends it. It reads the heads (B, the release head, included); the feed of each series;
 and, for a range of batches (after one, up to another, so that a caller can read the batches up
 to B from the archive), trade reports by series and time (execution or publication), every
@@ -238,7 +269,7 @@ role may read them. Two triggers keep them whole:
 - It reads the manifest up to B.
 - It locates trade reports in `market.trade_lifecycle`: by series and time, or by chain (feed
   and transaction id). Each location gives the batch, whether the report is late, the UTC day
-  of its partition clock, the file version and the line. Eviction must keep this table.
+  of its partition clock, the file version and the line. Eviction keeps this table.
 - It rebuilds archived rows (`TRADE_COLUMNS`, `QUOTE_COLUMNS`) into events with the same
   decoding as the store's own rows (`projector::rows`, read through a `Columns` trait), adding
   each file's availability and header and each series key.

@@ -321,7 +321,7 @@ release and content, and registered in the catalog after their upload has been v
 release id is the batch range; the release log is the catalog's tagged snapshots and its
 `releases` table, and B in `ingestion.heads` is the only pointer. Verification compares row
 counts and an order-independent digest of the row values per table, UTC day and series, and
-re-reads every object's length and digest by HEAD. Eviction is not implemented yet.
+re-reads every object's length and digest by HEAD.
 
 **Decided** for reading releases (`market-archive`): readers never read the DuckLake catalog.
 `markets-archive` records each release in the store (`ingestion.releases`,
@@ -331,6 +331,24 @@ and a reader sees exactly the files B names. Trade reports are located through
 file versions and the reviews. A reader fetches the one file per report it needs, checks it
 against the recorded length and SHA-256, and rebuilds rows by the store's own rules. Quotes are
 found by day, and in late-event files by the distribution times recorded for their quotes.
+
+**Decided** for eviction (`markets-evict`, [README](../README.md#eviction)): a UTC day is the
+unit, all three event tables together, and eviction runs only as the eviction role, through one
+function of the store (`market.evict_day`) that checks and records what it drops. A day goes when
+it is older than `evict.keep_days`, every event row of it is in a batch up to B, and each
+release's rows of it are those of the file that release recorded for the day; the files are
+verified again against the store (object, length, SHA-256, replay order, rows and digest per
+series) just before. The drop holds the release head's row exclusively: every reader of the
+recent store locks that row before its snapshot, so no reader is in a snapshot that still needs
+the rows (this is the lease of section 8 for the recent store), and none starts one until the
+drop commits. The drop and `ingestion.evictions` (day and B at the drop) commit together. The
+highest B recorded there is how far the recent store no longer holds every row of its batches:
+it refuses to read them, so only a release answers for them. A correction routed to an evicted
+day lands in the store again and is evicted again once released. The serving tables are kept,
+and the projector refuses a batch that would recompute an evicted day rather than recompute it
+from incomplete rows; **Open:** rebuilding such a day's serving rows from the release plus the
+newer events (section 6). Not checked yet: catalog backups, reconciliation defects and an
+overlap period; `evict.keep_days` stands for the warm retention and the overlap.
 
 ## 10. Research from Python and Rust
 

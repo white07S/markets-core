@@ -10,12 +10,13 @@ use toml::{Table, Value};
 use crate::SettingsError;
 
 /// The sections of `markets.toml`, as `python/src/markets_core/settings.py` knows them.
-pub const SECTIONS: [&str; 9] = [
+pub const SECTIONS: [&str; 10] = [
     "database",
     "collector",
     "originals",
     "s3",
     "archive",
+    "evict",
     "retention",
     "api",
     "names",

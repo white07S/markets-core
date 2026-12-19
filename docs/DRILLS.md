@@ -13,6 +13,7 @@ on every pull request.
 | `database_unavailable` | the database goes away while the feed publishes new files | verified bytes wait in the landing area up to its limit; once the database is back, each file is committed once |
 | `restart_mid_batch` | the engine is killed (SIGKILL) halfway through a commit, then halfway through a projection | no file is lost or committed twice; freshness is reported only once the committed state is recovered |
 | `corrupted_landing_file` | kept files are damaged on disk while the engine is stopped | a damaged file is refused and kept for review; no figure changes; the engine still becomes ready |
+| `eviction_interrupted` | `markets-evict` is killed (SIGKILL) halfway through dropping a day | the day is whole again and nothing is recorded; the next run evicts it; every answer read through the archive is unchanged, and the store alone refuses rather than answer without the rows |
 
 ## Running them
 
@@ -32,12 +33,14 @@ database `markets_engine_test`, the store's roles (`markets_ingest`, `markets_re
 exists. A drill asked for without it fails rather than skips. Run together (`-- --ignored`),
 the drills take turns.
 
-`archive_unavailable` also runs `markets-archive`: set `MARKETS_DRILL_ARCHIVE` to its path, with
-the DuckDB extensions installed beforehand:
+`archive_unavailable` and `eviction_interrupted` also run `markets-archive`: set
+`MARKETS_DRILL_ARCHIVE` to its path, with the DuckDB extensions installed beforehand;
+`eviction_interrupted` runs `markets-evict` too, from `MARKETS_DRILL_EVICT`:
 
 ```sh
 (cd python && uv sync && uv run markets-archive --install-extensions)
 export MARKETS_DRILL_ARCHIVE=$PWD/python/.venv/bin/markets-archive
+export MARKETS_DRILL_EVICT=$PWD/python/.venv/bin/markets-evict
 ```
 
 ## What each drill does
@@ -58,9 +61,9 @@ drill that takes the run's first upload and hangs. The drill checks that:
   (`ingestion.heads.verified` stays empty), naming the failed upload;
 - every event row is still in the store.
 
-Eviction is not implemented yet ([DESIGN.md, section 9](DESIGN.md#9-the-archive-publish-verify-then-evict)).
-It may only drop what a verified release covers, and the release head B is what says so; the
-drill therefore checks that B does not move while the archive is unavailable.
+Eviction ([DESIGN.md, section 9](DESIGN.md#9-the-archive-publish-verify-then-evict)) may only
+drop what a verified release covers, and the release head B is what says so; the drill therefore
+checks that B does not move while the archive is unavailable.
 
 ### Database unavailable
 
@@ -138,3 +141,23 @@ Both collectors write the record (`markets_core.originals` and the engine's land
 first version kept without one, by a version of either from before records, is read as it is;
 a damaged one is then taken as a new version of its file, which is held until a review and
 counts in no figure, unless no version of that file was committed before.
+
+### Eviction interrupted
+
+The engine takes in two files (I = Q = 2); their batches are dated a day back, and
+`markets-archive` publishes them to an S3 stand-in in the drill, which holds objects in memory
+(B = 2). `markets-evict` runs with `evict.keep_days = 1`, logged in with the `markets_evict`
+role. The drill checks that:
+
+- the query layer answers the day's quotes and trades the same from the store alone and through
+  the archive (`market_archive::Lake` reading the stand-in), naming release 2;
+- `markets-evict --dry-run` says the day would go and why it is safe, and drops nothing;
+- **killed mid-eviction:** the drill holds a lock on `ingestion.evictions`, so a run drops the
+  day's chunks in its transaction and then waits to record the eviction; it is killed there
+  (SIGKILL) and the lock released. Once its session has ended, every event row is still in the
+  store, no eviction is recorded, the heads are as they were, the store alone answers as before,
+  and the engine is ready;
+- the next run evicts the day: no event row of it is left, `ingestion.evictions` records it with
+  B = 2, the answers through the archive are exactly those of before, a reader of the store alone
+  gets `ReadError::Evicted` instead of an answer without the rows, and the engine is still
+  ready.

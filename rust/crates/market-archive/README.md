@@ -73,7 +73,10 @@ A request that meets any of them fails; it never answers from part of a release.
 - `market-query`'s `tests/store.rs` (TimescaleDB) publishes each batch as a release, evicts the
   released rows from the store, and checks that every answer is unchanged for every B. It
   covers trades on both bases, bars, quotes, four cutoffs and every pinned revision. It also
-  checks that changed and missing objects are refused.
+  checks that changed and missing objects are refused. Another test there evicts the day through
+  the store (`market.evict_day`) once the releases hold it, and checks every answer again.
+- The drill `eviction_interrupted` ([docs/DRILLS.md](../../../docs/DRILLS.md)) reads through
+  `Lake` and `S3` from an S3 stand-in, before and after `markets-evict` drops the day.
 
 ## Not yet
 

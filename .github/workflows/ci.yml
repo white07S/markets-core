@@ -78,14 +78,15 @@ jobs:
 
   # The failure drills (docs/DRILLS.md), one job each: the engine against TimescaleDB and a
   # stand-in feed, with one thing broken, and the outcome docs/DESIGN.md (section 12) promises
-  # checked. The archive drill also runs markets-archive, from the Python package.
+  # checked. The archive and eviction drills also run markets-archive (and markets-evict), from
+  # the Python package.
   drills:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        drill: [archive_unavailable, database_unavailable, restart_mid_batch, corrupted_landing_file]
+        drill: [archive_unavailable, database_unavailable, restart_mid_batch, corrupted_landing_file, eviction_interrupted]
     defaults:
       run:
         working-directory: rust
@@ -112,14 +113,15 @@ jobs:
         with:
           workspaces: rust
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: matrix.drill == 'archive_unavailable'
-      - name: markets-archive and its DuckDB extensions
-        if: matrix.drill == 'archive_unavailable'
+        if: matrix.drill == 'archive_unavailable' || matrix.drill == 'eviction_interrupted'
+      - name: markets-archive, markets-evict and DuckDB's extensions
+        if: matrix.drill == 'archive_unavailable' || matrix.drill == 'eviction_interrupted'
         working-directory: python
         run: |
           uv sync --locked
           uv run markets-archive --install-extensions
           echo "MARKETS_DRILL_ARCHIVE=$PWD/.venv/bin/markets-archive" >> "$GITHUB_ENV"
+          echo "MARKETS_DRILL_EVICT=$PWD/.venv/bin/markets-evict" >> "$GITHUB_ENV"
       - name: Drill ${{ matrix.drill }}
         run: cargo test --locked -p market-service --test drills -- --ignored --exact --nocapture ${{ matrix.drill }}
 

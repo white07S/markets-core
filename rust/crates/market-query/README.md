@@ -95,8 +95,13 @@ read (its last batch), or is absent when every row came from the recent store.
 - **No other release in its place.** `Archive::release(B)` returns the release ending at B
   or fails. An older release would leave batches out; a newer one would count them twice.
   The request then fails with `QueryError::Source(RouteError::Archive(_))`. It does not fall
-  back to the recent store, even though the recent store still holds every row until
-  eviction exists.
+  back to the recent store, which may no longer hold the rows.
+- **After eviction** (`markets-evict`), the recent store no longer holds the event rows of the
+  days it dropped, all in batches up to B. With an archive, those batches come from the
+  release, so every answer is the one given before. Without one (`Store::new`), a request that
+  reads a batch up to the last one evicted fails with
+  `QueryError::Source(RouteError::Recent(ReadError::Evicted(batch)))` rather than answer
+  without its rows. A request's snapshot holds an eviction back until it ends.
 - **Trade bars from the serving tables** are used on route A only. With a release, bars are
   computed from the rows read.
 
@@ -133,8 +138,8 @@ the recent store either keeping or no longer holding the released batches.
   rule has one version today, and coverage is read apart (`market_store::coverage`).
 - Paging of raw rows; a request is bounded by its series and range only.
 - Quote bars longer than a minute.
-- The lease that keeps a release's files from cleanup while it is read. Nothing is cleaned up
-  or evicted yet.
-- A fallback to the recent store when the archive cannot be read and the rows are still local:
-  this needs eviction's coverage floor to know they are.
+- The lease that keeps a release's files from cleanup while it is read. Nothing cleans them up
+  yet; a reader's snapshot already holds an eviction of the recent store back.
+- A fallback to the recent store when the archive cannot be read and the rows are still local
+  (`ingestion.evictions` says which days are not).
 - An HTTP surface.

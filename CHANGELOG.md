@@ -13,6 +13,25 @@ no stable API: a minor version may change any public item, and the entry says ho
   `archives_listed` (the engine's round log, and a debug line in `markets-collect`).
   Breaking (Rust): `FeedAdapter::discover` returns a `market_ingest::Discovery` (the listings
   and an `archives` count), and `Report` has the field `archives_listed`.
+- `markets-evict` (new program): drops the event rows of UTC days older than the new option
+  `evict.keep_days` from the store, one day at a time, once verified releases hold every row of
+  them. Before each day it verifies the release files again against the store; the drop holds
+  the release head's row exclusively and checks B and the store's rows again. `--dry-run` lists
+  what would go and why it is safe; `--day` takes one day. A release that fails verification
+  stops the run with exit status 1. New options: `evict.url`, `evict.password_env`,
+  `evict.keep_days` (required in `[evict]`), `evict.lock_timeout_seconds` (default 5). Run
+  `markets-archive` once before the first eviction, so every release up to B is recorded.
+- Store migration 8: `ingestion.evictions` records each evicted day and B at the drop;
+  `market.evict_day(day, through)` checks and drops a day, as the eviction role.
+  Breaking: `markets_evict` may no longer call `market.drop_chunks`.
+- Breaking (Rust): `market_store::recent::Snapshot` locks `ingestion.heads` before its snapshot
+  and refuses to read batches up to the last one evicted (`ReadError::Evicted`), so
+  `market_query::Store::new` fails instead of answering without evicted rows; with an archive
+  the answers are unchanged. The projector refuses a batch that would recompute an evicted day
+  (`ProjectError::Evicted`) instead of recomputing it from incomplete rows.
+- `markets-archive` verifies a release whose day was evicted (catalog restore) against the file
+  the store recorded for that day.
+- Failure drill `eviction_interrupted`: `markets-evict` killed mid-eviction.
 - Failure drills ([docs/DRILLS.md](docs/DRILLS.md)), one CI job each: the archive unavailable,
   the database unavailable, a restart mid-batch, a corrupted landing file.
 - `markets-engine`: while the database is unavailable, kept files wait in the landing area up

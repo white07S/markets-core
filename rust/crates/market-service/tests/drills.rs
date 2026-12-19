@@ -11,8 +11,10 @@
 //! Each creates and drops the database `markets_engine_test` and the `markets_*` roles, and
 //! refuses a cluster where they exist; they take turns when run together. Without
 //! `MARKETS_TEST_DATABASE_URL` a drill fails: it was asked for by name. `archive_unavailable`
-//! also needs `MARKETS_DRILL_ARCHIVE`, the path of the `markets-archive` program, with the
-//! DuckDB extensions installed (`markets-archive --install-extensions`).
+//! and `eviction_interrupted` also need `MARKETS_DRILL_ARCHIVE`, the path of the
+//! `markets-archive` program, with the DuckDB extensions installed
+//! (`markets-archive --install-extensions`); `eviction_interrupted` needs `MARKETS_DRILL_EVICT`,
+//! the path of `markets-evict`, as well.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -1104,6 +1106,480 @@ fn archive_unavailable() {
             .get(0);
         assert_eq!(verified, None);
         assert_eq!(event_rows(&mut admin), (rows(PRE.1) * 2, rows(POST.1), 0));
+
+        stop.stop();
+        assert!(engine.join().unwrap().is_ok());
+        feed_stop.stop();
+    });
+}
+
+/// One object of [`MemoryS3`]: its bytes and its `x-amz-meta-*` headers.
+struct Stored {
+    body: Vec<u8>,
+    metadata: Vec<(String, String)>,
+}
+
+/// An S3-compatible bucket held in memory on the loopback interface, for `markets-archive`,
+/// `markets-evict` (botocore and DuckDB) and `market_archive::S3`: PUT (with `If-None-Match`),
+/// HEAD, GET with or without a range, and ListObjectsV2 under a prefix, path style, signatures
+/// not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
+/// the MD5 of the bytes (as `python/tests/fake_s3.py`).
+struct MemoryS3 {
+    port: u16,
+}
+
+impl MemoryS3 {
+    const BUCKET: &'static str = "example-archive";
+
+    fn start() -> Self {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let objects: Mutex<BTreeMap<String, Stored>> = Mutex::default();
+        // Ends with the drill's process.
+        thread::spawn(move || {
+            for request in server.incoming_requests() {
+                Self::answer(request, &objects);
+            }
+        });
+        Self { port }
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The ETag of a single PUT: the MD5 of its bytes, hex, quoted.
+    fn etag(body: &[u8]) -> String {
+        let hex: String = md5::Md5::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("\"{hex}\"")
+    }
+
+    fn header(name: &str, value: &str) -> tiny_http::Header {
+        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+    }
+
+    fn reply(request: tiny_http::Request, status: u16, body: Vec<u8>, headers: Vec<tiny_http::Header>) {
+        let mut response = tiny_http::Response::from_data(body).with_status_code(status);
+        for header in headers {
+            response = response.with_header(header);
+        }
+        let _ = request.respond(response);
+    }
+
+    fn answer(mut request: tiny_http::Request, objects: &Mutex<BTreeMap<String, Stored>>) {
+        let url = request.url().to_owned();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let bucket = format!("/{}", Self::BUCKET);
+        let method = request.method().clone();
+        let field = |request: &tiny_http::Request, name: &str| {
+            request
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+                .map(|h| h.value.as_str().to_owned())
+        };
+        if path.trim_end_matches('/') == bucket {
+            // ListObjectsV2, in one page.
+            let prefix = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "prefix")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            let objects = objects.lock().unwrap();
+            let keys: Vec<&String> = objects.keys().filter(|k| k.starts_with(&prefix)).collect();
+            let contents: String = keys
+                .iter()
+                .map(|key| {
+                    assert!(
+                        !key.contains(['&', '<', '>']),
+                        "a key the listing would have to escape"
+                    );
+                    format!(
+                        "<Contents><Key>{key}</Key><Size>{}</Size></Contents>",
+                        objects[*key].body.len()
+                    )
+                })
+                .collect();
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>{}</Name><Prefix>{prefix}</Prefix>\
+                 <KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>",
+                Self::BUCKET,
+                keys.len()
+            );
+            return Self::reply(
+                request,
+                200,
+                body.into_bytes(),
+                vec![Self::header("Content-Type", "application/xml")],
+            );
+        }
+        let Some(key) = path.strip_prefix(&format!("{bucket}/")).map(str::to_owned) else {
+            return Self::reply(
+                request,
+                404,
+                b"<Error><Code>NoSuchBucket</Code></Error>".to_vec(),
+                Vec::new(),
+            );
+        };
+        match method {
+            tiny_http::Method::Put => {
+                if field(&request, "Content-Encoding").is_some_and(|v| v.contains("aws-chunked")) {
+                    return Self::reply(
+                        request,
+                        400,
+                        b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
+                        Vec::new(),
+                    );
+                }
+                let mut body = Vec::new();
+                io::Read::read_to_end(request.as_reader(), &mut body).unwrap();
+                let metadata = request
+                    .headers()
+                    .iter()
+                    .filter_map(|h| {
+                        let name = h.field.as_str().as_str().to_ascii_lowercase();
+                        name.strip_prefix("x-amz-meta-")
+                            .map(|name| (name.to_owned(), h.value.as_str().to_owned()))
+                    })
+                    .collect();
+                let etag = Self::etag(&body);
+                {
+                    let mut objects = objects.lock().unwrap();
+                    if field(&request, "If-None-Match").as_deref() == Some("*") && objects.contains_key(&key)
+                    {
+                        drop(objects);
+                        return Self::reply(
+                            request,
+                            412,
+                            b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+                            Vec::new(),
+                        );
+                    }
+                    objects.insert(key, Stored { body, metadata });
+                }
+                Self::reply(request, 200, Vec::new(), vec![Self::header("ETag", &etag)]);
+            }
+            tiny_http::Method::Head | tiny_http::Method::Get => {
+                let range = field(&request, "Range");
+                let (status, body, headers) = {
+                    let objects = objects.lock().unwrap();
+                    let Some(stored) = objects.get(&key) else {
+                        drop(objects);
+                        return Self::reply(
+                            request,
+                            404,
+                            b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                            Vec::new(),
+                        );
+                    };
+                    let length = stored.body.len();
+                    let mut headers = vec![
+                        Self::header("ETag", &Self::etag(&stored.body)),
+                        Self::header("Last-Modified", "Mon, 05 Jan 2026 00:00:00 GMT"),
+                        Self::header("Accept-Ranges", "bytes"),
+                    ];
+                    headers.extend(
+                        stored
+                            .metadata
+                            .iter()
+                            .map(|(name, value)| Self::header(&format!("x-amz-meta-{name}"), value)),
+                    );
+                    match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
+                        Some(range) if method == tiny_http::Method::Get => {
+                            let (start, end) = range.split_once('-').unwrap();
+                            let first: usize = start.parse().unwrap();
+                            let last = end.parse::<usize>().map_or(length - 1, |end| end.min(length - 1));
+                            headers.push(Self::header(
+                                "Content-Range",
+                                &format!("bytes {first}-{last}/{length}"),
+                            ));
+                            (206, stored.body[first..=last].to_vec(), headers)
+                        }
+                        _ => (200, stored.body.clone(), headers),
+                    }
+                };
+                // tiny_http sends no body for HEAD, and the whole object's length.
+                Self::reply(request, status, body, headers);
+            }
+            tiny_http::Method::Post
+            | tiny_http::Method::Delete
+            | tiny_http::Method::Connect
+            | tiny_http::Method::Options
+            | tiny_http::Method::Trace
+            | tiny_http::Method::Patch
+            | tiny_http::Method::NonStandard(_) => Self::reply(request, 405, Vec::new(), Vec::new()),
+        }
+    }
+}
+
+/// The configuration of `markets-archive` and `markets-evict` for the scratch store and `s3`:
+/// the server's administrator publishes; eviction logs in as the same user with the role
+/// `markets_evict` only, keeps one day, and waits up to two minutes for its lock.
+fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Option<String>) {
+    let address = server_address(&scratch.config);
+    let user = scratch.config.get_user().unwrap();
+    let password = scratch
+        .config
+        .get_password()
+        .map(|p| String::from_utf8(p.to_vec()).unwrap());
+    let password_env = if password.is_some() {
+        "password_env = \"DRILL_DATABASE_PASSWORD\"\n"
+    } else {
+        ""
+    };
+    let url = format!(
+        "postgresql://{user}@{}:{}/{SCRATCH}?sslmode=disable",
+        address.ip(),
+        address.port()
+    );
+    let config = work.join("markets.toml");
+    fs::write(
+        &config,
+        format!(
+            "[database]\nurl = \"{url}\"\n{password_env}\
+             [s3]\nbucket = \"{}\"\nendpoint = \"{}\"\nregion = \"us-east-1\"\n\
+             access_key_id_env = \"DRILL_S3_KEY_ID\"\nsecret_access_key_env = \"DRILL_S3_SECRET\"\n\
+             [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\n\
+             [evict]\nurl = \"{url}&options=-c%20role%3Dmarkets_evict\"\n{password_env}\
+             keep_days = 1\nlock_timeout_seconds = 120\n",
+            MemoryS3::BUCKET,
+            s3.endpoint(),
+            work.join("archive-work").display()
+        ),
+    )
+    .unwrap();
+    (config, password)
+}
+
+/// `program` (markets-archive or markets-evict) with `args`, under `config`, its standard
+/// output and error in `log`.
+fn python_program(
+    program: &Path,
+    args: &[&str],
+    config: &Path,
+    password: Option<&str>,
+    log: &Path,
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env("MARKETS_CONFIG", config)
+        .env("DRILL_S3_KEY_ID", "example-access")
+        .env("DRILL_S3_SECRET", "example-secret")
+        .stdout(fs::File::create(log.with_extension("out")).unwrap())
+        .stderr(fs::File::create(log).unwrap());
+    if let Some(password) = password {
+        command.env("DRILL_DATABASE_PASSWORD", password);
+    }
+    command
+}
+
+/// What a reader sees of the stand-in feed's day through the query layer with the archive:
+/// the batches up to B from the release, read from `s3` by `market_archive`, the rest from the
+/// store. Also the release read.
+fn archive_read(
+    scratch: &Scratch,
+    s3: &MemoryS3,
+) -> (
+    Vec<market_query::QuoteRow>,
+    Vec<market_query::TradeRow>,
+    Option<market_core::BatchId>,
+) {
+    let mut reader = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+    let manifest = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+    let bucket = market_archive::S3::new(
+        &s3.endpoint(),
+        MemoryS3::BUCKET,
+        "us-east-1",
+        ("example-access".to_owned(), "example-secret".to_owned()),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let mut lake = market_archive::Lake::new(manifest, bucket);
+    let request = day_request(&mut reader);
+    let mut store = Store::with_archive(&mut reader, &mut lake);
+    let quotes = store.quotes(&request).unwrap();
+    let trades = store.trades(&request).unwrap();
+    assert_eq!(quotes.released, trades.released);
+    (quotes.data, trades.data, trades.released)
+}
+
+/// Eviction interrupted: `markets-evict` is killed (SIGKILL) halfway through dropping a day, after
+/// its chunks are gone in its transaction and before the eviction is recorded. The day is whole
+/// again; the next run evicts it; every answer through the archive is the one the store gave
+/// while it held the rows, and the store alone refuses rather than answer without them.
+#[test]
+#[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
+fn eviction_interrupted() {
+    let program = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("eviction_interrupted needs {name}"))
+    };
+    let (archive, evict) = (program("MARKETS_DRILL_ARCHIVE"), program("MARKETS_DRILL_EVICT"));
+    let _turn = one_at_a_time();
+    let scratch = store();
+    let mut admin = scratch.admin();
+    let originals = tempfile::tempdir().unwrap();
+    let feed = Feed::new([PRE, POST]);
+    let feed_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = free_port();
+    let settings = drill_settings(
+        &feed_server,
+        originals.path(),
+        port,
+        scratch.as_login(LOGIN, PASSWORD),
+    );
+    let s3 = MemoryS3::start();
+    let work = tempfile::tempdir().unwrap();
+    let (config, password) = archive_config(&scratch, &s3, work.path());
+    let run = |program: &Path, args: &[&str], log: &str| {
+        let log = work.path().join(log);
+        let mut command = python_program(program, args, &config, password.as_deref(), &log);
+        let status = command.status().unwrap();
+        let said = format!(
+            "{}{}",
+            fs::read_to_string(log.with_extension("out")).unwrap(),
+            fs::read_to_string(&log).unwrap()
+        );
+        eprintln!("{}: {status}\n{said}", log.display());
+        (status, said)
+    };
+    let evictor_waiting = |admin: &mut Client| -> bool {
+        admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity
+                  WHERE datname = $1 AND application_name = 'markets-evict' AND wait_event_type = 'Lock'
+                    AND query LIKE '%evict_day%'",
+                &[&SCRATCH],
+            )
+            .unwrap()
+            .get::<_, i64>(0)
+            > 0
+    };
+    let evictor_sessions = |admin: &mut Client| -> i64 {
+        admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND application_name = 'markets-evict'",
+                &[&SCRATCH],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let evictions = |admin: &mut Client| -> Vec<(i32, i64)> {
+        admin
+            .query(
+                "SELECT day, through_batch FROM ingestion.evictions ORDER BY 1, 2",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+
+    let feed_stop = Stop::default();
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let stops = [&stop, &feed_stop];
+        let _stop_all = StopAll(&stops);
+        scope.spawn(|| feed.serve(&feed_server, &feed_stop));
+        let engine = scope.spawn(|| run_until(&settings, &stop));
+        eventually(60, "/readyz is 200", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+        eventually(60, "I = Q = 2", || {
+            (heads(&mut admin) == (Some(2), Some(2))).then_some(())
+        });
+        // As if committed a day earlier, so the nightly run has closed batches to publish.
+        admin
+            .execute(
+                "UPDATE ingestion.batches SET committed_ns = committed_ns - 86400000000000",
+                &[],
+            )
+            .unwrap();
+        let (status, _) = run(&archive, &[], "archive.log");
+        assert!(status.success(), "markets-archive publishes the release");
+        let verified: Option<i64> = admin
+            .query_one("SELECT verified FROM ingestion.heads", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(verified, Some(2));
+
+        // What the store answers while it holds every row, and the same through the archive.
+        let (quotes, trades) = warm_read(&scratch);
+        assert_eq!(i64::try_from(quotes.len()).unwrap(), rows(PRE.1));
+        assert_eq!(trade_ids(&trades), POST_TRADES);
+        let stored = event_rows(&mut admin);
+        assert_eq!(stored, (rows(PRE.1), rows(POST.1), 0));
+        let released = Some(market_core::BatchId::new(2).unwrap());
+        assert_eq!(
+            archive_read(&scratch, &s3),
+            (quotes.clone(), trades.clone(), released)
+        );
+
+        // The dry run says what would go and why, and drops nothing.
+        let (status, said) = run(&evict, &["--dry-run"], "evict-dry.log");
+        assert!(status.success());
+        assert!(said.contains(&format!("{DAY}: would evict")), "{said}");
+        assert!(said.contains("safe: B is batch 2"), "{said}");
+        assert_eq!(event_rows(&mut admin), stored);
+
+        // Killed mid-eviction: recording the eviction waits for a lock the drill holds, after the
+        // day's chunks are dropped in the eviction's own transaction.
+        let mut holder = scratch.admin();
+        let mut held = holder.transaction().unwrap();
+        held.batch_execute("LOCK TABLE ingestion.evictions IN EXCLUSIVE MODE")
+            .unwrap();
+        let log = work.path().join("evict-killed.log");
+        let mut running = Process(
+            python_program(&evict, &[], &config, password.as_deref(), &log)
+                .spawn()
+                .unwrap(),
+        );
+        eventually(120, "markets-evict waits to record the eviction", || {
+            evictor_waiting(&mut admin).then_some(())
+        });
+        running.0.kill().unwrap();
+        running.0.wait().unwrap();
+        held.rollback().unwrap();
+        eventually(60, "the killed eviction's session has ended", || {
+            (evictor_sessions(&mut admin) == 0).then_some(())
+        });
+        // The day is whole, nothing is recorded, B and the engine are as they were.
+        assert_eq!(event_rows(&mut admin), stored);
+        assert_eq!(evictions(&mut admin), []);
+        assert_eq!(heads(&mut admin), (Some(2), Some(2)));
+        assert_eq!(warm_read(&scratch), (quotes.clone(), trades.clone()));
+        eventually(60, "/readyz is 200 after the killed eviction", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+
+        // The next run evicts the day.
+        let (status, said) = run(&evict, &[], "evict.log");
+        assert!(status.success());
+        assert!(said.contains(&format!("{DAY}: evicted")), "{said}");
+        assert_eq!(event_rows(&mut admin), (0, 0, 0));
+        let day: i32 = 1_767_571_200 / 86_400;
+        assert_eq!(evictions(&mut admin), [(day, 2)]);
+
+        // Through the archive every answer is unchanged; the store alone says it no longer has them.
+        assert_eq!(archive_read(&scratch, &s3), (quotes, trades, released));
+        let mut reader = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+        let request = day_request(&mut reader);
+        let refused = Store::new(&mut reader).trades(&request);
+        assert!(
+            matches!(
+                refused,
+                Err(market_query::QueryError::Source(market_query::RouteError::Recent(
+                    market_store::recent::ReadError::Evicted(through)
+                ))) if through.get() == 2
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(get(port, "/readyz").unwrap(), (200, "ready\n".to_owned()));
 
         stop.stop();
         assert!(engine.join().unwrap().is_ok());

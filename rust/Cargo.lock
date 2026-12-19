@@ -905,12 +905,14 @@ dependencies = [
 name = "market-service"
 version = "0.1.0"
 dependencies = [
+ "market-archive",
  "market-collector",
  "market-core",
  "market-engine",
  "market-ingest",
  "market-query",
  "market-store",
+ "md-5",
  "postgres",
  "rustls",
  "sha2",
@@ -921,6 +923,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "url",
  "webpki-roots",
 ]
 

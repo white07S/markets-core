@@ -374,6 +374,58 @@ WHERE batch_id <= 1234 -- B, from ingestion.heads.verified
 GROUP BY feed_id;
 ```
 
+## Eviction
+
+`markets-evict` drops the event rows of old UTC days from the store once verified releases of the
+archive hold every one of them, so the database's disk holds recent days only and history lives
+in the archive. Run it after `markets-archive` (in Compose: `docker compose run --rm api
+markets-evict`), with an `[evict]` section that says how many days to keep (`evict.keep_days`)
+and the `[archive]` and `[s3]` sections the releases were published with. It takes the same
+advisory lock as the archive, so the two never run at once. It logs in with the `markets_evict`
+role (`evict.url`), the only role that may drop event chunks, and only through
+`market.evict_day`.
+
+Each day older than `evict.keep_days` that a release records a file of is taken in turn, oldest
+first, one UTC day at a time:
+
+1. **Plan**, from the store: B is set, the store records the releases up to it, every event row
+   of the day (quotes, trade reports, late events) is in a batch up to B, and each release's rows
+   of the day are as many as its recorded file of that day holds. A day with a row after B is
+   kept for a later run.
+2. **Verify** each of those files again: download it, check its length and SHA-256 against the
+   record and against what S3 states, check its replay order, and compare its rows and their
+   digest, per series, with the store's rows of its release's batches on that day.
+3. **Drop**, in one transaction: take the release head's row exclusively (every reader of the
+   recent store and every writer takes that row first, so none is in a snapshot that could still
+   need the rows; `evict.lock_timeout_seconds` bounds the wait), check that B has not moved,
+   compare the store's rows with what was verified and every object's HEAD again, then drop the
+   day's chunks and record the eviction (`ingestion.evictions`). The store checks the plan's
+   conditions once more itself before it drops anything. A crash leaves the day whole or gone.
+
+`markets-evict --dry-run` plans and verifies every candidate and drops nothing; it lists each day
+with what would go and why it is safe, or why it is kept. `--day YYYY-MM-DD` takes one day only.
+A release that fails verification (a changed or missing object, rows that differ from the store)
+stops the run with exit status 1, and nothing more is evicted until it is resolved.
+
+What stays: the trade lifecycle (`market.trade_lifecycle`), file versions, reviews and the serving
+tables. Afterwards:
+
+- `market-query` with an archive (`Store::with_archive`) answers exactly as before, since the
+  batches up to B come from the release. Without one (`Store::new`), a request that needs an
+  evicted batch fails with `ReadError::Evicted` rather than answer without its rows.
+- A batch that would recompute an evicted day (a late correction to it, a review of one of its
+  files) is not projected: the projector stops there with `ProjectError::Evicted`, visible as
+  I − Q, because rebuilding a day's serving rows from the archive is not implemented yet. Keep
+  `evict.keep_days` beyond the time your feeds take to correct a day.
+- `markets-archive --restore-catalog` still verifies a restored release: an evicted day of it is
+  checked against the file the store recorded when the day was evicted.
+
+**Before the first eviction:** let `markets-archive` record every release up to B in the store
+(a run does it for releases published before the store kept them). It verifies each one against
+the store's rows, which is possible only while they are still there, so `markets-evict` refuses
+to run while B names a release the store has not recorded. Test a restore of the database and of
+the catalog first, too: after eviction the archive is the only copy of those rows.
+
 ## Configuration
 
 One TOML file configures a deployment: `markets.toml` in the working directory, or the path in
