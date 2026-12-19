@@ -40,9 +40,10 @@ const MAX_ATTEMPTS: usize = 16;
 /// The store, as the engine connects to it.
 #[derive(Clone)]
 pub struct Database {
-    config: postgres::Config,
+    /// One configuration per host the URL names, in its order.
+    hosts: Vec<postgres::Config>,
     tls: MakeRustlsConnect,
-    /// The bound on one attempt as a whole.
+    /// The bound on one host's attempt as a whole.
     deadline: Duration,
     /// Attempts under way, shared by every clone.
     attempts: Arc<AtomicUsize>,
@@ -136,8 +137,6 @@ impl Database {
             };
             config.options(&options);
         }
-        let hosts = config.get_hosts().len().max(config.get_hostaddrs().len()).max(1);
-        let deadline = per_host.saturating_mul(u32::try_from(hosts).unwrap_or(u32::MAX));
         let roots = ca.unwrap_or_else(|| rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         });
@@ -148,26 +147,40 @@ impl Database {
         .with_root_certificates(roots)
         .with_no_client_auth();
         Ok(Self {
-            config,
+            hosts: one_per_host(&config),
             tls: MakeRustlsConnect::new(tls),
-            deadline,
+            deadline: per_host,
             attempts: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    /// A new session, within the connection deadline.
+    /// A new session: each host the URL names is tried in turn, each within the connection
+    /// deadline, until one answers; the last host's error otherwise.
+    ///
+    /// # Errors
+    /// [`ConnectError`]: refused, unreachable, or no answer within the deadline.
+    pub fn connect(&self) -> Result<Client, ConnectError> {
+        let mut failure = ConnectError::Busy;
+        for host in &self.hosts {
+            match self.connect_to(host) {
+                Ok(client) => return Ok(client),
+                Err(ConnectError::Busy) => return Err(ConnectError::Busy),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
+
+    /// A session with one host, within the deadline.
     ///
     /// The attempt runs on a thread of its own, because the client bounds only its TCP connect:
     /// a server that accepts and then says nothing would hold the caller for ever. At the
     /// deadline the caller gets [`ConnectError::Deadline`] and the attempt is abandoned; should
     /// it still succeed, its session is closed.
-    ///
-    /// # Errors
-    /// [`ConnectError`]: refused, unreachable, or no answer within the deadline.
-    pub fn connect(&self) -> Result<Client, ConnectError> {
+    fn connect_to(&self, host: &postgres::Config) -> Result<Client, ConnectError> {
         let attempt = Attempt::start(&self.attempts).ok_or(ConnectError::Busy)?;
         let (done, outcome) = mpsc::sync_channel(1);
-        let (config, tls) = (self.config.clone(), self.tls.clone());
+        let (config, tls) = (host.clone(), self.tls.clone());
         thread::Builder::new()
             .name("database-connect".to_owned())
             .spawn(move || {
@@ -185,6 +198,82 @@ impl Database {
             ))),
         }
     }
+}
+
+/// `config` once per host it names (with that host's `hostaddr` and port), so each host is
+/// tried with the whole deadline: the client itself would move on to the next host only once a
+/// host fails, and one that accepts and then stalls never does. With one host, `config` itself.
+///
+/// The copy names every option of the client this build uses; the test
+/// `a_configuration_is_copied_whole` compares a copy with its original.
+fn one_per_host(config: &postgres::Config) -> Vec<postgres::Config> {
+    let (hosts, addresses, ports) = (config.get_hosts(), config.get_hostaddrs(), config.get_ports());
+    let count = hosts.len().max(addresses.len());
+    if count <= 1 {
+        return vec![config.clone()];
+    }
+    (0..count)
+        .map(|index| {
+            let mut one = postgres::Config::new();
+            copy_options(config, &mut one);
+            match hosts.get(index) {
+                Some(postgres::config::Host::Tcp(name)) => {
+                    one.host(name);
+                }
+                #[cfg(unix)]
+                Some(postgres::config::Host::Unix(path)) => {
+                    one.host_path(path);
+                }
+                None => {}
+            }
+            if let Some(address) = addresses.get(index) {
+                one.hostaddr(*address);
+            }
+            // One port for all hosts, or one each (checked at start).
+            if let Some(port) = ports.get(index).or_else(|| ports.first()) {
+                one.port(*port);
+            }
+            one
+        })
+        .collect()
+}
+
+/// Every option of `from` but its hosts, addresses and ports, onto `to`.
+fn copy_options(from: &postgres::Config, to: &mut postgres::Config) {
+    if let Some(user) = from.get_user() {
+        to.user(user);
+    }
+    if let Some(password) = from.get_password() {
+        to.password(password);
+    }
+    if let Some(dbname) = from.get_dbname() {
+        to.dbname(dbname);
+    }
+    if let Some(options) = from.get_options() {
+        to.options(options);
+    }
+    if let Some(name) = from.get_application_name() {
+        to.application_name(name);
+    }
+    if let Some(timeout) = from.get_connect_timeout() {
+        to.connect_timeout(*timeout);
+    }
+    if let Some(timeout) = from.get_tcp_user_timeout() {
+        to.tcp_user_timeout(*timeout);
+    }
+    if let Some(interval) = from.get_keepalives_interval() {
+        to.keepalives_interval(interval);
+    }
+    if let Some(retries) = from.get_keepalives_retries() {
+        to.keepalives_retries(retries);
+    }
+    to.ssl_mode(from.get_ssl_mode())
+        .ssl_negotiation(from.get_ssl_negotiation())
+        .keepalives(from.get_keepalives())
+        .keepalives_idle(from.get_keepalives_idle())
+        .target_session_attrs(from.get_target_session_attrs())
+        .channel_binding(from.get_channel_binding())
+        .load_balance_hosts(from.get_load_balance_hosts());
 }
 
 /// One connection attempt counted against [`MAX_ATTEMPTS`] until it ends.
@@ -287,40 +376,44 @@ mod tests {
     fn the_deadlines_are_set_where_the_url_sets_none() {
         let database = Database::new(config(5432, ""), None, Some(Duration::from_secs(60))).unwrap();
         assert_eq!(
-            database.config.get_connect_timeout(),
+            database.hosts[0].get_connect_timeout(),
             Some(&Duration::from_secs(10))
         );
         assert_eq!(
-            database.config.get_tcp_user_timeout(),
+            database.hosts[0].get_tcp_user_timeout(),
             Some(&Duration::from_secs(30))
         );
-        assert_eq!(database.config.get_keepalives_idle(), Duration::from_secs(30));
-        assert_eq!(database.config.get_options(), Some("-c statement_timeout=60000"));
+        assert_eq!(database.hosts[0].get_keepalives_idle(), Duration::from_secs(30));
+        assert_eq!(
+            database.hosts[0].get_options(),
+            Some("-c statement_timeout=60000")
+        );
         assert_eq!(database.deadline, Duration::from_secs(10));
 
         let theirs = "&connect_timeout=3&tcp_user_timeout=5000&keepalives_idle=7&options=-c%20statement_timeout%3D5min";
         let database = Database::new(config(5432, theirs), None, Some(Duration::from_secs(60))).unwrap();
         assert_eq!(
-            database.config.get_connect_timeout(),
+            database.hosts[0].get_connect_timeout(),
             Some(&Duration::from_secs(3))
         );
         assert_eq!(
-            database.config.get_tcp_user_timeout(),
+            database.hosts[0].get_tcp_user_timeout(),
             Some(&Duration::from_secs(5))
         );
-        assert_eq!(database.config.get_keepalives_idle(), Duration::from_secs(7));
+        assert_eq!(database.hosts[0].get_keepalives_idle(), Duration::from_secs(7));
         // The URL's own setting comes last, so the server takes it.
         assert_eq!(
-            database.config.get_options(),
+            database.hosts[0].get_options(),
             Some("-c statement_timeout=60000 -c statement_timeout=5min")
         );
 
-        // A migration has no statement deadline; two hosts have one connect deadline each.
+        // A migration has no statement deadline; each of two hosts has the whole deadline.
         let mut two = config(5432, "&connect_timeout=2");
         two.host("127.0.0.2");
         let database = Database::new(two, None, None).unwrap();
-        assert_eq!(database.config.get_options(), None);
-        assert_eq!(database.deadline, Duration::from_secs(4));
+        assert_eq!(database.hosts.len(), 2);
+        assert_eq!(database.hosts[1].get_options(), None);
+        assert_eq!(database.deadline, Duration::from_secs(2));
     }
 
     /// A server that accepts the connection and never answers: the client's own timeout covers
@@ -350,6 +443,61 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("the abandoned attempt did not end");
+    }
+
+    /// Two hosts: the first accepts and never answers, the second answers. Each host gets the
+    /// whole deadline, so the attempt reaches the second rather than giving up on both.
+    #[test]
+    fn a_host_that_never_answers_does_not_keep_the_next_one_from_being_tried() {
+        let (stalled, stalled_port) = listener();
+        let (server, answering_port) = refusing_server("28P01");
+        let config = postgres::Config::from_str(&format!(
+            "host=127.0.0.1,127.0.0.1 port={stalled_port},{answering_port} user=markets dbname=markets \
+             sslmode=disable connect_timeout=1"
+        ))
+        .unwrap();
+        let database = Database::new(config, None, None).unwrap();
+        let held = thread::scope(|scope| {
+            let accepted = scope.spawn(|| stalled.accept().unwrap().0);
+            let error = database.connect().err().unwrap();
+            // The second host's answer, not the first one's silence.
+            assert!(error.is_refusal(), "{error}");
+            accepted.join().unwrap()
+        });
+        server.join().unwrap();
+        drop(held);
+    }
+
+    /// A copy for one host keeps every option: with the hosts set the same, it is the original.
+    #[test]
+    fn a_configuration_is_copied_whole() {
+        let original = postgres::Config::from_str(
+            "host=db.example.com hostaddr=10.0.0.5 port=6432 user=markets password=secret \
+             dbname=markets options='-c search_path=x' application_name=example \
+             sslmode=require sslnegotiation=direct connect_timeout=3 tcp_user_timeout=4000 \
+             keepalives=0 keepalives_idle=5 keepalives_interval=6 keepalives_retries=7 \
+             target_session_attrs=read-write channel_binding=require load_balance_hosts=random",
+        )
+        .unwrap();
+        let mut copy = postgres::Config::new();
+        super::copy_options(&original, &mut copy);
+        copy.host("db.example.com")
+            .hostaddr("10.0.0.5".parse().unwrap())
+            .port(6432);
+        assert_eq!(format!("{copy:?}"), format!("{original:?}"));
+        assert_eq!(copy.get_password(), original.get_password());
+
+        // Two hosts, a port each: one configuration per host.
+        let two = postgres::Config::from_str("host=a.example.com,b.example.com port=1,2 dbname=m").unwrap();
+        let hosts = super::one_per_host(&two);
+        let names: Vec<String> = hosts
+            .iter()
+            .map(|h| format!("{:?}{:?}", h.get_hosts(), h.get_ports()))
+            .collect();
+        assert_eq!(
+            names,
+            [r#"[Tcp("a.example.com")][1]"#, r#"[Tcp("b.example.com")][2]"#]
+        );
     }
 
     #[test]

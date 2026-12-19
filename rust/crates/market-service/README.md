@@ -53,8 +53,9 @@ place).
   its host name, as libpq's `verify-full` does: a server whose certificate a private CA signed
   needs that CA in `database.ca_file`.
 - Deadlines, the engine's defaults where `database.url` sets none: a connection attempt as a
-  whole (TCP, TLS and the login) ends after `connect_timeout` (10 s) per host, also against a
-  server that accepts and then says nothing; the kernel closes a connection whose peer stops
+  whole (TCP, TLS and the login) ends after `connect_timeout` (10 s), also against a server
+  that accepts and then says nothing; with several hosts, each is tried in turn with the whole
+  deadline; the kernel closes a connection whose peer stops
   acknowledging after `tcp_user_timeout` (30 s) and probes an idle one after
   `keepalives_idle` (30 s); and the server cancels any statement of the engine's sessions that
   runs longer than 60 s (`statement_timeout`; `markets-engine migrate` has none). A URL raises
