@@ -617,7 +617,7 @@ fn sweep(trades: SeriesId, book: SeriesId) -> Vec<Asked> {
             for basis in [Basis::Effective, Basis::AsPublished] {
                 asked.push(Asked::Trades(request(
                     trades,
-                    (-60, 300),
+                    (-300, 300),
                     basis,
                     knowledge,
                     version,
@@ -740,7 +740,7 @@ fn released_batches_are_read_from_the_archive() -> Result {
         .collect::<std::result::Result<_, _>>()?;
     let visible = request(
         trades,
-        (-60, 300),
+        (-300, 300),
         Basis::Effective,
         Knowledge::Latest,
         Version::Visible,
