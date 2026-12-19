@@ -12,6 +12,13 @@ no stable API: a minor version may change any public item, and the entry says ho
   targets of 10, 50, 100 and 250 ms, as a table and as JSON, optionally while taking in further
   days. CI runs it on a small synthetic database and fails on a gross regression.
   See docs/LATENCY.md.
+- Breaking: `markets-sizes --json` names its measured fields `rows_measured` and `raw_share` (were
+  `sample_rows` and `raw_share_estimate`) and drops `raw_share_sampling_error` and
+  `raw_share_method`; each chunk says how it was measured in `measured`. The share now counts
+  bytes as stored: a compressed day is read in its compressed form, without decompressing it.
+  Each day is read in its own statement, so the command holds one day's read lock at a time;
+  `--day` and `--since` measure some days only, and `--timeout` (default 300 seconds) stops a
+  statement that runs longer.
 - The Python collector resumes correction checks after a restart, distinguishes unknown
   predecessor digests from confirmed changes and refuses symbolic links in original paths.
 - Chunks of quotes and trades go to the columnstore through a job of markets-core

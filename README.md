@@ -98,12 +98,21 @@ averages use retained UTC days in the source hypertable, even if an aggregate re
 `files` and `file_days` (where each file's rows are held) use distinct file dates. Each event chunk
 must span one UTC day.
 
-The command scans **all retained quotes and trades**, including compressed rows, so it can be
-expensive on large databases. For each UTC day and the whole hypertable, it divides the sum of
-`pg_column_size(raw)` by the sum of `pg_column_size` for the whole rows. This measures the share
-of logical row bytes with zero sampling error. Compression and indexes prevent using that share
-to predict disk savings. In JSON, `sample_rows` counts all rows measured. Empty sets have a
-null `raw_share_estimate` and `raw_share_sampling_error`.
+For quotes and trades, the command also measures the share of stored row bytes held by `raw`:
+`sum(pg_column_size(raw)) / sum(pg_column_size(row))` for each UTC day, and for the days measured
+together. It reads each day in its own statement, so it holds the read lock on one day at a time.
+A compressed day is read in its compressed form, without decompressing it (one row per batch,
+`raw` as one compressed value); an uncompressed or partially compressed day is read row by row,
+which costs a scan of that day. Each chunk in `--json` says which in `measured` (`compressed` or
+`rows`), so a day's share changes when it is compressed. The share cannot predict disk savings
+from dropping `raw`: indexes and the other columns' compression change too.
+
+By default every retained day is measured. `--day 2026-01-05` measures one UTC day, `--since
+2026-01-05` that day and the later ones; table sizes, days held and compression totals always
+cover the whole table. `--timeout SECONDS` (default 300, `0` for none) stops any one statement
+that runs longer, which bounds how long a retention or compression job waits for it. In JSON,
+each event table and each of its chunks has `rows_measured`, `raw_bytes`, `row_bytes` and
+`raw_share` (null when nothing was measured); the table's values are the sums of its chunks.
 
 **Latency.** `uv run markets-bench run --url http://127.0.0.1:8000` replays the explorer's calls
 against an API and reports p50 and p95 per call against its target; `markets-bench generate`

@@ -1229,20 +1229,37 @@ def oid(conn, name: str) -> int:
     return conn.execute("SELECT %s::regclass::oid AS n", [name]).fetchone()["n"]
 
 
-def test_sizes_without_data_has_no_daily_average_or_raw_estimate(conn):
+def test_sizes_without_data_has_no_daily_average_or_raw_share(conn):
     report = sizes.report(conn)
     for name in ("files", "file_days", *migrate.RETAINED):
         assert report[name]["days_held"] == 0 and report[name]["per_day"] is None
     for name in ("quotes", "trades"):
         assert report[name]["chunks"] == []
-        assert report[name]["sample_rows"] == 0 and report[name]["raw_share_estimate"] is None
+        assert report[name]["rows_measured"] == 0 and report[name]["raw_share"] is None
         assert report[name]["before_bytes"] is report[name]["after_bytes"] is None
 
 
-def test_sizes_measures_every_segment_each_day(conn):
+def stored_share(conn, relation: str, rows: str = "count(*)") -> dict:
+    return conn.execute(
+        f"""SELECT {rows} AS rows, sum(pg_column_size(raw))::float8 / sum(pg_column_size(t)) AS share,
+                   sum(pg_column_size(raw)) AS raw_bytes, sum(pg_column_size(t)) AS row_bytes
+            FROM {relation} t"""
+    ).fetchone()
+
+
+def compressed_relation(conn, chunk: str) -> str:
+    return conn.execute(
+        """SELECT format('%%I.%%I', cc.schema_name, cc.table_name) AS name
+           FROM _timescaledb_catalog.chunk c JOIN _timescaledb_catalog.chunk cc ON cc.id = c.compressed_chunk_id
+           WHERE format('%%I.%%I', c.schema_name, c.table_name)::regclass = %s::regclass""",
+        [chunk],
+    ).fetchone()["name"]
+
+
+def fill_quotes(conn) -> list[str]:
+    """Two days of quotes in two segments whose `raw` widths differ by day; the first day's chunk
+    is compressed. Returns the two chunks, oldest first."""
     quiet(conn)  # no compression but the one below
-    # Each day starts with more than 1,000 narrow lines from one segment.
-    # The second segment changes width across days, so a table-wide ratio cannot serve both.
     for day, width in [("2026-01-05", 200), ("2026-01-08", 1000)]:
         conn.execute(
             """INSERT INTO quotes (ts, feed, isin, file, line, raw)
@@ -1251,25 +1268,65 @@ def test_sizes_measures_every_segment_each_day(conn):
                FROM generate_series(1, 2000) i""",
             [day, width],
         )
-    chunk = conn.execute(
+    chunks = [r["name"] for r in conn.execute("SELECT show_chunks('quotes')::text AS name ORDER BY 1")]
+    old = conn.execute(
         "SELECT show_chunks('quotes', older_than => '2026-01-06 00:00Z'::timestamptz)::text AS name"
     ).fetchone()["name"]
-    conn.execute("CALL convert_to_columnstore(%s::regclass)", [chunk])
+    conn.execute("CALL convert_to_columnstore(%s::regclass)", [old])
+    return [old, *(c for c in chunks if c != old)]
+
+
+def test_sizes_measures_each_chunk_as_stored(conn):
+    old, new = fill_quotes(conn)
     quotes = sizes.report(conn)["quotes"]
-    expected = conn.execute(
-        """SELECT (ts AT TIME ZONE 'UTC')::date AS day,
-                  sum(pg_column_size(raw))::float8 / sum(pg_column_size(q)) AS share
-           FROM quotes q GROUP BY ROLLUP (1) ORDER BY day"""
-    ).fetchall()
-    assert quotes["raw_share_estimate"] == pytest.approx(expected[-1]["share"])
-    assert quotes["sample_rows"] == 4000
-    for chunk, actual in zip(quotes["chunks"], expected[:-1], strict=True):
-        assert chunk["day"] == actual["day"].isoformat()
-        assert chunk["sample_rows"] == 2000
-        assert chunk["raw_share_estimate"] == pytest.approx(actual["share"])
-        assert chunk["raw_share_sampling_error"] == 0
-        assert "full scan" in chunk["raw_share_method"]
-        assert "logical row bytes" in chunk["raw_share_method"]
+    first, last = quotes["chunks"]
+    # The compressed day is read in its compressed form: batches, `raw` compressed.
+    expected = stored_share(conn, compressed_relation(conn, old), "sum(_ts_meta_count)")
+    assert first["day"] == "2026-01-05" and first["measured"] == "compressed"
+    assert first["rows_measured"] == expected["rows"] == 2000
+    assert first["raw_share"] == pytest.approx(expected["share"])
+    # Read through TimescaleDB, the same day would be decompressed and larger.
+    assert first["row_bytes"] < stored_share(conn, old)["row_bytes"]
+    expected = stored_share(conn, new)
+    assert last["day"] == "2026-01-08" and last["measured"] == "rows"
+    assert last["rows_measured"] == 2000
+    assert last["raw_share"] == pytest.approx(expected["share"])
+
+    # The table's figures are the sums of its listed chunks, chosen explicitly.
+    assert quotes["rows_measured"] == 4000
+    for key in ("raw_bytes", "row_bytes"):
+        assert quotes[key] == first[key] + last[key]
+    assert quotes["raw_share"] == pytest.approx(quotes["raw_bytes"] / quotes["row_bytes"])
+
+
+def test_sizes_for_one_day_or_from_a_day(conn):
+    fill_quotes(conn)
+    whole = sizes.report(conn)["quotes"]
+    for since, until, days in [
+        (date(2026, 1, 8), date(2026, 1, 8), ["2026-01-08"]),
+        (date(2026, 1, 5), date(2026, 1, 5), ["2026-01-05"]),
+        (date(2026, 1, 6), None, ["2026-01-08"]),
+        (date(2026, 1, 9), None, []),
+    ]:
+        quotes = sizes.report(conn, since=since, until=until)["quotes"]
+        assert [c["day"] for c in quotes["chunks"]] == days
+        assert quotes["rows_measured"] == 2000 * len(days)
+        for key in ("raw_bytes", "row_bytes"):
+            assert quotes[key] == sum(c[key] for c in quotes["chunks"])
+        if days:
+            assert quotes["raw_share"] == pytest.approx(quotes["chunks"][0]["raw_share"])
+        else:
+            assert quotes["raw_share"] is None
+        # Sizes, days held and compression always describe the whole table.
+        for key in ("total_bytes", "days_held", "compressed_chunks", "before_bytes", "per_day"):
+            assert quotes[key] == whole[key]
+    assert whole["days_held"] == 2 and whole["compressed_chunks"] == 1
+
+
+def test_sizes_skips_a_chunk_dropped_after_it_was_listed(conn):
+    with conn.cursor(row_factory=dict_row) as cur:
+        chunk = {"chunk_schema": "_timescaledb_internal", "chunk_name": "_hyper_0_0_chunk"}
+        assert sizes._measure(cur, chunk) is None
 
 
 def test_sizes_rejects_non_daily_chunks(conn, store):
@@ -1333,17 +1390,17 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, c
         days = 1 if name.startswith("trades") else 2
         assert row["days_held"] == days
         assert row["per_day"]["total_bytes"] == row["total_bytes"] / days
-    assert quotes["sample_rows"] == 6 and report["trades"]["sample_rows"] == 5
+    assert quotes["rows_measured"] == 6 and report["trades"]["rows_measured"] == 5
+    assert first["measured"] == "compressed" and last["measured"] == "rows"
     for name in ("quotes", "trades"):
         row = report[name]
         assert sum(c["total_bytes"] for c in row["chunks"]) <= row["total_bytes"]
-        share = conn.execute(
-            f"SELECT sum(pg_column_size(raw))::float8 / sum(pg_column_size(t)) AS share FROM {name} t"
-        ).fetchone()["share"]
-        assert row["raw_share_estimate"] == pytest.approx(share)
-        assert row["raw_share_sampling_error"] == 0
-        if name == "trades":
-            assert row["chunks"][0]["raw_share_estimate"] == pytest.approx(share)
+        for key in ("rows_measured", "raw_bytes", "row_bytes"):
+            assert row[key] == sum(c[key] for c in row["chunks"])
+        assert not {"sample_rows", "raw_share_estimate", "raw_share_sampling_error"} & row.keys()
+    trades = report["trades"]
+    share = stored_share(conn, "trades")["share"]
+    assert trades["raw_share"] == trades["chunks"][0]["raw_share"] == pytest.approx(share)
     assert report["trades"]["before_bytes"] is report["trades"]["after_bytes"] is None
 
     monkeypatch.setattr(sys, "argv", ["markets-sizes"])
@@ -1352,14 +1409,31 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, c
     assert "quotes_1m" in text and "1 compressed  1 uncompressed" in text
     assert "aggregates use source days" in text
     assert "compressed chunks only" in text
-    assert "full scan" in text and "logical row bytes" in text and "sampling error 0%" in text.lower()
+    assert "Days listed and measured: every day" in text and "compressed form" in text
+    assert "sampling" not in text.lower()
     assert "on-disk" in text.lower()
     lines = text.splitlines()
     index = next(i for i, line in enumerate(lines) if line.startswith("quotes "))
     assert lines[index + 1].split()[:4] == ["average", "per", "day", f"{quotes['total_bytes'] / 2:,.0f}"]
     daily = next(line for line in lines if line.startswith("2026-01-08"))
     assert daily.split()[:3] == ["2026-01-08", "no", f"{last['total_bytes']:,}"]
-    assert daily.split()[-1] == f"{last['raw_share_estimate']:.1%}"
+    assert daily.split()[-2:] == ["rows", f"{last['raw_share']:.1%}"]
+
+    # One day only, and the statement timeout the session runs under.
+    monkeypatch.setattr(sys, "argv", ["markets-sizes", "--day", "2026-01-08", "--timeout", "7"])
+    timeouts = []
+    report = sizes.report
+
+    def watched(conn, **days):
+        timeouts.append(conn.execute("SHOW statement_timeout").fetchone()[0])
+        return report(conn, **days)
+
+    monkeypatch.setattr(sizes, "report", watched)
+    sizes.main()
+    text = capsys.readouterr().out
+    assert timeouts == ["7s"]
+    assert "Days listed and measured: on 2026-01-08" in text
+    assert [line.split()[0] for line in text.splitlines() if line.startswith("2026-")] == ["2026-01-08"]
 
 
 def test_discovery_keeps_corrections_for_review_without_publishing_twice(conn, tmp_path):
