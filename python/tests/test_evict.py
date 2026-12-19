@@ -30,7 +30,7 @@ JAN = {n: (date(2026, 1, n) - date(1970, 1, 1)).days for n in (4, 5, 6, 7, 8)}
 
 
 def configured(
-    tmp_path, store_url, s3, lock_timeout_seconds=5, role="markets_evict", retain="retain_days = 30\n"
+    tmp_path, store_url, s3, lock_timeout_seconds=5, role="markets_evict", retain=""
 ):
     parts = conninfo_to_dict(store_url)
     password = parts.pop("password", None)
