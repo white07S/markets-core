@@ -146,7 +146,7 @@ pub(super) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, 
     t.source_sequence::text, t.scheme::text, t.instrument::text, t.distributed_ns, t.published_ns,
     t.executed_ns, t.execution_mic::text, t.lifecycle::text, t.transaction_id::text, t.flags,
     t.price::text, t.price_unit::text, t.notation::text, t.missing_price::text, t.quantity::text,
-    t.notional::text, t.notional_currency::text, t.line_digest";
+    t.notional::text, t.notional_currency::text, t.line_digest, t.raw_line";
 
 /// A stored trade report with what the projector needs beside it.
 #[derive(Debug)]
@@ -161,7 +161,21 @@ pub(super) struct StoredTrade {
     pub(super) status: Option<TradeStatus>,
 }
 
-/// A trade row: [`TRADE`], then `late`, `available_ns` and the stored status (or NULL).
+/// The stored line digest of a trade row, or for a report stored before digests were kept, the
+/// one the parser takes of its raw line read with its file's header. `None` only when the header
+/// is not a layout the parser reads, and then the report repeats no line.
+fn line_digest(row: &Row) -> Result<Option<Sha256>, ProjectError> {
+    if let Some(bytes) = row.try_get::<_, Option<Vec<u8>>>(21)? {
+        let bytes = <[u8; 32]>::try_from(bytes).map_err(|_| stored("line digest"))?;
+        return Ok(Some(Sha256::from_bytes(bytes)));
+    }
+    let raw: String = row.try_get(22)?;
+    let header: Vec<String> = row.try_get(26)?;
+    Ok(market_ingest::trade_line_digest(&header, &raw))
+}
+
+/// A trade row: [`TRADE`], then `late`, `available_ns`, the stored status (or NULL) and the
+/// file's header.
 pub(super) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, ProjectError> {
     let series: i64 = row.try_get(2)?;
     let lifecycle = match text(row, 11)?.as_deref() {
@@ -216,21 +230,17 @@ pub(super) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, Project
         execution_venue: parsed(text(row, 10)?, Mic::parse, "execution MIC")?,
         transaction_id: parsed(text(row, 12)?, TransactionId::parse, "transaction id")?,
         flags: TradeFlags::new(flags),
-        line_digest: row
-            .try_get::<_, Option<Vec<u8>>>(21)?
-            .map(|bytes| <[u8; 32]>::try_from(bytes).map(Sha256::from_bytes))
-            .transpose()
-            .map_err(|_| stored("line digest"))?,
+        line_digest: line_digest(row)?,
     })
     .map_err(|_| stored("trade report"))?;
     Ok(StoredTrade {
         event,
         series: SeriesId::new(series)?,
         received: row.try_get(3)?,
-        late: row.try_get(22)?,
-        available: UtcNanos::from_nanos(row.try_get(23)?),
+        late: row.try_get(23)?,
+        available: UtcNanos::from_nanos(row.try_get(24)?),
         status: parsed(
-            text(row, 24)?,
+            text(row, 25)?,
             |code| TradeStatus::from_code(code).ok_or(()),
             "trade status",
         )?,

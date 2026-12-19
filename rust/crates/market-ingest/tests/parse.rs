@@ -356,3 +356,16 @@ fn times_are_exact_and_a_leap_second_is_refused() {
         );
     }
 }
+
+/// A stored line read again with its header gives the digest the parser gave the report.
+#[test]
+fn a_stored_line_gives_the_digest_its_report_got() {
+    let line = format!("1;7;T-1;10;100;{T};;{ISIN};MONE;GBP;;;XLON;{T};,,,,,,");
+    let parsed = uk(&[&line]);
+    let header: Vec<String> = UK.split(';').map(str::to_owned).collect();
+    assert_eq!(
+        market_ingest::trade_line_digest(&header, &line),
+        trade(&parsed).line_digest
+    );
+    assert_eq!(market_ingest::trade_line_digest(&["a".to_owned()], &line), None);
+}

@@ -523,12 +523,12 @@ impl<'a, 'c> Projection<'a, 'c> {
     /// The batch's trade reports, kept on time or late.
     fn batch_trades(&mut self, first: i64, last: i64) -> Result<Vec<StoredTrade>, ProjectError> {
         let sql = format!(
-            "SELECT {TRADE}, false, f.available_ns, NULL::text FROM market.trade_reports t
+            "SELECT {TRADE}, false, f.available_ns, NULL::text, f.header FROM market.trade_reports t
                JOIN ingestion.file_versions f ON f.file_version_id = t.file_version_id
               WHERE t.feed_id = $1::text AND t.batch_id = $2
                 AND t.chunk_time BETWEEN market.floor_micros($3) AND market.floor_micros($4)
              UNION ALL
-             SELECT {TRADE}, true, f.available_ns, NULL::text FROM market.late_events t
+             SELECT {TRADE}, true, f.available_ns, NULL::text, f.header FROM market.late_events t
                JOIN ingestion.file_versions f ON f.file_version_id = t.file_version_id
               WHERE t.stream = 'trade' AND t.feed_id = $1::text AND t.batch_id = $2
                 AND t.chunk_time = market.floor_micros($5)"
@@ -549,12 +549,12 @@ impl<'a, 'c> Projection<'a, 'c> {
         let join = "t.feed_id = l.feed_id AND t.chunk_time = l.chunk_time
                     AND t.file_version_id = l.file_version_id AND t.line = l.line";
         let sql = format!(
-            "SELECT {TRADE}, l.late, f.available_ns, l.status::text FROM market.trade_lifecycle l
+            "SELECT {TRADE}, l.late, f.available_ns, l.status::text, f.header FROM market.trade_lifecycle l
                JOIN market.trade_reports t ON NOT l.late AND {join}
                JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
               WHERE {filter}
              UNION ALL
-             SELECT {TRADE}, l.late, f.available_ns, l.status::text FROM market.trade_lifecycle l
+             SELECT {TRADE}, l.late, f.available_ns, l.status::text, f.header FROM market.trade_lifecycle l
                JOIN market.late_events t ON l.late AND t.stream = 'trade' AND {join}
                JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
               WHERE {filter}"

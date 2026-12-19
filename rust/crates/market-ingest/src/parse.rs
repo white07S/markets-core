@@ -224,6 +224,53 @@ pub fn parse(feed: &Feed, version: FileVersionId, bytes: &[u8]) -> Result<Parsed
     Ok(parsed)
 }
 
+/// The line digest of a stored post-trade line, read with its file's header, exactly as
+/// [`parse`] takes it of a new report (`TradeFields::line_digest`). For reports stored before
+/// digests were kept. `None` when the header is not a post-trade layout this parser reads.
+#[must_use]
+pub fn trade_line_digest(header: &[String], raw: &str) -> Option<Sha256> {
+    let columns = Columns::map(header, Kind::PostTrade, SeriesKeyRule::InstrumentMicCurrency)
+        .or_else(|_| Columns::map(header, Kind::PostTrade, SeriesKeyRule::VenueBook))
+        .ok()?;
+    Some(line_digest(&columns, &text::FieldReader::new().fields(raw)))
+}
+
+/// The digest of a whole line for telling whether one report repeats another: every field as
+/// delivered, in its place, except the publication and distribution times (empty) and the
+/// lifecycle flags `CANC` and `AMND` (blanked in the flags field). Each field is length-prefixed,
+/// so field boundaries count, and trailing empty fields are dropped, so a short row and the same
+/// row padded agree.
+fn line_digest(columns: &Columns, fields: &[String]) -> Sha256 {
+    let times = [Column::Published, Column::Distributed].map(|column| columns.index(column));
+    let flags = columns.index(Column::Flags);
+    let mut kept: Vec<String> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            if times.contains(&Some(index)) {
+                String::new()
+            } else if flags == Some(index) {
+                field
+                    .split(',')
+                    .map(|flag| if matches!(flag, "CANC" | "AMND") { "" } else { flag })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                field.clone()
+            }
+        })
+        .collect();
+    while kept.last().is_some_and(String::is_empty) {
+        kept.pop();
+    }
+    let mut hasher = sha2::Sha256::new();
+    for field in &kept {
+        hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    Sha256::from_bytes(hasher.finalize().into())
+}
+
 /// One data row being read.
 struct Row<'a> {
     feed: &'a Feed,
@@ -314,43 +361,6 @@ impl Row<'_> {
         parse(text)
             .map(Some)
             .map_err(|error| RowError::Code(column, error))
-    }
-
-    /// The digest of the whole line for telling whether one report repeats another: every field
-    /// as delivered, in its place, except the publication and distribution times (empty) and the
-    /// lifecycle flags `CANC` and `AMND` (blanked in the flags field). Each field is
-    /// length-prefixed, so field boundaries count, and trailing empty fields are dropped, so a
-    /// short row and the same row padded agree.
-    fn line_digest(&self) -> Sha256 {
-        let times = [Column::Published, Column::Distributed].map(|column| self.columns.index(column));
-        let flags = self.columns.index(Column::Flags);
-        let mut fields: Vec<String> = self
-            .fields
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                if times.contains(&Some(index)) {
-                    String::new()
-                } else if flags == Some(index) {
-                    field
-                        .split(',')
-                        .map(|flag| if matches!(flag, "CANC" | "AMND") { "" } else { flag })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                } else {
-                    field.clone()
-                }
-            })
-            .collect();
-        while fields.last().is_some_and(String::is_empty) {
-            fields.pop();
-        }
-        let mut hasher = sha2::Sha256::new();
-        for field in &fields {
-            hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
-            hasher.update(field.as_bytes());
-        }
-        Sha256::from_bytes(hasher.finalize().into())
     }
 
     fn quote(&self) -> Result<QuoteEvent, RowError> {
@@ -444,7 +454,7 @@ impl Row<'_> {
             execution_venue: self.code(Column::Venue, Mic::parse)?,
             transaction_id: self.code(Column::TransactionId, TransactionId::parse)?,
             flags,
-            line_digest: Some(self.line_digest()),
+            line_digest: Some(line_digest(self.columns, &self.fields)),
         };
         TradeEvent::new(fields).map_err(RowError::Event)
     }
