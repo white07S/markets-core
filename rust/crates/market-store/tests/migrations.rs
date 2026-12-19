@@ -199,7 +199,7 @@ fn layout(tx: &mut Transaction<'_>) -> Result {
     )?;
     check(
         tx,
-        "SELECT count(*) = 9 FROM pg_tables WHERE schemaname = 'serving_v2'",
+        "SELECT count(*) = 10 FROM pg_tables WHERE schemaname = 'serving_v2'",
     )?;
     for ns in [i64::MIN, -1001, -1, 0, 999, 1001, i64::MAX] {
         let row = tx.query_one(
