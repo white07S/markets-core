@@ -381,6 +381,9 @@ the lake catalog, versioned originals, and a restore exercised before the first 
 - Archive unavailable: ingestion and warm reads continue; eviction stops.
 - Database unavailable: verified bytes wait in the landing area up to its limit.
 - After a restart: recover the committed state before reporting freshness.
+- A corrupted landing file is refused and kept for review.
+
+Each of these is a scripted drill, run in CI: [DRILLS.md](DRILLS.md).
 
 Watch: discovery lag, per-feed gaps, rejections, queue bytes, I − Q, Q − B, free disk runway, WAL
 archive age, last successful restore, query p95.

@@ -4,7 +4,7 @@
 # its database tests against TimescaleDB in a service container, and its latency benchmark run
 # on synthetic data; the Python bindings (rust/crates/market-py) are built into a wheel and
 # tested the same way; the explorer (web/) is type-checked and built; the reference-data SQL and
-# its tests run on PostgreSQL 17.
+# its tests run on PostgreSQL 17; and the failure drills (docs/DRILLS.md) run, one job each.
 name: ci
 
 on:
@@ -54,6 +54,53 @@ jobs:
       # Reported in the log, not a gate: commits per second through the batch ledger.
       - name: Batch ledger throughput
         run: cargo test --locked -p market-store --test ledger -- --ignored --nocapture throughput
+
+  # The failure drills (docs/DRILLS.md), one job each: the engine against TimescaleDB and a
+  # stand-in feed, with one thing broken, and the outcome docs/DESIGN.md (section 12) promises
+  # checked. The archive drill also runs markets-archive, from the Python package.
+  drills:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        drill: [archive_unavailable, database_unavailable, restart_mid_batch, corrupted_landing_file]
+    defaults:
+      run:
+        working-directory: rust
+    services:
+      db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MARKETS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: matrix.drill == 'archive_unavailable'
+      - name: markets-archive and its DuckDB extensions
+        if: matrix.drill == 'archive_unavailable'
+        working-directory: python
+        run: |
+          uv sync --locked
+          uv run markets-archive --install-extensions
+          echo "MARKETS_DRILL_ARCHIVE=$PWD/.venv/bin/markets-archive" >> "$GITHUB_ENV"
+      - name: Drill ${{ matrix.drill }}
+        run: cargo test --locked -p market-service --test drills -- --ignored --exact --nocapture ${{ matrix.drill }}
 
   python:
     runs-on: ubuntu-24.04

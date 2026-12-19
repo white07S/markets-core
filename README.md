@@ -497,6 +497,8 @@ and Prometheus metrics (`/metrics`) are on `engine.port` (default 8100) inside t
 network, published nowhere, and its health check (`markets-engine ready`) follows that option; logs are JSON lines. On `docker compose stop` it finishes its
 round and its batch (up to two minutes); a harder stop loses nothing. Its use of `database.url`
 and the details are in [`rust/crates/market-service`](rust/crates/market-service/README.md).
+What it does when the database, the archive or the landing area fails, and the drills that check
+it in CI, are in [docs/DRILLS.md](docs/DRILLS.md).
 
 **Upgrading** is pulling a newer tag (or `git pull` and a rebuild) and `docker compose up
 --detach`: `migrate` brings the schema forward first, and refuses a database whose schema is

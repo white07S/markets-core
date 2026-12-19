@@ -32,4 +32,6 @@ webpki-roots = "1"
 workspace = true
 
 [dev-dependencies]
+market-query.workspace = true
+sha2 = "0.11"
 tempfile = "3.27.0"

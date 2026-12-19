@@ -1,0 +1,837 @@
+//! Failure drills (`docs/DRILLS.md`): the engine against the TimescaleDB of
+//! `MARKETS_TEST_DATABASE_URL` and a stand-in feed on the loopback interface, each drill breaking
+//! one thing and checking the outcome `docs/DESIGN.md` (section 12) promises.
+//!
+//! They are slow and run apart from the other tests, one CI job each:
+//!
+//! ```text
+//! cargo test -p market-service --test drills -- --ignored --exact database_unavailable
+//! ```
+//!
+//! Each creates and drops the database `markets_engine_test` and the `markets_*` roles, and
+//! refuses a cluster where they exist; they take turns when run together. Without
+//! `MARKETS_TEST_DATABASE_URL` a drill fails: it was asked for by name. `archive_unavailable`
+//! also needs `MARKETS_DRILL_ARCHIVE`, the path of the `markets-archive` program, with the
+//! DuckDB extensions installed (`markets-archive --install-extensions`).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::too_many_lines,
+    reason = "drills: a failure is a failed drill, and each reads as one scenario"
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use common::{
+    DAY, Feed, LOGIN, POST, PRE, READER, SCRATCH, Scratch, eventually, free_port, get, heads, pre_minute,
+    rows, settings,
+};
+use market_collector::Stop;
+use market_core::{SeriesId, UtcNanos};
+use market_query::{Basis, Knowledge, Request, SeriesSet, Store, TimeRange, Version};
+use market_service::run_until;
+use postgres::{Client, NoTls};
+use sha2::Digest;
+
+const PASSWORD: &str = "example-password";
+
+/// Sets every stop when dropped, so a drill that fails ends its engine and its feed instead of
+/// waiting for them for ever.
+struct StopAll<'a>(&'a [&'a Stop]);
+
+impl Drop for StopAll<'_> {
+    fn drop(&mut self) {
+        for stop in self.0 {
+            stop.stop();
+        }
+    }
+}
+
+/// The drills share the cluster's roles, so they take turns.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The test server; a drill asked for by name does not pass without one.
+fn server() -> postgres::Config {
+    common::test_server().expect("the drills need MARKETS_TEST_DATABASE_URL")
+}
+
+/// A migrated scratch store with the engine's login and a reader's.
+fn store() -> Scratch {
+    let mut scratch = Scratch::create(server()).unwrap();
+    let originals = tempfile::tempdir().unwrap();
+    let owner = settings(
+        "http://127.0.0.1:9/api/web",
+        originals.path(),
+        free_port(),
+        scratch.config.clone(),
+    );
+    market_service::migrate(&owner).unwrap();
+    scratch.create_login(LOGIN, PASSWORD, "markets_ingest");
+    scratch.create_login(READER, PASSWORD, "markets_read");
+    scratch
+}
+
+/// The SHA-256 of `bytes`, hex.
+fn sha256(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The day folder of a feed in the landing area.
+fn day_folder(originals: &Path, feed: &str) -> PathBuf {
+    originals.join(feed).join(DAY)
+}
+
+/// The kept files of a day folder (temporary files left out), by name.
+fn kept(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return BTreeMap::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| !path.file_name().unwrap().to_str().unwrap().starts_with('.'))
+        .map(|path| {
+            (
+                path.file_name().unwrap().to_str().unwrap().to_owned(),
+                fs::read(&path).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A committed file version as the ledger recorded it.
+#[derive(Debug, Clone)]
+struct Recorded {
+    name: String,
+    /// SHA-256, hex.
+    sha256: String,
+    /// Its batch, if it has one (a refused file has none).
+    batch: Option<i64>,
+    /// Why it does not count, if it does not (`held` until a review).
+    uncounted: Option<String>,
+    /// Why it was refused, if it was.
+    refused: Option<String>,
+}
+
+/// Every committed version, by name then batch.
+fn versions(client: &mut Client) -> Vec<Recorded> {
+    client
+        .query(
+            "SELECT f.logical_name, encode(f.sha256, 'hex'), b.batch_id, u.reason, e.reason
+               FROM ingestion.file_versions f
+               LEFT JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
+               LEFT JOIN market.uncounted_versions u ON u.file_version_id = f.file_version_id
+               LEFT JOIN ingestion.processing_errors e ON e.file_version_id = f.file_version_id
+              ORDER BY f.logical_name, b.batch_id NULLS LAST",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| Recorded {
+            name: row.get(0),
+            sha256: row.get(1),
+            batch: row.get(2),
+            uncounted: row.get(3),
+            refused: row.get(4),
+        })
+        .collect()
+}
+
+/// Event rows, and rows that repeat a source row (file version and line).
+fn event_rows(client: &mut Client) -> (i64, i64, i64) {
+    let row = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM market.quote_events),
+                    (SELECT count(*) FROM market.trade_reports),
+                    (SELECT count(*) FROM (
+                        SELECT 1 FROM (
+                            SELECT file_version_id, line FROM market.quote_events
+                            UNION ALL SELECT file_version_id, line FROM market.trade_reports) r
+                         GROUP BY file_version_id, line HAVING count(*) > 1) repeated)",
+            &[],
+        )
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
+/// What a reader sees of the stand-in feed's day through the query layer (the warm read): every
+/// quote and every effective trade of every series, as of the visible head, with the latest
+/// knowledge.
+fn warm_read(scratch: &Scratch) -> (Vec<market_query::QuoteRow>, Vec<market_query::TradeRow>) {
+    let mut reader = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+    let ids: Vec<SeriesId> = reader
+        .query("SELECT series_id FROM ref.event_series ORDER BY series_id", &[])
+        .unwrap()
+        .iter()
+        .map(|row| SeriesId::new(row.get(0)).unwrap())
+        .collect();
+    // DAY, 00:00 UTC, and the next day.
+    let start = 1_767_571_200_000_000_000;
+    let day = TimeRange::new(
+        UtcNanos::from_nanos(start),
+        UtcNanos::from_nanos(start + 86_400_000_000_000),
+    );
+    let request = Request {
+        series: SeriesSet::new(ids).unwrap(),
+        range: day.unwrap(),
+        basis: Basis::Effective,
+        knowledge: Knowledge::Latest,
+        version: Version::Visible,
+    };
+    let mut store = Store::new(&mut reader);
+    let quotes = store.quotes(&request).unwrap().data;
+    let trades = store.trades(&request).unwrap().data;
+    (quotes, trades)
+}
+
+/// The engine's backends waiting for a lock.
+fn engine_waiting_for_a_lock(admin: &mut Client) -> i64 {
+    admin
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = $1 AND application_name = 'markets-engine' AND wait_event_type = 'Lock'",
+            &[&SCRATCH],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Whether the projector waits for a lock on `serving_v2.series_minute`.
+fn projector_waiting(admin: &mut Client) -> bool {
+    admin
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE datname = $1 AND application_name = 'markets-engine' AND wait_event_type = 'Lock'
+                AND query LIKE '%serving_v2.series_minute%'",
+            &[&SCRATCH],
+        )
+        .unwrap()
+        .get::<_, i64>(0)
+        > 0
+}
+
+/// The engine's settings for a drill: through `database`, one download at a time.
+fn drill_settings(
+    feed: &tiny_http::Server,
+    originals: &Path,
+    port: u16,
+    database: postgres::Config,
+) -> market_service::Settings {
+    let url = format!("http://{}/api/web", feed.server_addr().to_ip().unwrap());
+    let mut settings = settings(&url, originals, port, database);
+    settings.collector.limits.downloads = NonZeroUsize::MIN;
+    settings
+}
+
+/// A TCP proxy to the database that can be cut: while down, it closes every session it carries
+/// and every new connection at once, as a database that went away does.
+struct Proxy {
+    port: u16,
+    up: Arc<AtomicBool>,
+    open: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Proxy {
+    fn to(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let up = Arc::new(AtomicBool::new(true));
+        let open = Arc::new(Mutex::new(Vec::new()));
+        let (accept_up, accept_open) = (Arc::clone(&up), Arc::clone(&open));
+        // Ends with the drill's process.
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                if !accept_up.load(Ordering::SeqCst) {
+                    continue; // dropped: closed at once
+                }
+                let Ok(database) = TcpStream::connect(target) else {
+                    continue;
+                };
+                let mut sessions = accept_open.lock().unwrap();
+                sessions.push(client.try_clone().unwrap());
+                sessions.push(database.try_clone().unwrap());
+                drop(sessions);
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), database.try_clone().unwrap()),
+                    (database, client),
+                ] {
+                    thread::spawn(move || {
+                        let _ = io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Self { port, up, open }
+    }
+
+    fn cut(&self) {
+        self.up.store(false, Ordering::SeqCst);
+        for session in self.open.lock().unwrap().drain(..) {
+            let _ = session.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn restore(&self) {
+        self.up.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The address of the test server's first host.
+fn server_address(config: &postgres::Config) -> SocketAddr {
+    let host = match &config.get_hosts()[0] {
+        postgres::config::Host::Tcp(host) => host.clone(),
+        postgres::config::Host::Unix(_) => {
+            panic!("the drills need a TCP address in MARKETS_TEST_DATABASE_URL")
+        }
+    };
+    let port = config.get_ports().first().copied().unwrap_or(5432);
+    (host.as_str(), port).to_socket_addrs().unwrap().next().unwrap()
+}
+
+/// Database unavailable: verified bytes wait in the landing area up to its limit, then are
+/// committed once each when the database is back.
+#[test]
+#[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
+fn database_unavailable() {
+    let _turn = one_at_a_time();
+    let scratch = store();
+    let mut admin = scratch.admin();
+    let proxy = Proxy::to(server_address(&scratch.config));
+    let originals = tempfile::tempdir().unwrap();
+    let feed = Feed::new([PRE, POST]);
+    let feed_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = free_port();
+    // A configuration of its own: `host` and `port` add to a configuration's addresses.
+    let mut database = postgres::Config::new();
+    database
+        .host("127.0.0.1")
+        .port(proxy.port)
+        .user(LOGIN)
+        .password(PASSWORD)
+        .dbname(SCRATCH)
+        .ssl_mode(postgres::config::SslMode::Disable)
+        .application_name("markets-engine")
+        .connect_timeout(Duration::from_secs(2));
+    let mut settings = drill_settings(&feed_server, originals.path(), port, database);
+    // Two and a half files of the drill's size may wait: three are kept, the rest stay upstream.
+    let size = u64::try_from(pre_minute(2).1.len()).unwrap();
+    settings.collector.limits.waiting_bytes = NonZeroU64::new(size * 5 / 2).unwrap();
+    let new_files: Vec<(String, String)> = (2..8).map(pre_minute).collect();
+
+    let (stop, feed_stop) = (Stop::default(), Stop::default());
+    thread::scope(|scope| {
+        let stops = [&stop, &feed_stop];
+        let _stop_all = StopAll(&stops);
+        scope.spawn(|| feed.serve(&feed_server, &feed_stop));
+        let engine = scope.spawn(|| run_until(&settings, &stop));
+        eventually(60, "/readyz is 200", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+        eventually(60, "I = Q = 2", || {
+            (heads(&mut admin) == (Some(2), Some(2))).then_some(())
+        });
+
+        // The database goes away; the feed publishes six more files.
+        proxy.cut();
+        for (name, text) in &new_files {
+            feed.publish(name, text.as_bytes());
+        }
+        let (_, why) = eventually(30, "/readyz says the database is unavailable", || {
+            get(port, "/readyz")
+                .filter(|(status, body)| *status == 503 && body.contains("database unavailable"))
+        });
+        assert_eq!(why, "database unavailable\n");
+        // The landing area settles: nothing more is kept for five rounds.
+        let pre = day_folder(originals.path(), "lse-pre");
+        let mut last = (0, 0);
+        let waiting = eventually(60, "the landing area settles", || {
+            let now = kept(&pre).len();
+            if now == last.0 && now > 1 {
+                last.1 += 1;
+            } else {
+                last = (now, 0);
+            }
+            thread::sleep(Duration::from_millis(900));
+            (last.1 >= 5).then(|| kept(&pre))
+        });
+        let new: Vec<&String> = waiting.keys().filter(|name| name.as_str() != PRE.0).collect();
+        let bytes: u64 = new
+            .iter()
+            .map(|name| u64::try_from(waiting[*name].len()).unwrap())
+            .sum();
+        assert!(
+            !new.is_empty() && new.len() < new_files.len(),
+            "some files wait, the rest stay upstream: {new:?}"
+        );
+        // Up to the limit, plus at most the one file a download had started.
+        assert!(
+            bytes <= settings.collector.limits.waiting_bytes.get() + size,
+            "{bytes} bytes wait"
+        );
+        for name in &new {
+            assert_eq!(
+                sha256(&waiting[*name]),
+                sha256(&feed.bytes(name)),
+                "{name} kept as delivered"
+            );
+        }
+        assert_eq!(get(port, "/livez").unwrap().0, 200, "live throughout");
+        assert_eq!(
+            heads(&mut admin),
+            (Some(2), Some(2)),
+            "nothing committed meanwhile"
+        );
+
+        // The database is back: what waited is committed, then the rest is downloaded.
+        proxy.restore();
+        eventually(120, "I = Q = 8", || {
+            (heads(&mut admin) == (Some(8), Some(8))).then_some(())
+        });
+        eventually(60, "/readyz is 200 again", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+        let committed = versions(&mut admin);
+        assert_eq!(committed.len(), 8, "{committed:?}");
+        let names: std::collections::BTreeSet<&String> = committed.iter().map(|v| &v.name).collect();
+        assert_eq!(names.len(), 8, "each file once: {committed:?}");
+        assert!(
+            committed
+                .iter()
+                .all(|v| v.batch.is_some() && v.uncounted.is_none() && v.refused.is_none())
+        );
+        let (quotes, trades, repeated) = event_rows(&mut admin);
+        assert_eq!((quotes, trades, repeated), (rows(PRE.1) * 7, rows(POST.1), 0));
+        assert_eq!(kept(&pre).len(), 7);
+
+        stop.stop();
+        assert!(engine.join().unwrap().is_ok());
+        feed_stop.stop();
+    });
+}
+
+/// A `markets-engine` process, killed when dropped (a failed drill leaves none behind).
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `markets-engine` run as a process, its log in `log`.
+fn spawn_engine(config: &Path, log: &Path) -> Process {
+    Process(
+        Command::new(env!("CARGO_BIN_EXE_markets-engine"))
+            .env("MARKETS_CONFIG", config)
+            .env("DRILL_DATABASE_PASSWORD", PASSWORD)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+/// SIGKILL: nothing of the process's own stop runs.
+fn kill(mut engine: Process) {
+    engine.0.kill().unwrap();
+    engine.0.wait().unwrap();
+}
+
+/// A restart mid-batch: killed while a commit and then a projection are half done, the engine
+/// loses nothing and duplicates nothing, and reports freshness only once it has recovered.
+#[test]
+#[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
+fn restart_mid_batch() {
+    let _turn = one_at_a_time();
+    let scratch = store();
+    let mut admin = scratch.admin();
+    let mut blocker = scratch.admin();
+    let originals = tempfile::tempdir().unwrap();
+    let feed = Feed::new([PRE, POST]);
+    let feed_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = free_port();
+    let address = server_address(&scratch.config);
+    let work = tempfile::tempdir().unwrap();
+    let config = work.path().join("markets.toml");
+    fs::write(
+        &config,
+        format!(
+            "[database]\nurl = \"postgresql://{LOGIN}@{}:{}/{SCRATCH}?sslmode=disable\"\n\
+             password_env = \"DRILL_DATABASE_PASSWORD\"\n\
+             [collector]\nfeeds = [\"lse-pre\", \"lse-post\"]\nround_seconds = 1\nconcurrency = 1\n\
+             dmd_url = \"http://{}/api/web\"\n\
+             [originals]\ndir = \"{}\"\n\
+             [engine]\nport = {port}\n",
+            address.ip(),
+            address.port(),
+            feed_server.server_addr().to_ip().unwrap(),
+            originals.path().display()
+        ),
+    )
+    .unwrap();
+    let log = |n: u32| work.path().join(format!("engine-{n}.log"));
+    let print_logs = || {
+        for n in 1..=3 {
+            if let Ok(text) = fs::read_to_string(log(n)) {
+                eprintln!("--- engine run {n} ---\n{text}");
+            }
+        }
+    };
+
+    let feed_stop = Stop::default();
+    thread::scope(|scope| {
+        let stops = [&feed_stop];
+        let _stop_all = StopAll(&stops);
+        scope.spawn(|| feed.serve(&feed_server, &feed_stop));
+        let drill = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 1. Killed mid-commit: the writer lock is held elsewhere, so the commit waits with its
+            //    rows staged.
+            let mut held = blocker.transaction().unwrap();
+            held.query("SELECT ingested FROM ingestion.heads FOR UPDATE", &[])
+                .unwrap();
+            let engine = spawn_engine(&config, &log(1));
+            eventually(60, "a commit waits for the writer lock", || {
+                (engine_waiting_for_a_lock(&mut admin) > 0).then_some(())
+            });
+            assert_eq!(
+                kept(&day_folder(originals.path(), "lse-pre")).len(),
+                1,
+                "kept before the commit"
+            );
+            kill(engine);
+            held.rollback().unwrap();
+            assert_eq!(heads(&mut admin), (None, None), "the killed commit left nothing");
+            assert!(versions(&mut admin).is_empty());
+
+            // 2. Restarted while the lock is held again: recovering, so no freshness is reported.
+            let mut held = blocker.transaction().unwrap();
+            held.query("SELECT ingested FROM ingestion.heads FOR UPDATE", &[])
+                .unwrap();
+            let engine = spawn_engine(&config, &log(2));
+            eventually(60, "/readyz says recovering", || {
+                get(port, "/readyz").filter(|(_, body)| body == "recovering\n")
+            });
+            assert_eq!(get(port, "/metrics").unwrap(), (503, "recovering\n".to_owned()));
+            // Then killed mid-projection: a commit goes through, and the projector waits for a
+            // serving table with that batch half written. (A projector held there also holds
+            // up the next commit, so I may be 1 or 2.)
+            let mut serving = scratch.admin();
+            let mut projection_held = serving.transaction().unwrap();
+            projection_held
+                .batch_execute("LOCK TABLE serving_v2.series_minute IN SHARE MODE")
+                .unwrap();
+            held.rollback().unwrap();
+            eventually(60, "the projector waits with a batch half written", || {
+                (projector_waiting(&mut admin) && heads(&mut admin).0.is_some()).then_some(())
+            });
+            let (status, why) = get(port, "/readyz").unwrap();
+            assert_eq!(status, 503, "{why}");
+            assert!(
+                why == "recovering\n" || why == "projecting the backlog\n",
+                "{why}"
+            );
+            assert_eq!(get(port, "/metrics").unwrap(), (503, "recovering\n".to_owned()));
+            kill(engine);
+            projection_held.rollback().unwrap();
+            let (_, projected) = heads(&mut admin);
+            assert_eq!(projected, None, "the killed projection left Q at {projected:?}");
+
+            // 3. Restarted freely: freshness is reported only once every file is committed and
+            //    projected, each once.
+            let engine = spawn_engine(&config, &log(3));
+            let metrics = eventually(60, "/metrics answers", || {
+                get(port, "/metrics").filter(|(status, _)| *status == 200)
+            });
+            assert_eq!(
+                heads(&mut admin),
+                (Some(2), Some(2)),
+                "recovered before freshness"
+            );
+            assert!(
+                metrics.1.contains("markets_missing_minutes{feed=\"lse-pre\"}"),
+                "{}",
+                metrics.1
+            );
+            assert_eq!(get(port, "/readyz").unwrap().0, 200);
+            let committed = versions(&mut admin);
+            assert_eq!(committed.len(), 2, "{committed:?}");
+            assert!(
+                committed
+                    .iter()
+                    .all(|v| v.batch.is_some() && v.uncounted.is_none() && v.refused.is_none())
+            );
+            assert_eq!(event_rows(&mut admin), (rows(PRE.1), rows(POST.1), 0));
+            let (quotes, trades) = warm_read(&scratch);
+            assert_eq!(
+                i64::try_from(quotes.len()).unwrap(),
+                rows(PRE.1),
+                "the query layer answers each quote once"
+            );
+            assert!(!trades.is_empty());
+            kill(engine);
+        }));
+        feed_stop.stop();
+        if let Err(panic) = drill {
+            print_logs();
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
+
+/// A corrupted landing file: refused and kept for review. Three kinds of damage to the landing
+/// area while the engine is stopped: a committed file whose bytes changed (a new version, held
+/// until a review), a committed file turned to garbage (a version refused with its reason), and
+/// a second version whose bytes no longer match the digest in its name (refused before the
+/// ledger). The figures do not move, the engine becomes ready, and every damaged file stays as
+/// it was found.
+#[test]
+#[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
+fn corrupted_landing_file() {
+    let _turn = one_at_a_time();
+    let scratch = store();
+    let mut admin = scratch.admin();
+    let originals = tempfile::tempdir().unwrap();
+    let feed = Feed::new([PRE, POST]);
+    let feed_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = free_port();
+    let settings = drill_settings(
+        &feed_server,
+        originals.path(),
+        port,
+        scratch.as_login(LOGIN, PASSWORD),
+    );
+    let (feed_stop, first, second) = (Stop::default(), Stop::default(), Stop::default());
+    thread::scope(|scope| {
+        let stops = [&first, &second, &feed_stop];
+        let _stop_all = StopAll(&stops);
+        scope.spawn(|| feed.serve(&feed_server, &feed_stop));
+        let engine = scope.spawn(|| run_until(&settings, &first));
+        eventually(60, "/readyz is 200", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+        eventually(60, "I = Q = 2", || {
+            (heads(&mut admin) == (Some(2), Some(2))).then_some(())
+        });
+        let before = warm_read(&scratch);
+        assert!(!before.0.is_empty() && !before.1.is_empty());
+        first.stop();
+        assert!(engine.join().unwrap().is_ok());
+
+        // The damage.
+        let pre = day_folder(originals.path(), "lse-pre").join(PRE.0);
+        let post = day_folder(originals.path(), "lse-post").join(POST.0);
+        let changed = PRE.1.replace("100.00", "100.01").into_bytes();
+        assert_ne!(changed, PRE.1.as_bytes());
+        fs::write(&pre, &changed).unwrap();
+        let garbage = b"\x00\xffthis is not a feed file\n".to_vec();
+        fs::write(&post, &garbage).unwrap();
+        let claimed = "07".repeat(32);
+        let mismatched = day_folder(originals.path(), "lse-pre").join(format!("{}.{claimed}", PRE.0));
+        let mismatched_bytes = b"neither what was kept nor what the name says\n".to_vec();
+        fs::write(&mismatched, &mismatched_bytes).unwrap();
+
+        let engine = scope.spawn(|| run_until(&settings, &second));
+        eventually(60, "/readyz is 200 after the restart", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+        eventually(60, "I = Q = 3", || {
+            (heads(&mut admin) == (Some(3), Some(3))).then_some(())
+        });
+        second.stop();
+        assert!(engine.join().unwrap().is_ok());
+        feed_stop.stop();
+
+        let committed = versions(&mut admin);
+        let of = |name: &str| {
+            committed
+                .iter()
+                .filter(|v| v.name == name)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // The changed file: a new version, committed and held until a review.
+        let pre_versions = of(PRE.0);
+        assert_eq!(pre_versions.len(), 2, "{committed:?}");
+        assert_eq!(pre_versions[0].sha256, sha256(PRE.1.as_bytes()));
+        assert_eq!(
+            (
+                pre_versions[0].uncounted.as_deref(),
+                pre_versions[0].refused.as_deref()
+            ),
+            (None, None)
+        );
+        assert_eq!(pre_versions[1].sha256, sha256(&changed));
+        assert_eq!(
+            (pre_versions[1].batch, pre_versions[1].uncounted.as_deref()),
+            (Some(3), Some("held"))
+        );
+        // The garbage: a version refused with its reason, without a batch.
+        let post_versions = of(POST.0);
+        assert_eq!(post_versions.len(), 2, "{committed:?}");
+        assert_eq!(post_versions[1].sha256, sha256(&garbage));
+        assert_eq!(post_versions[1].batch, None);
+        assert!(
+            post_versions[1]
+                .refused
+                .as_deref()
+                .is_some_and(|why| !why.is_empty()),
+            "{post_versions:?}"
+        );
+        // The mismatched second version: never reached the ledger.
+        assert!(
+            committed
+                .iter()
+                .all(|v| v.sha256 != claimed && v.sha256 != sha256(&mismatched_bytes))
+        );
+        assert_eq!(committed.len(), 4, "{committed:?}");
+
+        // The figures are what they were; every damaged file is where it was, as it was.
+        assert_eq!(
+            warm_read(&scratch),
+            before,
+            "a held or refused version changes no answer"
+        );
+        assert_eq!(fs::read(&pre).unwrap(), changed);
+        assert_eq!(fs::read(&post).unwrap(), garbage);
+        assert_eq!(fs::read(&mismatched).unwrap(), mismatched_bytes);
+    });
+}
+
+/// Archive unavailable: ingestion and warm reads continue, and B (which eviction needs) stays.
+/// The S3 endpoint refuses every connection while `markets-archive` tries to publish the closed
+/// batches.
+#[test]
+#[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
+fn archive_unavailable() {
+    let archive = std::env::var_os("MARKETS_DRILL_ARCHIVE")
+        .map(PathBuf::from)
+        .expect("archive_unavailable needs MARKETS_DRILL_ARCHIVE, the path of markets-archive");
+    let _turn = one_at_a_time();
+    let scratch = store();
+    let mut admin = scratch.admin();
+    let originals = tempfile::tempdir().unwrap();
+    let feed = Feed::new([PRE, POST]);
+    let feed_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = free_port();
+    let settings = drill_settings(
+        &feed_server,
+        originals.path(),
+        port,
+        scratch.as_login(LOGIN, PASSWORD),
+    );
+
+    // The archive's configuration: the scratch store as the server's administrator, and an S3
+    // endpoint where nothing listens.
+    let address = server_address(&scratch.config);
+    let user = scratch.config.get_user().unwrap();
+    let password = scratch
+        .config
+        .get_password()
+        .map(|p| String::from_utf8(p.to_vec()).unwrap());
+    let work = tempfile::tempdir().unwrap();
+    let config = work.path().join("markets.toml");
+    fs::write(
+        &config,
+        format!(
+            "[database]\nurl = \"postgresql://{user}@{}:{}/{SCRATCH}?sslmode=disable\"\n{}\
+             [s3]\nbucket = \"example-archive\"\nendpoint = \"http://127.0.0.1:{}\"\nregion = \"us-east-1\"\n\
+             access_key_id_env = \"DRILL_S3_KEY_ID\"\nsecret_access_key_env = \"DRILL_S3_SECRET\"\n\
+             [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\n",
+            address.ip(),
+            address.port(),
+            if password.is_some() {
+                "password_env = \"DRILL_DATABASE_PASSWORD\"\n"
+            } else {
+                ""
+            },
+            free_port(),
+            work.path().join("archive-work").display()
+        ),
+    )
+    .unwrap();
+
+    let feed_stop = Stop::default();
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let stops = [&stop, &feed_stop];
+        let _stop_all = StopAll(&stops);
+        scope.spawn(|| feed.serve(&feed_server, &feed_stop));
+        let engine = scope.spawn(|| run_until(&settings, &stop));
+        eventually(60, "/readyz is 200", || {
+            get(port, "/readyz").filter(|(status, _)| *status == 200)
+        });
+        eventually(60, "I = Q = 2", || {
+            (heads(&mut admin) == (Some(2), Some(2))).then_some(())
+        });
+        // As if committed a day earlier, so the run has closed batches to publish.
+        admin
+            .execute(
+                "UPDATE ingestion.batches SET committed_ns = committed_ns - 86400000000000",
+                &[],
+            )
+            .unwrap();
+
+        // The nightly run, while the feed publishes another file.
+        let mut run = Command::new(&archive);
+        run.env("MARKETS_CONFIG", &config)
+            .env("DRILL_S3_KEY_ID", "example-access")
+            .env("DRILL_S3_SECRET", "example-secret")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(password) = &password {
+            run.env("DRILL_DATABASE_PASSWORD", password);
+        }
+        let running = run.spawn().unwrap();
+        let (third, text) = pre_minute(2);
+        feed.publish(&third, text.as_bytes());
+        let outcome = running.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&outcome.stderr).into_owned();
+        eprintln!("markets-archive: {}\n{said}", outcome.status);
+        assert_eq!(outcome.status.code(), Some(1), "the run fails");
+        assert!(said.contains("B unchanged"), "and says B is unchanged");
+
+        // Ingestion continued: the third file is committed and projected, the engine ready.
+        eventually(60, "I = Q = 3", || {
+            (heads(&mut admin) == (Some(3), Some(3))).then_some(())
+        });
+        assert_eq!(get(port, "/readyz").unwrap(), (200, "ready\n".to_owned()));
+        // Warm reads continue, the third file's quotes included.
+        let (quotes, trades) = warm_read(&scratch);
+        assert_eq!(i64::try_from(quotes.len()).unwrap(), rows(PRE.1) * 2);
+        assert!(!trades.is_empty());
+        // B did not move, so nothing can be evicted; every event row is still in the store.
+        let verified: Option<i64> = admin
+            .query_one("SELECT verified FROM ingestion.heads", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(verified, None);
+        assert_eq!(event_rows(&mut admin), (rows(PRE.1) * 2, rows(POST.1), 0));
+
+        stop.stop();
+        assert!(engine.join().unwrap().is_ok());
+        feed_stop.stop();
+    });
+}
