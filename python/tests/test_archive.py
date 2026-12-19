@@ -9,16 +9,17 @@ server that cannot be reached is a failure. DuckDB's extensions must be installe
 
 import os
 import resource
+import traceback
 from datetime import UTC, datetime, timedelta
 
 import psycopg
 import pytest
 from botocore.exceptions import ClientError
-from fake_s3 import FakeS3
+from fake_s3 import FakeS3, Object
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from markets_core import archive, lake
-from markets_core.settings import ROOT, load
+from markets_core.settings import ROOT, ArchiveSettings, S3Settings, load
 
 URL = os.environ.get("MARKETS_TEST_DATABASE_URL")
 
@@ -243,7 +244,10 @@ def test_a_release_holds_the_closed_batches_and_moves_b(settings, s3):
         ["trade_reports", "2026-01-06"],
     ]
     assert all(k.split("/")[-1].startswith("000000000001-000000000002-") for k in data)
-    assert f"archive/catalog/{release.id}/manifest.json" in s3.store.objects
+    assert any(
+        k.startswith(f"archive/catalog/{release.id}/") and k.endswith("/manifest.json")
+        for k in s3.store.objects
+    )
 
     assert archive.run(settings, NOW) is None and verified(settings) == 2
     assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(3, 3)
@@ -368,3 +372,103 @@ def test_the_process_memory_is_bounded(tmp_path):
         assert resource.getrlimit(resource.RLIMIT_DATA) == (2048 * 1024 * 1024, before[1])
     finally:
         resource.setrlimit(resource.RLIMIT_DATA, before)
+
+
+# Review of the first version: each case below passed before its fix.
+
+
+def test_a_day_is_whole_in_utc_whatever_the_database_time_zone(settings):
+    """'epoch' + n * interval '1 day' follows the session's time zone across daylight saving: in
+    New York in July it ends a day at 23:00 UTC, and a quote at 23:30 was neither exported nor
+    counted, so the release verified without it."""
+    with store(settings) as c:
+        c.execute(f"ALTER DATABASE {DATABASE} SET timezone TO 'America/New_York'")
+    july = int(datetime(2026, 7, 1, tzinfo=UTC).timestamp()) * 10**9
+    with store(settings) as c:
+        series = c.execute(
+            "INSERT INTO ref.event_series (feed_id, source_venue, book_id)"
+            " VALUES ('example-feed', 'XOFF', 'BOOK1') RETURNING series_id"
+        ).fetchone()[0]
+        noon, late = july + 12 * 3600 * 10**9, july + (23 * 3600 + 1800) * 10**9
+        add_batch(c, 1, july + DAY_NS, quotes=[(series, noon, "1", "1"), (series, late, "2", "1")])
+    assert archive.run(settings, datetime(2026, 7, 3, tzinfo=UTC)) == archive.Release(1, 1)
+    assert [r[1] for r in lake_rows(settings, "quote_events")] == [1, 2]
+
+
+def test_a_failed_attach_does_not_show_the_password(tmp_path):
+    password = "pa's\\word-example"
+    url = make_conninfo("host=127.0.0.1 port=1 dbname=m user=u connect_timeout=2", password=password)
+    settings = ArchiveSettings(url, "lake", tmp_path, 1, 256, 1024)
+    with pytest.raises(Exception) as refused:
+        lake.connect(settings, S3Settings(BUCKET, "http://127.0.0.1:1", "us-east-1", "id", "secret"))
+    shown = "".join(traceback.format_exception(refused.value))
+    for form in (password, password.replace("\\", "\\\\").replace("'", "\\'"), "word-example"):
+        assert form not in shown
+
+
+def test_the_release_b_names_is_backed_up_before_the_next(settings, s3, monkeypatch):
+    three_batches(settings)
+    backup = archive._backup
+
+    def crash(*args):
+        raise OSError("lost connection")
+
+    monkeypatch.setattr(archive, "_backup", crash)
+    with pytest.raises(OSError):
+        archive.run(settings, NOW)
+    assert verified(settings) == 2
+    monkeypatch.setattr(archive, "_backup", backup)
+    assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(3, 3)
+    for release in ("000000000001-000000000002", "000000000003-000000000003"):
+        assert any(
+            k.startswith(f"archive/catalog/{release}/") and k.endswith("manifest.json")
+            for k in s3.store.objects
+        )
+
+
+def test_a_damaged_backup_is_written_again(settings, s3):
+    three_batches(settings)
+    damaged = []
+
+    def damage(key: str) -> None:
+        if key.endswith("manifest.json") and not damaged:
+            damaged.append(key)
+            old = s3.store.objects[key]
+            s3.store.objects[key] = Object(b"{damaged", old.metadata, modified=old.modified)
+
+    s3.store.after_put = damage
+    with pytest.raises(OSError):
+        archive.run(settings, NOW)
+    assert damaged and verified(settings) == 2
+    # The next run finds that backup does not check out, and makes another.
+    archive.run(settings, NOW + timedelta(minutes=1))
+    before = lake_rows(settings, "trade_reports")
+    with store(settings) as c:
+        c.execute("DROP SCHEMA lake CASCADE")
+    archive.restore_catalog(settings, "000000000001-000000000002")
+    assert lake_rows(settings, "trade_reports") == before
+
+
+def test_a_publisher_that_lost_its_lock_cannot_commit_over_another(settings, s3, monkeypatch):
+    """The lock's session dies while a release uploads; another publisher takes the lock and
+    publishes batches 1 to 3. The first must not then add batches 1 and 2 again."""
+    three_batches(settings)
+    commit = lake.commit
+    interleaved = []
+
+    def lose_lock_then_commit(*args, **kwargs):
+        if not interleaved:
+            interleaved.append(True)
+            with admin() as c:
+                c.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks"
+                    " WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()"
+                )
+            assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(1, 3)
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(lake, "commit", lose_lock_then_commit)
+    with pytest.raises(archive.Refused, match="another publisher"):
+        archive.run(settings, NOW)
+    assert verified(settings) == 3
+    assert [r[:2] for r in lake_rows(settings, "quote_events")] == [(1, 1), (1, 2), (2, 1), (3, 1)]

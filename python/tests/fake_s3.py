@@ -14,7 +14,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+from xml.sax.saxutils import escape
 
 
 @dataclass
@@ -150,7 +151,31 @@ def handler_for(store: Store, bucket: str):
             self._headers(obj, len(obj.body))
             self.end_headers()
 
+        def _list(self) -> None:
+            """ListObjectsV2 under a prefix, in one page."""
+            query = parse_qs(urlsplit(self.path).query)
+            prefix = query.get("prefix", [""])[0]
+            with store.lock:
+                keys = sorted(k for k in store.objects if k.startswith(prefix))
+            contents = "".join(
+                f"<Contents><Key>{escape(k)}</Key><Size>{len(store.objects[k].body)}</Size></Contents>"
+                for k in keys
+            )
+            body = (
+                '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>'
+                f"<Name>{bucket}</Name><Prefix>{escape(prefix)}</Prefix><KeyCount>{len(keys)}</KeyCount>"
+                f"<MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
+            if unquote(urlsplit(self.path).path).rstrip("/") == f"/{bucket}":
+                self._list()
+                return
             found = self._object()
             if found is None:
                 return

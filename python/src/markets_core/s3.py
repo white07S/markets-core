@@ -95,14 +95,13 @@ class Bucket:
             raise OSError(f"{key}: no S3 SHA-256 and no x-amz-meta-sha256 after a PUT")
         return digest
 
-    def exists(self, key: str) -> bool:
-        try:
-            self.client.head_object(Bucket=self.name, Key=key)
-        except ClientError as error:
-            if error.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
-                return False
-            raise
-        return True
+    def keys_under(self, prefix: str) -> set[str]:
+        pages = self.client.get_paginator("list_objects_v2")
+        return {
+            obj["Key"]
+            for page in pages.paginate(Bucket=self.name, Prefix=prefix)
+            for obj in page.get("Contents", [])
+        }
 
     def read(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.name, Key=key)["Body"].read()

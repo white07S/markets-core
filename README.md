@@ -321,19 +321,28 @@ time:
    are named by content, so one uploaded before is verified and kept, never overwritten.
 3. **Commits** the files to the catalog in one snapshot, tagged with the release id
    (`<first batch>-<last batch>`, twelve digits each) and a manifest of the files and their
-   digests, and adds the release to `lake.releases`.
+   digests, and adds the release to `lake.releases`. The same snapshot moves
+   `lake.release_head` from the batch before the release to its last: a publisher whose lock's
+   session died, and that reaches its commit after another has published, finds the head moved
+   and commits nothing (two commits at the same moment conflict in DuckLake).
 4. **Verifies** the snapshot: every object again, then, for every table, UTC day and series, the
    number of rows and a digest of their values read back from the lake against the same in
-   PostgreSQL. The digest is the sum of the first 60 bits of each row's MD5, so it does not depend
-   on the order rows are read in.
+   PostgreSQL, and each table's total in the lake, over the days compared and in PostgreSQL
+   counted without days. The digest is the sum of the first 60 bits of each row's MD5, so it does
+   not depend on the order rows are read in. Days are fixed 24-hour UTC ranges, whatever the
+   database's time zone.
 5. **Points** B to U, only if B is still the value it read. A release that fails verification is
    refused and B stays: every later run verifies that release again and publishes nothing newer
    until it passes (repair the object) or the catalog is restored from the previous release's
    backup. A run that stopped after the commit finds the release in the catalog and finishes it.
 6. **Backs up the catalog**: every table of `archive.catalog_schema`, columns and rows from one
-   snapshot of the database, to `archive/catalog/<release>/`, with a `manifest.json` written last.
-   `markets-archive --restore-catalog <release>` loads a backup into an empty schema, checking
-   each file's SHA-256 against the manifest.
+   snapshot of the database, to `archive/catalog/<release>/<time of the run>/`, with a
+   `manifest.json` written last. A release counts as backed up only when one of its manifests
+   reads back as uploaded and every file it lists is in the bucket as listed; otherwise the next
+   run writes another copy. The release B names is backed up before a newer one is published,
+   so its backup exists when that one has to be undone. `markets-archive --restore-catalog
+   <release>` loads the newest copy that checks out into an empty schema, checking each file's
+   SHA-256 against the manifest.
 
 DuckDB runs with `archive.duckdb_threads` threads and `archive.duckdb_memory_mib` of memory,
 spilling to `archive.work_dir`; the process's data memory is bounded by

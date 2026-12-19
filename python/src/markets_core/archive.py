@@ -9,8 +9,9 @@ snapshot has the same rows and digest as PostgreSQL does B move to U, from the B
 A snapshot that fails verification stays the newest release and is verified again by every
 later run, so no newer release is published over it.
 
-After each release the catalog is copied under `archive/catalog/<release>/`; `--restore-catalog`
-loads such a copy into an empty schema.
+The catalog is copied under `archive/catalog/<release>/` for the release B names, before
+another is published, and for each new one; `--restore-catalog` loads the newest copy of a
+release that checks out into an empty schema.
 """
 
 import argparse
@@ -69,12 +70,14 @@ def run(settings: Settings, now: datetime) -> Release | None:
         try:
             lake.create_tables(con)
             current = _recover(pg, con, bucket)
+            # The release B names is backed up before another is published: restoring that
+            # backup is how a later release that fails verification is undone.
+            if current:
+                _backup(pg, bucket, archive, current, now)
             release = _next(pg, now)
             if release:
                 _publish(pg, con, bucket, archive.work_dir, release, now)
-                current = release
-            if current:
-                _backup(pg, bucket, archive, current, now)
+                _backup(pg, bucket, archive, release, now)
         finally:
             con.close()
     return release
@@ -158,10 +161,26 @@ def _days(pg: psycopg.Connection, table: lake.Table, release: Release) -> list[i
 
 
 def _expected(pg: psycopg.Connection, table: lake.Table, release: Release, day: int) -> dict:
+    start, end = lake.day_bounds(day)
     rows = pg.execute(
-        lake.postgres_digest_query(table), {"first": release.first, "last": release.last, "day": day}
+        lake.postgres_digest_query(table),
+        {"first": release.first, "last": release.last, "start": start, "end": end},
     ).fetchall()
     return {series: (n, int(digest)) for series, n, digest in rows}
+
+
+def _total(pg: psycopg.Connection, table: lake.Table, release: Release) -> int:
+    """The release's rows in the table, counted without dividing them into days, so that a
+    wrong day boundary cannot drop rows from both sides of the comparison."""
+    bounds = _bounds(pg, table, release)
+    if bounds is None:
+        return 0
+    row = pg.execute(
+        f"SELECT count(*) FROM market.{table.name}"
+        " WHERE batch_id BETWEEN %s AND %s AND chunk_time BETWEEN %s AND %s",
+        [release.first, release.last, *bounds],
+    ).fetchone()
+    return row[0] if row else 0
 
 
 def _day(day: int) -> str:
@@ -200,7 +219,10 @@ def _publish(
             log.info("release %s: uploaded %s (%d rows)", release.id, key, rows)
     info = {"release": release.id, "first": release.first, "last": release.last, "files": files}
     urls = [(f["table"], f"s3://{bucket.name}/{f['key']}") for f in files]
-    snapshot = lake.commit(con, urls, release.id, info)
+    try:
+        snapshot = lake.commit(con, urls, release.id, info)
+    except lake.LakeError as error:
+        raise Refused(f"release {release.id} was not committed: {error}") from error
     _verify(pg, con, bucket, snapshot, info)
     _point(pg, release.first - 1, release)
     shutil.rmtree(folder, ignore_errors=True)
@@ -236,11 +258,15 @@ def _verify(
                     f"release {release.id} failed verification: {table.name} differs from the store"
                     f" on {_day(day)} for {len(differ)} series ({', '.join(map(str, differ[:5]))})"
                 )
-        # Rows on a day compared above are all of them: none lies on another day.
-        rows = lake.rows(con, table, snapshot, release.first, release.last)
-        if rows != total:
+        # The days compared above hold every row of the release, in the lake and in the store.
+        rows, stored = (
+            lake.rows(con, table, snapshot, release.first, release.last),
+            _total(pg, table, release),
+        )
+        if not rows == total == stored:
             raise Refused(
-                f"release {release.id} failed verification: {table.name} holds {rows} rows, the store {total}"
+                f"release {release.id} failed verification: {table.name} holds {rows} rows, the store"
+                f" {stored}, the days compared {total}"
             )
     log.info("release %s verified: snapshot %d, %d files", release.id, snapshot, len(info["files"]))
 
@@ -273,12 +299,13 @@ def _catalog_tables(cur: psycopg.Cursor, schema: str) -> list[tuple[str, list[tu
 
 def _backup(
     pg: psycopg.Connection, bucket: Bucket, archive: ArchiveSettings, release: Release, now: datetime
-):
-    """Copy every table of the catalog, columns and rows, from one snapshot of the database. The
-    manifest goes last: a release whose manifest is in the bucket is backed up."""
-    manifest_key = f"{CATALOG_PREFIX}{release.id}/manifest.json"
-    if bucket.exists(manifest_key):
+) -> None:
+    """Copy every table of the catalog, columns and rows, from one snapshot of the database, to
+    a folder of its own under the release, manifest last. A release is backed up when one of its
+    manifests checks out with every file it lists; a damaged attempt is left and a new one made."""
+    if _backups(bucket, release.id):
         return
+    prefix = f"{CATALOG_PREFIX}{release.id}/{now.astimezone(UTC):%Y%m%dT%H%M%S%fZ}/"
     folder = archive.work_dir / "catalog"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
@@ -297,26 +324,56 @@ def _backup(
     entries = []
     for table in tables:
         path = table.pop("path")
-        sha256, _ = file_digests(path)
-        key = f"{CATALOG_PREFIX}{release.id}/{table['name']}-{sha256[:16]}.copy"
+        sha256, md5 = file_digests(path)
+        key = f"{prefix}{table['name']}.copy"
         bucket.upload(key, path, sha256, path.stat().st_size, put_at=now)
-        entries.append(table | {"key": key, "bytes": path.stat().st_size, "sha256": sha256})
+        entries.append(table | {"key": key, "bytes": path.stat().st_size, "sha256": sha256, "md5": md5})
     manifest = folder / "manifest.json"
     manifest.write_text(json.dumps({"release": release.id, "tables": entries}, indent=1, sort_keys=True))
     sha256, _ = file_digests(manifest)
-    bucket.upload(manifest_key, manifest, sha256, manifest.stat().st_size, put_at=now)
+    bucket.upload(f"{prefix}manifest.json", manifest, sha256, manifest.stat().st_size, put_at=now)
     shutil.rmtree(folder)
-    log.info("catalog backed up for release %s: %d tables", release.id, len(entries))
+    log.info("catalog backed up for release %s: %d tables, under %s", release.id, len(entries), prefix)
+
+
+def _backups(bucket: Bucket, release_id: str) -> list[dict]:
+    """The release's backups whose manifest and files check out, newest first."""
+    found = []
+    keys = bucket.keys_under(f"{CATALOG_PREFIX}{release_id}/")
+    for key in sorted((k for k in keys if k.endswith("/manifest.json")), reverse=True):
+        try:
+            found.append(_checked_manifest(bucket, key, release_id))
+        except (OSError, ValueError, KeyError, BotoCoreError, ClientError) as error:
+            log.warning("catalog backup %s does not check out: %s", key, error)
+    return found
+
+
+def _checked_manifest(bucket: Bucket, key: str, release_id: str) -> dict:
+    """The manifest at `key`, if its bytes are those its upload recorded (x-amz-meta-sha256,
+    length, ETag) and every file it lists is in the bucket as listed."""
+    data = bucket.read(key)
+    bucket.verify(
+        key, hashlib.sha256(data).hexdigest(), len(data), hashlib.md5(data).hexdigest(), legacy=False
+    )
+    manifest = json.loads(data)
+    if manifest["release"] != release_id:
+        raise ValueError(f"names release {manifest['release']}")
+    for table in manifest["tables"]:
+        bucket.verify(table["key"], table["sha256"], table["bytes"], table["md5"], legacy=False)
+    return manifest
 
 
 def restore_catalog(settings: Settings, release_id: str) -> None:
-    """Load the catalog backup of a release into `archive.catalog_schema`, which must not hold
-    any table. Every file is checked against the SHA-256 its manifest records."""
+    """Load the newest backup of a release that checks out into `archive.catalog_schema`, which
+    must not hold any table. Every file is checked against the SHA-256 its manifest records."""
     archive, s3 = settings.archive, settings.s3
     if archive is None or s3 is None:
         raise Refused("configure [archive] and [s3] to restore the catalog")
     bucket = Bucket(s3)
-    manifest = json.loads(bucket.read(f"{CATALOG_PREFIX}{release_id}/manifest.json"))
+    backups = _backups(bucket, release_id)
+    if not backups:
+        raise Refused(f"no catalog backup of release {release_id} checks out")
+    manifest = backups[0]
     with psycopg.connect(archive.database_url) as pg, pg.cursor() as cur:
         schema = sql.Identifier(archive.catalog_schema)
         if _catalog_tables(cur, archive.catalog_schema):
@@ -377,7 +434,7 @@ def main() -> None:
     except Refused as error:
         log.error("%s", error)
         raise SystemExit(1) from None
-    except (OSError, BotoCoreError, ClientError, psycopg.Error, duckdb.Error) as error:
+    except (OSError, BotoCoreError, ClientError, psycopg.Error, duckdb.Error, lake.LakeError) as error:
         # Nothing was pointed to: the next run starts the release again.
         log.error("the run stopped, B unchanged; the next run tries again: %s", error)
         raise SystemExit(1) from None

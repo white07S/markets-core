@@ -9,6 +9,7 @@ a nightly run neither downloads code nor depends on the network for it.
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,10 @@ EXTENSIONS = ("ducklake", "postgres", "httpfs")
 AUTHOR = "markets-archive"
 # Under the bucket's archive/ prefix: data/ for Parquet, catalog/ for backups of the catalog.
 DATA_PREFIX = "archive/data/"
+
+
+class LakeError(Exception):
+    """DuckDB or the catalog refused, for the reason given (never with a connection string)."""
 
 
 @dataclass(frozen=True)
@@ -112,20 +117,21 @@ def _row_hash(texts: Iterable[str], hex_prefix: str, to_int: str) -> str:
     return to_int.format(f"'{hex_prefix}' || substr(md5({line}), 1, 15)")
 
 
-def _day_range(day: str) -> str:
-    """The partition clock within UTC day `day` (an SQL expression for days since 1970-01-01)."""
-    return (
-        f"chunk_time >= timestamptz 'epoch' + {day} * interval '1 day'"
-        f" AND chunk_time < timestamptz 'epoch' + ({day} + 1) * interval '1 day'"
-    )
+def day_bounds(day: int) -> tuple[datetime, datetime]:
+    """UTC day `day` (since 1970-01-01) as [start, end). Fixed instants: PostgreSQL adds
+    `interval '1 day'` in the session's time zone, which across a change to or from daylight
+    saving time is not 24 hours."""
+    start = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(days=day)
+    return start, start + timedelta(days=1)
 
 
 def postgres_digest_query(table: Table) -> str:
-    """Rows and their digest per series, for batches %(first)s to %(last)s on UTC day %(day)s."""
+    """Rows and their digest per series, for batches %(first)s to %(last)s with the partition
+    clock in [%(start)s, %(end)s)."""
     digest = _row_hash((c.postgres_text() for c in table.columns), "x", "({})::bit(60)::bigint")
     return (
         f"SELECT series_id, count(*) AS n, sum({digest}) AS digest FROM market.{table.name}"
-        f" WHERE batch_id BETWEEN %(first)s AND %(last)s AND {_day_range('%(day)s::bigint')}"
+        " WHERE batch_id BETWEEN %(first)s AND %(last)s AND chunk_time >= %(start)s AND chunk_time < %(end)s"
         " GROUP BY 1"
     )
 
@@ -164,19 +170,34 @@ def connect(settings: ArchiveSettings, s3: S3Settings) -> duckdb.DuckDBPyConnect
             f", REGION {_literal(s3.region)}, ENDPOINT {_literal(endpoint.netloc)}"
             f", USE_SSL {'true' if endpoint.scheme == 'https' else 'false'})"
         )
-        url = _literal(settings.database_url)
-        con.execute(f"ATTACH {url} AS store (TYPE postgres, READ_ONLY)")
-        con.execute(
+        _attach(
+            con, "the store", f"ATTACH {_literal(settings.database_url)} AS store (TYPE postgres, READ_ONLY)"
+        )
+        _attach(
+            con,
+            "the catalog",
             f"ATTACH {_literal('ducklake:postgres:' + settings.database_url)} AS lake"
             f" (DATA_PATH {_literal(f's3://{s3.bucket}/{DATA_PREFIX}')},"
             f" METADATA_SCHEMA {_literal(settings.catalog_schema)},"
             # The row each release adds to lake.releases stays in the catalog, not in a file.
-            " DATA_INLINING_ROW_LIMIT 10)"
+            " DATA_INLINING_ROW_LIMIT 10)",
         )
     except BaseException:
         con.close()
         raise
     return con
+
+
+def _attach(con: duckdb.DuckDBPyConnection, what: str, statement: str) -> None:
+    """DuckDB quotes the connection string, password and all, in an attach error, in a form the
+    logs cannot recognise (escaped by libpq); say what failed, never DuckDB's message."""
+    try:
+        con.execute(statement)
+    except duckdb.Error as error:
+        raise LakeError(
+            f"cannot attach {what} through DuckDB ({type(error).__name__}); check that PostgreSQL"
+            " is reachable with archive.url (else database.url) and its password"
+        ) from None
 
 
 def create_tables(con: duckdb.DuckDBPyConnection) -> None:
@@ -186,15 +207,21 @@ def create_tables(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(
         "CREATE TABLE IF NOT EXISTS lake.releases (release VARCHAR, first_batch BIGINT, last_batch BIGINT)"
     )
+    # The last batch of the newest release: every release commit moves it from the value its
+    # publisher read, which fences out a publisher that lost the heavy-job lock (see commit).
+    con.execute("CREATE TABLE IF NOT EXISTS lake.release_head (last_batch BIGINT)")
+    if con.execute("SELECT count(*) FROM lake.release_head").fetchone() == (0,):
+        con.execute("INSERT INTO lake.release_head VALUES (0)")
 
 
 def export(con: duckdb.DuckDBPyConnection, table: Table, first: int, last: int, day: int, path: Path) -> int:
     """Write one UTC day of the table's rows from batches `first` to `last` to a Parquet file, in
     replay order, and return the number of rows."""
     columns = ", ".join(c.postgres_select() for c in table.columns)
+    start, end = (f"timestamptz '{t.isoformat()}'" for t in day_bounds(day))
     query = (
         f"SELECT {columns} FROM market.{table.name}"
-        f" WHERE batch_id BETWEEN {int(first)} AND {int(last)} AND {_day_range(str(int(day)))}"
+        f" WHERE batch_id BETWEEN {int(first)} AND {int(last)} AND chunk_time >= {start} AND chunk_time < {end}"
         " ORDER BY chunk_time, file_version_id, line"
     )
     con.execute(
@@ -208,9 +235,20 @@ def export(con: duckdb.DuckDBPyConnection, table: Table, first: int, last: int, 
 def commit(con: duckdb.DuckDBPyConnection, files: Iterable[tuple[str, str]], release: str, info: dict) -> int:
     """Add the uploaded files (table, s3:// URL) and the release's row in `lake.releases` to the
     catalog in one snapshot tagged with the release, and return the snapshot's id. The row makes
-    a snapshot even for a release without event rows."""
+    a snapshot even for a release without event rows.
+
+    The same snapshot moves `lake.release_head` from the batch before the release to its last.
+    A publisher whose lock's session died may still reach this point after another took the
+    lock and published: it finds the head moved and commits nothing, and if both commit at once
+    DuckLake refuses the second as a conflict."""
     con.execute("BEGIN")
     try:
+        moved = con.execute(
+            "UPDATE lake.release_head SET last_batch = ? WHERE last_batch = ?",
+            [info["last"], info["first"] - 1],
+        ).fetchone()
+        if moved != (1,):
+            raise LakeError(f"another publisher has moved the catalog past batch {info['first'] - 1}")
         for table, url in files:
             con.execute("CALL ducklake_add_data_files('lake', ?, ?)", [table, url])
         con.execute("INSERT INTO lake.releases VALUES (?, ?, ?)", [release, info["first"], info["last"]])
@@ -218,14 +256,26 @@ def commit(con: duckdb.DuckDBPyConnection, files: Iterable[tuple[str, str]], rel
             "CALL lake.set_commit_message(?, ?, extra_info => ?)",
             [AUTHOR, f"release {release}", json.dumps(info, sort_keys=True)],
         )
-        con.execute("COMMIT")
+        try:
+            con.execute("COMMIT")
+        except duckdb.TransactionException as error:
+            raise LakeError(
+                f"another publisher committed to the catalog at the same time: {error}"
+            ) from error
     except BaseException:
-        con.execute("ROLLBACK")
+        _rollback(con)
         raise
     snapshot = latest_release(con)
     if snapshot is None or snapshot[1].get("release") != release:
         raise RuntimeError(f"release {release} committed but not found in the catalog's snapshots")
     return snapshot[0]
+
+
+def _rollback(con: duckdb.DuckDBPyConnection) -> None:
+    try:
+        con.execute("ROLLBACK")
+    except duckdb.TransactionException:
+        pass  # a failed COMMIT has already ended the transaction
 
 
 def latest_release(con: duckdb.DuckDBPyConnection) -> tuple[int, dict] | None:
@@ -245,10 +295,8 @@ def digests(
     digest = _row_hash((c.duckdb_text() for c in table.columns), "0x", "({})::BIGINT")
     rows = con.execute(
         f"SELECT series_id, count(*), sum({digest}) FROM lake.{table.name} AT (VERSION => ?)"
-        " WHERE batch_id BETWEEN ? AND ?"
-        " AND chunk_time >= make_timestamptz(?::BIGINT * 86400000000)"
-        " AND chunk_time < make_timestamptz((?::BIGINT + 1) * 86400000000) GROUP BY 1",
-        [snapshot, first, last, day, day],
+        " WHERE batch_id BETWEEN ? AND ? AND chunk_time >= ? AND chunk_time < ? GROUP BY 1",
+        [snapshot, first, last, *day_bounds(day)],
     ).fetchall()
     return {series: (n, int(total)) for series, n, total in rows}
 
