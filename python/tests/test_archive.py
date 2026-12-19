@@ -7,6 +7,7 @@ server that cannot be reached is a failure. DuckDB's extensions must be installe
 (`markets-archive --install-extensions`); the tests never download them.
 """
 
+import hashlib
 import os
 import resource
 import traceback
@@ -36,6 +37,7 @@ ORDER = (
     "004_projector.sql",
     "005_schema_version_read.sql",
     "006_query.sql",
+    "007_releases.sql",
 )
 BUCKET = "example-archive"
 SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
@@ -217,6 +219,19 @@ def verified(settings) -> int | None:
         return c.execute("SELECT verified FROM ingestion.heads").fetchone()[0]
 
 
+def recorded(settings) -> tuple[list[tuple], list[tuple]]:
+    """The releases and their files as the store records them for readers."""
+    with store(settings) as c:
+        releases = c.execute(
+            "SELECT first_batch, last_batch, release_id FROM ingestion.releases ORDER BY last_batch"
+        ).fetchall()
+        files = c.execute(
+            "SELECT last_batch, table_name, day, object_key, rows, bytes, sha256, quotes_first_ns, quotes_last_ns"
+            " FROM ingestion.release_files ORDER BY last_batch, table_name, day"
+        ).fetchall()
+    return releases, files
+
+
 def lake_rows(settings, table: str) -> list[tuple]:
     con = lake.connect(settings.archive, settings.s3)
     try:
@@ -264,10 +279,26 @@ def test_a_release_holds_the_closed_batches_and_moves_b(settings, s3):
         k.startswith(f"archive/catalog/{release.id}/") and k.endswith("/manifest.json")
         for k in s3.store.objects
     )
+    # The store records the release and each file for readers: its object, length and digest,
+    # and for the late file (received on Jan 6) the distribution time of its quote (Jan 4).
+    releases, files = recorded(settings)
+    assert releases == [(1, 2, "000000000001-000000000002")]
+    jan_5 = (JAN_5 // 10**9) // 86400
+    assert [(f[1], f[2]) for f in files] == [
+        ("late_events", jan_5 + 1),
+        ("quote_events", jan_5),
+        ("trade_reports", jan_5),
+        ("trade_reports", jan_5 + 1),
+    ]
+    for _, _, _, key, _, size, sha256, _, _ in files:
+        assert size == len(s3.store.objects[key].body)
+        assert sha256 == hashlib.sha256(s3.store.objects[key].body).hexdigest()
+    assert [f[7:] for f in files] == [(JAN_5 - DAY_NS, JAN_5 - DAY_NS)] + [(None, None)] * 3
 
     assert archive.run(settings, NOW) is None and verified(settings) == 2
     assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(3, 3)
     assert verified(settings) == 3
+    assert [r[:2] for r in recorded(settings)[0]] == [(1, 2), (3, 3)]
     assert len(lake_rows(settings, "quote_events")) == 4
     # A batch without event rows (every line rejected) is released too.
     with store(settings) as c:
@@ -340,6 +371,54 @@ def test_a_release_committed_but_not_pointed_to_is_verified_by_the_next_run(sett
     assert verified(settings) is None
     monkeypatch.setattr(archive, "_point", point)
     assert archive.run(settings, NOW) is None and verified(settings) == 2
+    assert [r[:2] for r in recorded(settings)[0]] == [(1, 2)]
+
+
+def test_a_release_is_recorded_for_readers_with_b_or_not_at_all(settings, s3, monkeypatch):
+    three_batches(settings)
+    record = archive._record
+
+    def record_then_crash(*args):
+        record(*args)
+        raise OSError("lost connection")
+
+    monkeypatch.setattr(archive, "_record", record_then_crash)
+    with pytest.raises(OSError):
+        archive.run(settings, NOW)
+    # The files were recorded in the transaction that would have moved B: neither stays.
+    assert verified(settings) is None and recorded(settings) == ([], [])
+    monkeypatch.setattr(archive, "_record", record)
+    assert archive.run(settings, NOW) is None and verified(settings) == 2
+    assert [r[:2] for r in recorded(settings)[0]] == [(1, 2)]
+
+
+def test_releases_published_before_the_store_recorded_them_are_recorded(settings, s3, monkeypatch):
+    """A release published before migration 7 is in the catalog but not in the store, and its
+    files carry no quote bounds: the next run records it, reading the bounds from the objects."""
+    three_batches(settings)
+    archive.run(settings, NOW)
+    archive.run(settings, NOW + timedelta(days=1))
+    before = recorded(settings)
+    with store(settings) as c:
+        c.execute("DELETE FROM ingestion.release_files")
+        c.execute("DELETE FROM ingestion.releases")
+    releases = lake.releases
+
+    def without_bounds(con):
+        return [
+            info | {"files": [{k: v for k, v in f.items() if k != "quotes"} for f in info["files"]]}
+            for info in releases(con)
+        ]
+
+    monkeypatch.setattr(lake, "releases", without_bounds)
+    assert archive.run(settings, NOW + timedelta(days=1)) is None
+    assert recorded(settings) == before
+
+
+def test_b_moves_only_to_a_recorded_release(settings):
+    three_batches(settings)
+    with store(settings) as c, pytest.raises(psycopg.errors.RaiseException, match="no release ending there"):
+        c.execute("UPDATE ingestion.heads SET verified = 1")
 
 
 def test_the_catalog_backup_restores_the_release(settings, s3):
@@ -368,7 +447,10 @@ def test_one_heavy_job_at_a_time(settings):
 def test_a_catalog_ahead_of_or_behind_b_is_refused(settings):
     three_batches(settings)
     archive.run(settings, NOW)
-    with store(settings) as c:
+    with store(settings) as c, c.transaction():
+        # Put B behind the catalog, as restoring an older backup of the store would. Migration 7
+        # keeps B on a recorded release, so the trigger is set aside for this update.
+        c.execute("SET LOCAL session_replication_role = replica")
         c.execute("UPDATE ingestion.heads SET verified = 1")
     with pytest.raises(archive.Refused, match="does not follow B"):
         archive.run(settings, NOW)
@@ -527,6 +609,8 @@ def test_a_backup_of_other_contents_neither_counts_nor_restores(settings, s3):
     with store(settings) as c:
         c.execute("UPDATE market.trade_reports SET raw_line = 'taken again' WHERE batch_id = 2")
         c.execute("UPDATE ingestion.heads SET verified = NULL")
+        c.execute("DELETE FROM ingestion.release_files")
+        c.execute("DELETE FROM ingestion.releases")
         c.execute("DROP SCHEMA lake CASCADE")
     assert archive.run(settings, NOW + timedelta(minutes=1)) == release
     second = {k for k in s3.store.objects if k.startswith("archive/catalog/")} - first

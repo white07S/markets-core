@@ -71,6 +71,7 @@ def run(settings: Settings, now: datetime) -> Release | None:
         con = lake.connect(archive, s3)
         try:
             lake.create_tables(con)
+            _record_missing(pg, con, bucket)
             current = _recover(pg, con, bucket)
             # The release B names is backed up before another is published: restoring that
             # backup is how a later release that fails verification is undone.
@@ -112,7 +113,7 @@ def _recover(pg: psycopg.Connection, con: duckdb.DuckDBPyConnection, bucket: Buc
         )
     log.info("release %s was committed but not verified: verifying it again", release.id)
     _verify(pg, con, bucket, snapshot, info)
-    _point(pg, verified, release)
+    _point(pg, verified, release, info, con, bucket)
     return release
 
 
@@ -217,6 +218,7 @@ def _publish(
             files.append(
                 {"table": table.name, "day": _day(day), "key": key, "rows": rows}
                 | {"bytes": size, "sha256": sha256, "md5": md5}
+                | {"quotes": lake.quote_bounds(con, table, path)}
             )
             log.info("release %s: uploaded %s (%d rows)", release.id, key, rows)
     info = {"release": release.id, "first": release.first, "last": release.last, "files": files}
@@ -226,7 +228,7 @@ def _publish(
     except lake.LakeError as error:
         raise Refused(f"release {release.id} was not committed: {error}") from error
     _verify(pg, con, bucket, snapshot, info)
-    _point(pg, release.first - 1, release)
+    _point(pg, release.first - 1, release, info, con, bucket)
     shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -280,16 +282,72 @@ def _verify(
     log.info("release %s verified: snapshot %d, %d files", release.id, snapshot, len(info["files"]))
 
 
-def _point(pg: psycopg.Connection, previous: int, release: Release) -> None:
-    moved = pg.execute(
-        "UPDATE ingestion.heads SET verified = %s WHERE coalesce(verified, 0) = %s RETURNING 1",
-        [release.last, previous],
-    ).fetchone()
-    if moved is None:
-        raise Refused(
-            f"B moved from batch {previous} during the run; release {release.id} was not pointed to"
-        )
+def _point(
+    pg: psycopg.Connection,
+    previous: int,
+    release: Release,
+    info: dict,
+    con: duckdb.DuckDBPyConnection,
+    bucket: Bucket,
+) -> None:
+    """Record the release's files for readers and move B to it, in one transaction: a reader
+    that sees B sees the files it needs."""
+    with pg.transaction():
+        _record(pg, info, con, bucket)
+        moved = pg.execute(
+            "UPDATE ingestion.heads SET verified = %s WHERE coalesce(verified, 0) = %s RETURNING 1",
+            [release.last, previous],
+        ).fetchone()
+        if moved is None:
+            raise Refused(
+                f"B moved from batch {previous} during the run; release {release.id} was not pointed to"
+            )
     log.info("B is batch %d (release %s)", release.last, release.id)
+
+
+def _record(pg: psycopg.Connection, info: dict, con: duckdb.DuckDBPyConnection, bucket: Bucket) -> None:
+    """Record a release and its files in the store (`ingestion.releases`, `release_files`), which
+    is all a reader of the archive reads of it. A release published before files carried their
+    quotes' distribution times has them read back from its objects."""
+    pg.execute(
+        "INSERT INTO ingestion.releases (last_batch, first_batch, release_id) VALUES (%s, %s, %s)",
+        [info["last"], info["first"], info["release"]],
+    )
+    tables = {table.name: table for table in lake.TABLES}
+    for f in info["files"]:
+        if "quotes" in f:
+            quotes = f["quotes"]
+        else:
+            quotes = lake.quote_bounds(con, tables[f["table"]], f"s3://{bucket.name}/{f['key']}")
+        pg.execute(
+            "INSERT INTO ingestion.release_files (last_batch, table_name, day, object_key, rows, bytes,"
+            " sha256, quotes_first_ns, quotes_last_ns) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            [info["last"], f["table"], _day_number(f["day"]), f["key"], f["rows"], f["bytes"], f["sha256"]]
+            + (list(quotes) if quotes else [None, None]),
+        )
+
+
+def _record_missing(pg: psycopg.Connection, con: duckdb.DuckDBPyConnection, bucket: Bucket) -> None:
+    """Record every release up to B that the store does not hold yet: those published before
+    the store kept releases (migration 7). Each is recorded as its catalog snapshot records it."""
+    verified, _ = _heads(pg)
+    row = pg.execute("SELECT coalesce(max(last_batch), 0) FROM ingestion.releases").fetchone()
+    recorded = row[0] if row else 0
+    if recorded >= verified:
+        return
+    newest = {info["last"]: info for info in lake.releases(con)}
+    last = recorded
+    while last < verified:
+        info = next((i for i in newest.values() if i["first"] == last + 1 and i["last"] <= verified), None)
+        if info is None:
+            raise Refused(
+                f"the catalog holds no release from batch {last + 1}, below B (batch {verified});"
+                " restore the catalog backup of the release B names"
+            )
+        with pg.transaction():
+            _record(pg, info, con, bucket)
+        log.info("release %s recorded for readers", info["release"])
+        last = info["last"]
 
 
 def _catalog_tables(cur: psycopg.Cursor, schema: str) -> list[tuple[str, list[tuple[str, str]]]]:

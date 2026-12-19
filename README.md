@@ -28,6 +28,7 @@ interface. Check the terms of any data source you connect; this project ships no
 | [`market-store`](rust/crates/market-store/README.md) | PostgreSQL with TimescaleDB: schema, bulk COPY, the batch ledger, the serving tables. |
 | [`market-engine`](rust/crates/market-engine/README.md) | Quote state, trade lifecycles and corrections, incremental bars and summaries, replay. |
 | [`market-query`](rust/crates/market-query/README.md) | One request model (series, range, basis, knowledge cutoff, version) routed across the recent store and the archive. |
+| [`market-archive`](rust/crates/market-archive/README.md) | Reads the archive's verified releases (Parquet on S3) for `market-query`, through the manifest the store records. |
 | [`market-py`](rust/crates/market-py/README.md) | Python bindings: `latest`, `bars`, `events`, `snapshot`, `replay`, returning Arrow. |
 
 ## Quick start
@@ -332,7 +333,11 @@ time (the run's session has the application name `markets-archive`):
    counted without days, and that every file keeps the replay order. The digest is the sum of the first 60 bits of each row's MD5, so it does
    not depend on the order rows are read in. Days are fixed 24-hour UTC ranges, whatever the
    database's time zone.
-5. **Points** B to U, only if B is still the value it read. A release that fails verification is
+5. **Points** B to U, only if B is still the value it read, and in the same transaction records
+   the release for readers: `ingestion.releases` and `ingestion.release_files` (each file's
+   table, UTC day, object key, length, SHA-256 and, for late events, the distribution times of
+   its quotes). B moves only to a recorded release (store migration 7). A run also records any
+   release up to B that a version before migration 7 published, from the catalog. A release that fails verification is
    refused and B stays: every later run verifies that release again and publishes nothing newer
    until it passes (repair the object) or the catalog is restored from the previous release's
    backup. A run that stopped after the commit finds the release in the catalog and finishes it.

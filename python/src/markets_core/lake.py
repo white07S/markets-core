@@ -231,12 +231,30 @@ def export(con: duckdb.DuckDBPyConnection, table: Table, first: int, last: int, 
         f" WHERE batch_id BETWEEN {int(first)} AND {int(last)} AND chunk_time >= {start} AND chunk_time < {end}"
         f" ORDER BY {table.replay_order()}"
     )
-    con.execute(
-        f"COPY (SELECT * FROM postgres_query('store', {_literal(query)})) TO {_literal(str(path))}"
-        " (FORMAT parquet, COMPRESSION zstd)"
-    )
+    write_parquet(con, f"SELECT * FROM postgres_query('store', {_literal(query)})", path)
     rows = con.execute(f"SELECT count(*) FROM read_parquet({_literal(str(path))})").fetchone()
     return rows[0] if rows else 0
+
+
+def write_parquet(con: duckdb.DuckDBPyConnection, select: str, path: Path) -> None:
+    """Write the rows of `select` to a Parquet file as the archive holds them. A reader of the
+    archive (market-archive) is tested against files this writes."""
+    con.execute(f"COPY ({select}) TO {_literal(str(path))} (FORMAT parquet, COMPRESSION zstd)")
+
+
+def quote_bounds(
+    con: duckdb.DuckDBPyConnection, table: Table, location: Path | str
+) -> tuple[int, int] | None:
+    """The first and last distribution time of the quotes in a late_events file (a path, or an
+    s3:// URL), which is partitioned by receipt: a reader of quotes by distribution time finds
+    the file by them. None for another table, or a file without quotes."""
+    if table.name != "late_events":
+        return None
+    row = con.execute(
+        f"SELECT min(distributed_ns), max(distributed_ns) FROM read_parquet({_literal(str(location))})"
+        " WHERE stream = 'quote'"
+    ).fetchone()
+    return None if row is None or row[0] is None else (row[0], row[1])
 
 
 def commit(con: duckdb.DuckDBPyConnection, files: Iterable[tuple[str, str]], release: str, info: dict) -> int:
@@ -283,6 +301,14 @@ def _rollback(con: duckdb.DuckDBPyConnection) -> None:
         con.execute("ROLLBACK")
     except duckdb.TransactionException:
         pass  # a failed COMMIT has already ended the transaction
+
+
+def releases(con: duckdb.DuckDBPyConnection) -> list[dict]:
+    """Every release this program committed, oldest first, as its snapshot records it."""
+    rows = con.execute(
+        "SELECT commit_extra_info FROM lake.snapshots() WHERE author = ? ORDER BY snapshot_id", [AUTHOR]
+    ).fetchall()
+    return [json.loads(row[0]) for row in rows]
 
 
 def latest_release(con: duckdb.DuckDBPyConnection) -> tuple[int, dict] | None:
