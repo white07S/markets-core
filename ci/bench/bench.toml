@@ -1,0 +1,9 @@
+# The latency benchmark's configuration (.github/workflows/ci.yml, job bench): the job's own
+# TimescaleDB service, filled by `markets-bench generate`, and the API on its default address.
+
+[database]
+url = "postgresql://postgres@127.0.0.1:5432/postgres"
+password_env = "MARKETS_DATABASE_PASSWORD"
+
+[collector]
+feeds = ["lse-pre", "lse-post"]

@@ -6,6 +6,12 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `markets-bench`: `generate` fills a database of its own with synthetic days (N days of M
+  instruments, through the collector's path; it refuses a database holding other files), and
+  `run` replays the explorer's calls against an API and reports p50 and p95 per call against
+  targets of 10, 50, 100 and 250 ms, as a table and as JSON, optionally while taking in further
+  days. CI runs it on a small synthetic database and fails on a gross regression.
+  See docs/LATENCY.md.
 - The Python collector resumes correction checks after a restart, distinguishes unknown
   predecessor digests from confirmed changes and refuses symbolic links in original paths.
 - Chunks of quotes and trades go to the columnstore through a job of markets-core

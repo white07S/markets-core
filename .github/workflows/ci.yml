@@ -1,8 +1,8 @@
 # What every pull request and every release must pass: formatting, clippy with warnings as
 # errors, the tests (doc-tests included), and no tracked build output. The toolchain is the one
 # rust/rust-toolchain.toml names. The Python package (python/) is formatted, linted and tested,
-# its database tests against TimescaleDB in a service container; the explorer (web/) is
-# type-checked and built; the reference-data SQL and its tests run on PostgreSQL 17.
+# its database tests against TimescaleDB in a service container, and its latency benchmark run
+# on synthetic data; the explorer (web/) is type-checked and built; the reference-data SQL and its tests run on PostgreSQL 17.
 name: ci
 
 on:
@@ -84,6 +84,73 @@ jobs:
         run: uv run ruff check .
       - name: pytest
         run: uv run pytest -v -rs
+
+  # The latency benchmark (docs/LATENCY.md): synthetic days taken into TimescaleDB, the API
+  # started on them, and the explorer's calls replayed against it. Fails on a failed call or on a
+  # gross regression: a p95 beyond BENCH_FAIL_OVER times its call's target. The tables go to the
+  # job's summary; these are the shared runner's numbers, not a deployment's.
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: python
+    services:
+      db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MARKETS_CONFIG: ${{ github.workspace }}/ci/bench/bench.toml
+      MARKETS_DATABASE_PASSWORD: postgres
+      BENCH_FAIL_OVER: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: uv sync --locked
+        run: uv sync --locked
+      - name: markets-migrate
+        run: uv run markets-migrate
+      - name: Synthetic days (5 days, 2 feeds, 120 minutes, 300 instruments)
+        run: time uv run markets-bench generate --days 5 --minutes 120 --instruments 300
+      - name: Start the API
+        run: |
+          nohup uv run markets-api > "$RUNNER_TEMP/api.log" 2>&1 &
+          for _ in $(seq 60); do curl -fsS http://127.0.0.1:8000/healthz && exit 0; sleep 1; done
+          echo "::error::the API did not answer within 60 seconds"; exit 1
+      - name: Replay, gated
+        run: |
+          status=0
+          uv run markets-bench run --rounds 30 --fail-over "$BENCH_FAIL_OVER" --json "$RUNNER_TEMP/bench.json" \
+            > "$RUNNER_TEMP/bench.md" || status=$?
+          cat "$RUNNER_TEMP/bench.md"
+          {
+            echo "### Latency, CI runner (fails beyond ${BENCH_FAIL_OVER}x a target)"
+            cat "$RUNNER_TEMP/bench.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - name: Replay while a further day is taken in
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          uv run markets-bench run --rounds 10 --load-days 1 --minutes 120 --instruments 300 \
+            > "$RUNNER_TEMP/bench-load.md" || status=$?
+          cat "$RUNNER_TEMP/bench-load.md"
+          {
+            echo "### Latency, CI runner, while taking in a day (only failed calls fail it)"
+            cat "$RUNNER_TEMP/bench-load.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+      - name: API log
+        if: failure()
+        run: cat "$RUNNER_TEMP/api.log"
 
   web:
     runs-on: ubuntu-24.04

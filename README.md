@@ -105,6 +105,11 @@ of logical row bytes with zero sampling error. Compression and indexes prevent u
 to predict disk savings. In JSON, `sample_rows` counts all rows measured. Empty sets have a
 null `raw_share_estimate` and `raw_share_sampling_error`.
 
+**Latency.** `uv run markets-bench run --url http://127.0.0.1:8000` replays the explorer's calls
+against an API and reports p50 and p95 per call against its target; `markets-bench generate`
+fills a database of its own with synthetic days to run it at a chosen size. See
+[docs/LATENCY.md](docs/LATENCY.md).
+
 **Upgrading.** Run `markets-migrate` after pulling a newer version (Compose runs it on every
 `up`). It refuses a database whose
 schema is newer than the code. It adds new columns, and it rebuilds any per-minute aggregate whose

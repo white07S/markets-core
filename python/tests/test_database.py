@@ -24,12 +24,14 @@ import httpx
 import psycopg
 import pytest
 from botocore.exceptions import ClientError
+from fastapi.testclient import TestClient
 from fixtures import POST_UK, PRE
 from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.rows import dict_row
 
-from markets_core import collect, dmd, ingest, migrate, names, queries, serving, sizes, uploads
+from markets_core import bench, collect, dmd, ingest, migrate, names, queries, serving, sizes, uploads
+from markets_core.api import create_app
 from markets_core.feeds import BY_ID
 from markets_core.settings import ROOT, S3Settings, load
 
@@ -549,6 +551,52 @@ def test_a_deep_page_is_read_from_the_index_not_by_counting_rows(conn, store):
     for cursor in (None, queries.Cursor(False, deep)):
         nodes = plan_of(conn, pre, "ZZ0000000005", cursor)
         assert "Seq Scan" not in {n["Node Type"] for n in nodes}
+
+
+class _Pool:
+    """A new connection per request, as the API's pool hands them out."""
+
+    def connection(self) -> psycopg.Connection:
+        return connect()
+
+
+def test_the_benchmark_generates_days_and_replays_every_call_of_the_explorer(conn, store):
+    feeds = [BY_ID["lse-pre"], BY_ID["lse-post"]]
+    days = [date(2026, 1, 5), date(2026, 1, 6)]
+    # 80 instruments over 3 minutes: 240 rows a day, more than a page of rows, so it pages on.
+    loaded = bench.generate(conn, feeds, days, instruments=80, minutes=3)
+    assert (loaded.files, loaded.rows) == (12, 12 * 80)
+    assert (
+        count(conn, "SELECT count(*) AS n FROM quotes")
+        == count(conn, "SELECT count(*) AS n FROM trades")
+        == 480
+    )
+    # Refreshed over the generated days: what the per-minute aggregates hold is materialised.
+    for view, n in (("quotes_1m", "updates"), ("trades_1m", "trades")):
+        table = conn.execute(
+            "SELECT format('%I.%I', materialization_hypertable_schema, materialization_hypertable_name) AS t"
+            " FROM timescaledb_information.continuous_aggregates WHERE view_name = %s",
+            [view],
+        ).fetchone()["t"]
+        assert count(conn, f"SELECT sum({n})::bigint AS n FROM {table}") == 480
+    with pytest.raises(bench.NotSynthetic, match="lse-pre already holds 2026-01-06"):
+        bench.generate(conn, feeds, [date(2026, 1, 6)], instruments=1, minutes=1)
+    assert bench.next_days(conn, feeds, 2) == [date(2026, 1, 7), date(2026, 1, 8)]
+
+    settings = replace(load(ROOT / "examples" / "minimal.toml", {}), feeds=tuple(feeds))
+    with TestClient(create_app(settings, pool=_Pool())) as client:
+        samples = bench.replay(client, rounds=2, warmup=0)
+    result = bench.report(samples, fail_over=None)
+    assert result["ok"], [c for c in result["calls"] if c["errors"]]
+    assert {c["call"]: c["n"] for c in result["calls"]} == {
+        n: 2 if n == "feeds" else 4 for n in bench.TARGETS
+    }
+
+    # A file it did not make: the database is not one to generate into any more.
+    store(conn, BY_ID["trq-uk-pre"], "XLON-pre-2026-01-05T10_00.csv", PRE)
+    with pytest.raises(bench.NotSynthetic, match="did not make"):
+        bench.generate(conn, feeds, [date(2026, 1, 9)], instruments=1, minutes=1)
+    assert count(conn, "SELECT count(*) AS n FROM files WHERE day = '2026-01-09'") == 0
 
 
 def test_upgrade_preserves_existing_names_and_retry_dates(bare):
