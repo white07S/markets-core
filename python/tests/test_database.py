@@ -2132,13 +2132,14 @@ def test_a_large_database_is_summarised_and_described_in_bounded_time_and_reads_
         "generate_series(%(first)s::timestamp, %(first)s::timestamp + make_interval(days => %(days)s)"
         " - INTERVAL '1 minute', INTERVAL '1 minute') m"
     )
-    name = "format('XLON-%%s-%%s.csv', %(kind)s, to_char(m, 'YYYY-MM-DD\"T\"HH24_MI'))"
+    name = "format('XLON-%%s-%%s.csv', %(kind)s::text, to_char(m, 'YYYY-MM-DD\"T\"HH24_MI'))"
     began = time.monotonic()
     for feed, kind, n in (("lse-pre", "pre", quotes_per_minute), ("lse-post", "post", trades_per_minute)):
         params = {"first": first, "days": days, "feed": feed, "kind": kind, "n": n}
         conn.execute(
             f"INSERT INTO files (feed, name, day, minute, header, rows, days_recorded)"
-            f" SELECT %(feed)s, {name}, m::date, m::time, ARRAY['header'], %(n)s, true FROM {minutes}",
+            f" SELECT %(feed)s::text, {name}, m::date, m::time, ARRAY['header'], %(n)s::integer, true"
+            f" FROM {minutes}",
             params,
         )
     # Every row within its file's minute; 50 instruments, three venues for trades.
