@@ -1066,7 +1066,9 @@ impl<'a, 'c> Projection<'a, 'c> {
             .collect::<Result<Vec<_>, ProjectError>>()?;
         let breakdowns = Breakdowns::prepare(self.tx, &old, &new)?;
         self.insert_trade_bars(&new)?;
-        breakdowns.apply(self.tx, &self.feed, self.batch.get())
+        breakdowns.apply(self.tx, &self.feed, self.batch.get())?;
+        let days = minutes.iter().map(|&(_, minute)| day_of(minute)).collect();
+        days::stamp(self.tx, &self.feed, self.batch.get(), &days)
     }
 
     fn insert_trade_bars(&mut self, bars: &[MinuteBar]) -> Result<(), ProjectError> {

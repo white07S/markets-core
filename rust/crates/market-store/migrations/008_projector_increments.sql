@@ -83,6 +83,17 @@ UPDATE serving_v2.currency_day v
  WHERE v.feed_id = c.feed_id AND v.day = c.day AND v.currency = c.unit
    AND v.notation IS NOT DISTINCT FROM c.notation;
 
+-- The projector stores these sums without trailing zeros after the point, as the value of the
+-- day's bars whatever came and went before; it used to keep the largest scale of the bars it
+-- summed. Bring the rows it wrote to that form, so a store upgraded here holds what projecting
+-- its batches again from empty writes.
+UPDATE serving_v2.venue_day
+   SET quantity = trim_scale(quantity), priced_quantity = trim_scale(priced_quantity),
+       price_quantity = trim_scale(price_quantity), cash_turnover = trim_scale(cash_turnover);
+UPDATE serving_v2.currency_day
+   SET quantity = trim_scale(quantity), priced_quantity = trim_scale(priced_quantity),
+       price_quantity = trim_scale(price_quantity), cash_turnover = trim_scale(cash_turnover);
+
 -- Refuse to go on if a breakdown and its bars disagree, rather than keep counts that would make
 -- a later sum wrong; from here on the table holds the rule.
 DO $$

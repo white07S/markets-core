@@ -621,7 +621,7 @@ fn reviews_replay_in_the_order_they_were_recorded() -> Result {
     projector::project_pending(&mut writer)?;
     check(
         &mut admin,
-        "SELECT count(*) = 1 AND bool_and(quantity::text = '2.00') FROM serving_v2.venue_day",
+        "SELECT count(*) = 1 AND bool_and(quantity::text = '2') FROM serving_v2.venue_day",
     )?;
     replay_matches(&mut admin, &mut writer, 4)
 }

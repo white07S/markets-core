@@ -15,13 +15,16 @@
 //! group decides. The latest availability can only fall when a bar holding it is replaced by
 //! bars that are all older; only then is it read again from the day's bars.
 //!
-//! **Determinism.** Every value is a function of the stored rows and the batch, so a replay in
-//! batch order writes the same rows. A sum's scale is the largest of the values that ever
-//! entered it, which a replay repeats; its value equals the sum of the day's bars.
+//! **Determinism.** Every row is a function of the day's bars and of the last batch that
+//! recomputed a trade minute of that day, not of how it got there: a sum is stored without
+//! trailing zeros after the point, and every group row of a day the batch recomputed minutes of
+//! carries the batch ([`stamp`]), whether its own sums changed or not. That is what the projector
+//! did when it summed whole days again, so rows it wrote then are what a replay writes now
+//! (migration 8 trims their sums).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use market_core::{Currency, Mic, Notation, SeriesId, UtcNanos};
+use market_core::{Currency, Decimal, Mic, Notation, SeriesId, UtcNanos};
 use market_engine::bars::{
     self, Counted, CurrencyKey, DAY_NS, DaySums, TradeBar, TradeBarKey, VenueKey, day_of,
 };
@@ -180,6 +183,29 @@ impl<'b> Breakdowns<'b> {
         }
         Ok(())
     }
+}
+
+/// Marks every group row of `feed`'s `days` as changed by `batch`: the days whose trade minutes
+/// the batch recomputed.
+pub(super) fn stamp(
+    tx: &mut Transaction<'_>,
+    feed: &str,
+    batch: i64,
+    days: &BTreeSet<UtcNanos>,
+) -> Result<(), ProjectError> {
+    let days: Vec<i64> = days.iter().map(|day| day.nanos()).collect();
+    for table in ["venue_day", "currency_day"] {
+        tx.execute(
+            &format!(
+                "UPDATE serving_v2.{table} SET batch_id = $3
+                  WHERE feed_id = $1::text AND batch_id <> $3
+                    AND day IN (SELECT (market.floor_micros(d) AT TIME ZONE 'UTC')::date
+                                  FROM unnest($2::bigint[]) AS d)"
+            ),
+            &[&feed, &days, &batch],
+        )?;
+    }
+    Ok(())
 }
 
 fn stored_error(what: &str) -> ProjectError {
@@ -362,10 +388,10 @@ fn write(
             &last_available.nanos(),
             &count(sums.reports)?,
             &count(held.series)?,
-            &numeric(sums.quantity.sum),
-            &numeric(sums.priced_quantity.sum),
-            &numeric(sums.price_quantity.sum),
-            &numeric(sums.cash_turnover.sum),
+            &numeric(sums.quantity.sum.map(Decimal::normalized)),
+            &numeric(sums.priced_quantity.sum.map(Decimal::normalized)),
+            &numeric(sums.price_quantity.sum.map(Decimal::normalized)),
+            &numeric(sums.cash_turnover.sum.map(Decimal::normalized)),
             &bars(&sums.quantity)?,
             &bars(&sums.priced_quantity)?,
             &bars(&sums.price_quantity)?,
