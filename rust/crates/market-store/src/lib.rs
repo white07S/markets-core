@@ -3,6 +3,7 @@
 pub mod coverage;
 pub mod ledger;
 mod numeric;
+pub mod projector;
 pub mod resolver;
 
 use std::fmt;
@@ -21,6 +22,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
         ),
     ),
     (3, include_str!("../migrations/003_ledger_writer.sql")),
+    (4, include_str!("../migrations/004_projector.sql")),
 ];
 
 /// Why the store could not be brought to the supported schema.

@@ -22,8 +22,8 @@ Never edit the files of an applied migration.
 | --- | --- |
 | `ref.event_series` | Numeric series by feed and venue/book or scheme/identifier/MIC/currency. The prototype's `ref.series` includes notation and cannot represent both keys. Its links stay separate. |
 | `ingestion` | File identity, receipt and availability, reviewed replacements, batches, heads, affected ranges, seals, coverage, errors and work queues. |
-| `market` | Quotes by distribution, trade reports by publication (execution if missing), late rows by receipt, trade revisions and the sparse execution-day map. |
-| `serving_v2` | Latest state, minute bars and summaries, independent of the prototype's `serving` tables. |
+| `market` | Quotes by distribution, trade reports by publication (execution if missing), late rows by receipt, every report's lifecycle status (`trade_lifecycle`), trade revisions and the sparse execution-day map. |
+| `serving_v2` | Latest state, minute bars, counts per series and minute, and summaries, independent of the prototype's `serving` tables. |
 
 For a source row, join `ingestion.source_rows` to `ingestion.file_versions` on
 `file_version_id` for the header, file clocks and availability method. The view
@@ -107,14 +107,60 @@ lines out of order, and a NUL character in a raw line are refused with
 and its reason; a blank price with no reason stays without one (migration 3
 replaces the v2 checks that required a reason and dropped the unit).
 
+## Project committed batches
+
+`market_store::projector` applies committed batches to `serving_v2`, under the
+`markets_ingest` role. `projector::project_next(&mut client)?` applies the batch
+after the projection head Q in one transaction of its own, or answers
+`Step::UpToDate(q)` when Q equals I; `project_pending` repeats it until Q
+reaches I. One projector runs at a time (a transaction advisory lock).
+
+```rust
+use market_store::projector::{self, Step};
+
+match projector::project_next(&mut client)? {
+    Step::Projected(batch) => { /* `batch` is now visible */ }
+    Step::UpToDate(head) => { /* nothing committed after `head` */ }
+}
+```
+
+In that transaction it records the batch's reports in `market.trade_lifecycle`,
+resolves again every chain they touch (`echo-tid-chain` v1, see
+[market-engine](../market-engine/README.md#trade-lifecycles-echo-tid-chain-v1)),
+recomputes each minute whose effective trades or quotes changed from the events
+of batches up to the one projected, rewrites the day breakdowns of those
+minutes, adds the batch's counts per series and minute, and advances
+`projected` only from the value it read and never past `ingested`. The tables
+at head Q are a function of batches 1..=Q, so replaying from empty gives the
+same rows.
+
+Nothing is held in memory between batches. After a crash or an error, Q and
+the tables are as the last committed batch left them, and the next call
+projects the batch after Q. A batch that keeps failing stops the projection
+there, visible as I − Q.
+
+| Table | Rows |
+| --- | --- |
+| `latest_quote` | The latest quote per series in the ordering key, with its status (`two_sided`, `crossed`, `bid_only`, `offer_only`, `empty`). |
+| `latest_trade` | The latest effective report per series by publication. |
+| `quote_minute` | Mid OHLC, close bid and offer, updates, Σ spread × ns and valid ns per series, minute, unit and notation. |
+| `trade_minute` | Effective reports by execution minute per series, unit, notation and venue: OHLC, quantity, priced quantity, Σ price × quantity, cash turnover, latest availability. |
+| `series_minute` | Quotes and reports as published per series and minute. |
+| `feed_minute`, `feed_day` | Sums of `series_minute`, with distinct series. |
+| `venue_day`, `currency_day` | A day's `trade_minute` rows summed per venue or currency, unit and notation. |
+
+`pending` is false: it marks results waiting for an archive rebuild, which the
+projector does not do. `instrument_day` is not written yet; it needs series
+linked to instruments.
+
 ## Tests
 
 From `rust/`, run `cargo test --locked -p market-store -- --nocapture` with
 `MARKETS_TEST_DATABASE_URL` pointing to an empty, disposable TimescaleDB
 server with administrative access. The migration and resolver suites roll back
 their changes. The ledger suite needs committed transactions: it creates the
-database `markets_ledger_test`, and drops it and the four `markets_*` roles at
-the end. It refuses to start if those roles exist. An unset variable skips the
+database `markets_ledger_test` (the projector suite, `markets_projector_test`),
+and drops it and the four `markets_*` roles at the end. It refuses to start if those roles exist. An unset variable skips the
 database tests. An empty value, a connection error or a migration failure fails
 them.
 

@@ -434,7 +434,7 @@ const COLUMNS: [Type; 30] = [
     Type::TEXT,
 ];
 
-fn unit(unit: &PriceUnit) -> &str {
+pub(crate) fn unit(unit: &PriceUnit) -> &str {
     match unit {
         PriceUnit::Currency(currency) => currency.as_str(),
         PriceUnit::BookUnit => "book",
@@ -452,14 +452,14 @@ const fn lifecycle(value: Lifecycle) -> &'static str {
 }
 
 /// One side of a quote: price, unit, notation, size.
-type Side<'a> = (
+pub(crate) type Side<'a> = (
     Option<Numeric>,
     Option<&'a str>,
     Option<&'static str>,
     Option<Numeric>,
 );
 
-fn side(level: Option<&BookLevel>) -> Side<'_> {
+pub(crate) fn side(level: Option<&BookLevel>) -> Side<'_> {
     level.map_or((None, None, None, None), |level| {
         (
             Some(Numeric(level.price.value)),
@@ -472,23 +472,23 @@ fn side(level: Option<&BookLevel>) -> Side<'_> {
 
 /// The stream-specific columns of a trade report.
 #[derive(Default)]
-struct Trade<'a> {
-    published: Option<i64>,
-    executed: Option<i64>,
-    mic: Option<&'a str>,
-    lifecycle: Option<&'static str>,
-    transaction: Option<&'a str>,
-    flags: Option<Vec<&'a str>>,
-    price: Option<Numeric>,
-    unit: Option<&'a str>,
-    notation: Option<&'static str>,
-    missing: Option<&'static str>,
-    quantity: Option<Numeric>,
-    notional: Option<Numeric>,
-    notional_currency: Option<&'a str>,
+pub(crate) struct Trade<'a> {
+    pub(crate) published: Option<i64>,
+    pub(crate) executed: Option<i64>,
+    pub(crate) mic: Option<&'a str>,
+    pub(crate) lifecycle: Option<&'static str>,
+    pub(crate) transaction: Option<&'a str>,
+    pub(crate) flags: Option<Vec<&'a str>>,
+    pub(crate) price: Option<Numeric>,
+    pub(crate) unit: Option<&'a str>,
+    pub(crate) notation: Option<&'static str>,
+    pub(crate) missing: Option<&'static str>,
+    pub(crate) quantity: Option<Numeric>,
+    pub(crate) notional: Option<Numeric>,
+    pub(crate) notional_currency: Option<&'a str>,
 }
 
-fn trade(fields: &TradeFields) -> Trade<'_> {
+pub(crate) fn trade(fields: &TradeFields) -> Trade<'_> {
     // A report without a price keeps its unit, its notation and its reason, if it gives one.
     let (price, unit, notation, missing) = match &fields.price {
         TradePrice::Reported(price) => (

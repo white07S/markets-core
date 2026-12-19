@@ -20,6 +20,14 @@ no stable API: a minor version may change any public item, and the entry says ho
   Each day is read in its own statement, so the command holds one day's read lock at a time;
   `--day` and `--since` measure some days only, and `--timeout` (default 300 seconds) stops a
   statement that runs longer.
+- `market_store::projector` applies committed batches in order to the serving tables and
+  advances the projection head Q, never past the ingestion head: latest quote and trade, quote
+  and trade minute bars (per currency, notation and venue, with the sums VWAP and roll-ups
+  need), counts per feed minute and day, and venue and currency days. Trade corrections follow
+  the rule `echo-tid-chain` v1 (`market_engine::lifecycle`): orphan cancellations and
+  amendments are kept, excluded from totals, and resolved again when their original arrives.
+  Replaying from empty gives identical tables. Store migration 4 adds `market.trade_lifecycle`
+  and `serving_v2.series_minute`.
 - The Python collector resumes correction checks after a restart, distinguishes unknown
   predecessor digests from confirmed changes and refuses symbolic links in original paths.
 - Chunks of quotes and trades go to the columnstore through a job of markets-core

@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use common::Scratch;
 use market_core::{
     AvailableAt, BatchId, BookLevel, Currency, Event, FeedId, FileName, FileVersion, FileVersionId,
     FileVersionKey, IdScheme, KeyFields, Lifecycle, LineNumber, Mic, MissingPrice, MissingPriceReason,
@@ -36,81 +37,17 @@ use market_core::{
 use market_core::{DistributedAt, EventTime};
 use market_ingest::{dmd_feed, parse};
 use market_store::ledger::{self, Commit, Content, File, LedgerError, Opened, Row, RowProblem};
-use market_store::migrate;
 use postgres::error::SqlState;
-use postgres::{Client, Config, NoTls};
+use postgres::{Client, NoTls};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 const DATABASE: &str = "markets_ledger_test";
-const ROLES: [&str; 4] = [
-    "markets_ingest",
-    "markets_read",
-    "markets_publish",
-    "markets_evict",
-];
 /// 2026-01-05T10:00Z.
 const T0: i64 = 1_767_607_200_000_000_000;
 
 /// One scratch database at a time in this process.
 static SERIAL: Mutex<()> = Mutex::new(());
-
-struct Scratch {
-    server: Client,
-    config: Config,
-}
-
-impl Scratch {
-    fn create() -> Result<Option<Self>> {
-        let Some(server_config) = common::config()? else {
-            return Ok(None);
-        };
-        let mut server = server_config.connect(NoTls)?;
-        let taken: i64 = server
-            .query_one(
-                "SELECT count(*) FROM pg_roles WHERE rolname = ANY($1)",
-                &[&ROLES.as_slice()],
-            )?
-            .get(0);
-        if taken > 0 {
-            return Err(
-                "the ledger test creates the markets_* roles; run it on a cluster without them".into(),
-            );
-        }
-        // Fails if the database exists: never take over, or later drop, one this suite did
-        // not create.
-        server.batch_execute(&format!("CREATE DATABASE {DATABASE}"))?;
-        let mut config = server_config;
-        config.dbname(DATABASE);
-        let scratch = Self { server, config };
-        migrate(&mut scratch.admin()?)?;
-        Ok(Some(scratch))
-    }
-
-    /// A superuser session in the scratch database.
-    fn admin(&self) -> Result<Client> {
-        Ok(self.config.connect(NoTls)?)
-    }
-
-    /// A session with the ingestion role only.
-    fn writer(&self) -> Result<Client> {
-        let mut client = self.admin()?;
-        client.batch_execute("SET ROLE markets_ingest")?;
-        Ok(client)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let database = format!("DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)");
-        let roles = format!("DROP ROLE IF EXISTS {}", ROLES.join(", "));
-        for cleanup in [database, roles] {
-            if let Err(error) = self.server.batch_execute(&cleanup) {
-                eprintln!("could not clean up the scratch database: {cleanup}: {error}");
-            }
-        }
-    }
-}
 
 fn check(client: &mut Client, sql: &str) -> Result {
     assert!(client.query_one(sql, &[])?.try_get::<_, bool>(0)?, "{sql}");
@@ -310,7 +247,7 @@ fn head(client: &mut Client) -> Result<i64> {
 fn batch_ledger() -> Result {
     let _serial = SERIAL.lock().unwrap();
     an_existing_database_is_left_alone()?;
-    let Some(scratch) = Scratch::create()? else {
+    let Some(scratch) = Scratch::create(DATABASE)? else {
         return Ok(());
     };
     let mut admin = scratch.admin()?;
@@ -337,7 +274,7 @@ fn an_existing_database_is_left_alone() -> Result {
     theirs
         .connect(NoTls)?
         .batch_execute("CREATE TABLE kept (note text)")?;
-    let taken = Scratch::create();
+    let taken = Scratch::create(DATABASE);
     assert!(taken.is_err(), "took over an existing database");
     drop(taken);
     let kept: bool = theirs
@@ -779,7 +716,7 @@ fn throughput() -> Result {
     const FILES: usize = 20;
     const ROWS: u32 = 10_000;
     let _serial = SERIAL.lock().unwrap();
-    let Some(scratch) = Scratch::create()? else {
+    let Some(scratch) = Scratch::create(DATABASE)? else {
         return Err("set MARKETS_TEST_DATABASE_URL to measure".into());
     };
     let rate = |events: usize, elapsed: Duration| events as f64 / elapsed.as_secs_f64();

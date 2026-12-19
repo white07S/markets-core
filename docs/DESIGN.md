@@ -146,9 +146,9 @@ discover ─▶ keep bytes ─▶ parse + validate ─▶ COPY + commit (batch n
    lock: claim the file version, take the next batch number, route rows by the sealed-time cutoff
    (§6), write lineage, affected ranges and a projection work item, and advance the ingestion head
    **I**. An aborted transaction advances nothing.
-5. **Project.** Apply the batch to a private copy of the engine's state, write the changed serving
-   rows and advance the visible head **Q** in one transaction, then swap the in-memory state. A
-   crash after the commit reloads from the database.
+5. **Project.** Recompute every serving row the batch changes from the events of batches up to it,
+   write those rows and advance the visible head **Q** in one transaction. The state is the
+   tables, so a crash leaves Q at the last batch applied and projection resumes after it.
 
 **Gaps are explicit.** Batch numbers can be contiguous while a vendor file is missing, so coverage
 is tracked per feed: expected sessions, files seen, files confirmed empty, gaps. Readers see
@@ -358,7 +358,9 @@ with a different command; it is built and smoke-tested in CI and published for e
 
 ## 13. Open questions
 
-- **Open:** how APA cancellations and amendments reference the original report, per feed.
+- **Decided** for TRADEcho's post-trade files: a cancellation or amendment carries the
+  transaction id of the report it changes, resolved by the rule `echo-tid-chain` v1
+  (`market-engine`, lifecycle). **Open** for other APA feeds.
 - **Open:** whether a feed ever replaces a published file, and how often.
 - **Decided:** the source gives a file no publication time of its own; `available_at` is observed
   by polling or estimated by rule (section 3).
