@@ -2,15 +2,47 @@
 
 The financial rules, in one place, used alike by live projection and historical replay.
 
-## What it will hold
+## What it holds
 
-- **Quote state** per series: withdrawals, validity, time-weighted spread over valid intervals.
-- **Trade lifecycles**: as-published and effective views, amendment and cancellation chains at a
-  knowledge cutoff (§6).
-- **Bars and summaries**: minute bars with sufficient statistics (OHLC with ordering keys, counts,
-  eligible quantity, Σ price × quantity, turnover, coverage), rolled up into any longer bar; day
-  summaries per feed, instrument, venue and currency.
-- **Replay**: apply committed batches in order to rebuild any state.
+- **Trade lifecycles** (`lifecycle`): the rule `echo-tid-chain` v1 for feeds whose
+  cancellations and amendments repeat the transaction id of the report they change. See below.
+- **Bars** (`bars`): trade and quote minute bars with sufficient statistics (OHLC with the
+  times of the first and last priced row, counts, quantity, priced quantity, Σ price × quantity,
+  cash turnover), `TradeBar::merge` to roll minutes up into any longer bar, and day breakdowns
+  per venue and per currency.
+- **Coverage** and **metrics**, below.
+
+Still to come: seeding a quote window from the last valid quote where the session allows, day
+summaries per instrument once series are linked to instruments, and a knowledge cutoff for the
+effective view.
+
+## Trade lifecycles: `echo-tid-chain` v1
+
+`lifecycle::resolve(&chain)` gives each report of one chain (one feed and transaction id) its
+`TradeStatus`. Reports are applied in publication order, so the result depends only on the set
+held: a report that arrives late is placed where it was published, and the chain is resolved
+again.
+
+| Chain state | New | Cancel | Amend |
+| --- | --- | --- | --- |
+| no original yet | effective; live | orphan | orphan |
+| live version | supplement of a `VOLO` report (old one superseded), else unresolved | equal on the line: version cancelled, this one a cancellation; else unresolved | unresolved |
+| withdrawn | unresolved | unresolved | effective; live |
+
+A cancellation must repeat the live version on the whole line apart from its publication and
+distribution times, sequence and lifecycle mark (`CANC`, or the `AMND` of an amended version).
+Orphan and unresolved reports are kept as observed and excluded from every effective figure; a
+mismatch is never guessed. Reports without a transaction id are always effective.
+
+## Bars
+
+A trade bar holds the effective reports of one series in the minute of their execution time
+(publication time when there is none), per price unit (the currency as reported), notation and
+venue of execution. VWAP over any interval is `price_quantity / priced_quantity` of the merged
+bars; a report without a price adds to neither. Cash turnover is Σ price × quantity for monetary
+(`MONE`) prices only. A quote bar holds the quotes of one series by distribution time; the mid
+and the time-weighted spread use valid quotes only (both sides, one unit and notation, offer not
+below bid), each held until the series' next quote or the end of the minute.
 
 ## Rules
 
