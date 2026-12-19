@@ -103,6 +103,7 @@ fn quote(feed: &FeedId, id: FileVersionId, line: u32, start: i64) -> Event {
         instrument: "",
         mic: "",
         currency: "",
+        notation: None,
     };
     let level = |price: &str| BookLevel {
         price: Price {
@@ -134,6 +135,7 @@ fn trade_fields(feed: &FeedId, id: FileVersionId, line: u32, start: i64) -> Trad
         instrument: "US0378331005",
         mic: "XOFF",
         currency: "EUR",
+        notation: None,
     };
     let eur = PriceUnit::Currency(Currency::parse("EUR").unwrap());
     let at = start + i64::from(line) * 1_000;
@@ -355,6 +357,28 @@ fn parser_fixtures(admin: &mut Client, writer: &mut Client) -> Result {
         "SELECT price IS NULL AND missing_price IS NULL AND price_unit = 'GBP'
                 AND raw_line LIKE '%;T-0005;%'
            FROM market.trade_reports WHERE feed_id = 'lse-post' AND transaction_id = 'T-0005'",
+    )?;
+    // Issue #68: the percentage-priced reports without a price currency are stored under one
+    // series keyed without a currency, apart from the instrument's GBP series, with their
+    // notional in its own currency.
+    check(
+        admin,
+        "SELECT count(*) = 2 AND count(DISTINCT t.series_id) = 1
+                AND bool_and(e.currency IS NULL AND e.instrument = 'ZZ0000000065' AND e.mic = 'XOFF')
+                AND bool_and(t.price_unit = 'not_reported' AND t.notation = 'PERC'
+                             AND t.notional_currency = 'EUR')
+           FROM market.trade_reports t JOIN ref.event_series e USING (series_id)
+          WHERE t.feed_id = 'echo-uk-post' AND t.transaction_id IN ('E-0004', 'E-0005')",
+    )?;
+    check(
+        admin,
+        "SELECT count(*) = 2 FROM ref.event_series
+          WHERE feed_id = 'echo-uk-post' AND instrument = 'ZZ0000000065'",
+    )?;
+    check(
+        admin,
+        "SELECT count(*) = 1 FROM market.trade_reports t JOIN ref.event_series e USING (series_id)
+          WHERE t.feed_id = 'echo-eu-post' AND t.transaction_id = 'T-2001' AND e.currency IS NULL",
     )?;
     Ok(())
 }

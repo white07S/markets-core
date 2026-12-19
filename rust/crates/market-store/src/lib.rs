@@ -33,6 +33,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (9, include_str!("../migrations/009_eviction.sql")),
     (10, include_str!("../migrations/010_eviction_preconditions.sql")),
     (11, include_str!("../migrations/011_projector_revision.sql")),
+    (12, include_str!("../migrations/012_series_without_currency.sql")),
 ];
 
 /// Why the store could not be brought to the supported schema.

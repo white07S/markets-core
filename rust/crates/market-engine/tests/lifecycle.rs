@@ -30,6 +30,7 @@ fn report(lifecycle: Lifecycle, published: u32, price: &str, flags: &[&str]) -> 
         instrument: "QZ4417020139",
         mic: "ZXAA",
         currency: "EUR",
+        notation: None,
     };
     let quantity = (!flags.contains(&"VOLO")).then_some("10");
     let mut flags: Vec<&str> = flags.to_vec();

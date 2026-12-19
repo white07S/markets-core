@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 10 AND min(version) = 2 AND max(version) = 11 FROM ingestion.schema_version",
+        "SELECT count(*) = 11 AND min(version) = 2 AND max(version) = 12 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -41,6 +41,7 @@ fn timescaledb_migrations() -> Result {
     check(&mut tx, "SELECT bid::text = '1.2300' FROM market.quote_events")?;
     privileges(&mut tx)?;
     history(&mut tx)?;
+    series_without_currency(&mut tx)?;
     tx.rollback()?;
 
     let mut tx = client.transaction()?;
@@ -90,8 +91,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 11",
-            "Pending(11)",
+            "DELETE FROM ingestion.schema_version WHERE version = 12",
+            "Pending(12)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -368,6 +369,35 @@ fn layout(tx: &mut Transaction<'_>) -> Result {
             UtcNanos::from_nanos(ns).floor_to_micros()
         );
     }
+    Ok(())
+}
+
+/// Migration 12: an instrument key may record that no currency was reported (a price in percent
+/// of nominal), once per feed, instrument and MIC; its other parts, and a book key's emptiness,
+/// stay required. In a savepoint, so the series ids the other checks use do not move.
+fn series_without_currency(tx: &mut Transaction<'_>) -> Result {
+    let mut savepoint = tx.transaction()?;
+    // As the ledger writer, whatever role the checks before left set.
+    savepoint.batch_execute("RESET ROLE; SET LOCAL ROLE markets_ingest")?;
+    let key = "INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
+               VALUES ('example-perc', 'isin', 'QZ4417020139', 'ZXAA', NULL)";
+    savepoint.batch_execute(key)?;
+    savepoint.batch_execute(
+        "INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
+         VALUES ('example-perc', 'isin', 'QZ4417020139', 'ZXAA', 'EUR')",
+    )?;
+    refused(&mut savepoint, key, &SqlState::UNIQUE_VIOLATION)?;
+    for sql in [
+        "INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
+         VALUES ('example-perc', 'isin', 'QZ4417020139', NULL, NULL)",
+        "INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
+         VALUES ('example-perc', NULL, NULL, NULL, NULL)",
+        "INSERT INTO ref.event_series (feed_id, source_venue, book_id, currency)
+         VALUES ('example-perc', 'venue', '002', 'EUR')",
+    ] {
+        refused(&mut savepoint, sql, &SqlState::CHECK_VIOLATION)?;
+    }
+    savepoint.rollback()?;
     Ok(())
 }
 

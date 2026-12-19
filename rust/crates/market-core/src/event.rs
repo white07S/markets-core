@@ -90,9 +90,11 @@ fn check_key<'a>(
             if venue.is_some_and(|given| given != mic) {
                 return Err(EventError::KeyMismatch(KeyPart::Mic));
             }
+            // A key without a currency takes only prices that report none.
             let in_key_currency = |unit: &PriceUnit| match unit {
-                PriceUnit::Currency(given) => given == currency,
-                PriceUnit::BookUnit | PriceUnit::NotReported => false,
+                PriceUnit::Currency(given) => currency.as_ref() == Some(given),
+                PriceUnit::NotReported => currency.is_none(),
+                PriceUnit::BookUnit => false,
             };
             if units.into_iter().all(in_key_currency) {
                 Ok(())

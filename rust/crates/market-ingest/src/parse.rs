@@ -9,7 +9,10 @@
 //! - a report without a publication time keeps it unknown (`published: None`), where Python
 //!   places it at the file's minute and flags it as estimated;
 //! - the notional is the one the row reports, never price × quantity;
-//! - a row needs a series key (declared per feed), and a quote side with a price needs a size.
+//! - a row needs a series key (declared per feed), and a quote side with a price needs a size; a
+//!   report priced in percent of nominal without a currency is keyed without one, as Python
+//!   stores it;
+//! - flags are a set (code order, no repeats), where Python keeps them as delivered.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -311,7 +314,7 @@ impl Row<'_> {
         }
     }
 
-    fn series(&self, scheme: IdScheme) -> Result<SeriesKey, RowError> {
+    fn series(&self, scheme: IdScheme, notation: Option<Notation>) -> Result<SeriesKey, RowError> {
         let fields = KeyFields {
             source_venue: self.get(Column::SourceVenue),
             book: self.get(Column::Book),
@@ -319,6 +322,7 @@ impl Row<'_> {
             instrument: self.get(Column::Instrument),
             mic: self.get(Column::Venue),
             currency: self.get(Column::Currency),
+            notation,
         };
         self.feed
             .key
@@ -377,7 +381,7 @@ impl Row<'_> {
             .time(Column::Distributed)?
             .ok_or(RowError::Blank(Column::Distributed))?;
         let instrument = self.instrument(IdScheme::Isin)?;
-        let series = self.series(IdScheme::Isin)?;
+        let series = self.series(IdScheme::Isin, None)?;
         // Every value is read, so a malformed one refuses the row even on a side with no order.
         let bid = (self.number(Column::Bid)?, self.quantity(Column::BidSize)?);
         let offer = (self.number(Column::Offer)?, self.quantity(Column::OfferSize)?);
@@ -450,7 +454,7 @@ impl Row<'_> {
         };
         let fields = TradeFields {
             source: self.source,
-            series: self.series(scheme)?,
+            series: self.series(scheme, notation)?,
             instrument: Some(instrument),
             lifecycle,
             executed,

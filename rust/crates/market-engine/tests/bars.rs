@@ -53,6 +53,7 @@ fn trade(
         instrument: "QZ4417020139",
         mic: "ZXAA",
         currency,
+        notation: None,
     };
     let unit = PriceUnit::Currency(Currency::parse(currency).unwrap());
     TradeEvent::new(TradeFields {
@@ -216,6 +217,7 @@ fn quote(line: u32, at_seconds: i64, bid: Option<&str>, offer: Option<&str>) -> 
         instrument: "",
         mic: "",
         currency: "",
+        notation: None,
     };
     QuoteEvent::new(QuoteFields {
         source: source(line),

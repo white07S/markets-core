@@ -238,6 +238,69 @@ fn an_instrument_keyed_row_needs_its_mic_and_currency() {
     );
 }
 
+/// Issue #68: on an instrument-keyed feed, a report priced in percent of nominal with no price
+/// currency is kept, with its notation, its price unit not reported and its series keyed without
+/// a currency. The notional keeps its own currency, and no currency is inferred from it.
+#[test]
+fn a_percentage_price_without_a_currency_is_kept_without_one() {
+    let check = |fields: &market_core::TradeFields| {
+        assert!(
+            matches!(
+                &fields.price,
+                TradePrice::Reported(price)
+                    if price.notation == Some(Notation::Percentage) && price.unit == PriceUnit::NotReported
+            ),
+            "{:?}",
+            fields.price
+        );
+        assert!(
+            matches!(
+                &fields.series,
+                SeriesKey::InstrumentMicCurrency { currency: None, .. }
+            ),
+            "{:?}",
+            fields.series
+        );
+    };
+    // UK layout, as the TRADEcho UK reports declare it.
+    let echo = feed(Kind::PostTrade, SeriesKeyRule::InstrumentMicCurrency);
+    let fields = trade(&run(
+        &echo,
+        UK,
+        &[&format!(
+            ";;T1;99.875;;{T};ISIN;{ISIN};PERC;;1000000;EUR;XOFF;{T};"
+        )],
+    ));
+    check(&fields);
+    let notional = fields.notional.unwrap();
+    assert_eq!(
+        (notional.value.to_string(), notional.currency.unwrap().as_str()),
+        ("1000000".to_owned(), "EUR")
+    );
+    // EU layout, with and without a price.
+    let row = |price: &str, reason: &str, notation: &str| {
+        format!("{T};{ISIN};{price};{reason};;{notation};;XOFF;{T};T1;")
+    };
+    check(&trade(&eu(&[&row("101.5", "", "PERC")])));
+    let pending = trade(&eu(&[&row("", "PNDG", "PERC")]));
+    assert_eq!(
+        pending.price,
+        TradePrice::Missing(MissingPrice {
+            reason: Some(MissingPriceReason::Pending),
+            notation: Some(Notation::Percentage),
+            unit: PriceUnit::NotReported,
+        })
+    );
+    // Any other notation, or none, still needs the currency.
+    for notation in ["MONE", "YIEL", "BAPO", ""] {
+        assert_eq!(
+            refused(&eu(&[&row("101.5", "", notation)])),
+            [RowError::SeriesKey(SeriesKeyError::Blank(KeyPart::Currency))],
+            "{notation}"
+        );
+    }
+}
+
 #[test]
 fn correction_flags_set_the_lifecycle() {
     let row = |tid: &str, flags: &str| format!("{T};{ISIN};10;;EUR;;5;XOFF;{T};{tid};{flags}");

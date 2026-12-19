@@ -25,7 +25,8 @@ pub struct Request {
     pub instrument: Option<InstrumentCode>,
     /// Reported market, independent of the source venue.
     pub mic: Option<Mic>,
-    /// None for a feed without a currency field.
+    /// None for a feed without a currency field, or a blank one. A report priced in percent of
+    /// nominal is keyed without a currency; any other row without one has no key.
     pub currency: Option<Currency>,
     /// Not part of the event key.
     pub notation: Option<Notation>,
@@ -55,7 +56,11 @@ impl Request {
                 feed,
                 instrument: self.instrument.clone()?,
                 mic: self.mic.clone()?,
-                currency: self.currency.clone()?,
+                currency: match &self.currency {
+                    Some(currency) => Some(currency.clone()),
+                    None if crate::series::currency_optional(self.notation) => None,
+                    None => return None,
+                },
             },
         })
     }

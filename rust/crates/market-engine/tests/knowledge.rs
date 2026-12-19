@@ -217,6 +217,7 @@ fn report(lifecycle: Lifecycle, published: u32) -> TradeEvent {
         instrument: "QZ4417020139",
         mic: "ZXAA",
         currency: "EUR",
+        notation: None,
     };
     let flags = match lifecycle {
         Lifecycle::Cancel => vec![FlagCode::parse("CANC").unwrap()],

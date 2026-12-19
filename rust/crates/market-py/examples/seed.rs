@@ -90,6 +90,7 @@ fn trade(
         instrument: "QZ4417020139",
         mic: "ZXAA",
         currency,
+        notation: None,
     };
     let flags = match lifecycle {
         Lifecycle::Cancel => vec![FlagCode::parse("CANC")?],
@@ -148,6 +149,7 @@ fn quote(
         instrument: "",
         mic: "",
         currency: "",
+        notation: None,
     };
     let level = |price: &str, unit: Option<&str>, notation: Notation| -> Result<BookLevel> {
         Ok(BookLevel {

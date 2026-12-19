@@ -286,7 +286,7 @@ fn event_series(tx: &mut Transaction<'_>, key: SeriesKey) -> Result<SeriesId, Re
                 Some(scheme),
                 Some(instrument.as_str()),
                 Some(mic.as_str()),
-                Some(currency.as_str()),
+                currency.as_ref().map(|currency| currency.as_str()),
             )
         }
     };

@@ -118,6 +118,9 @@ than read as `:59`.
   with a price needs a size. Prices are in the book's own unit (`PriceUnit::BookUnit`), which the
   row does not carry.
 - **Trades.** The price is in the row's currency (`PriceUnit::NotReported` when that is blank).
+  On the instrument-keyed feeds a blank price currency refuses the row, except on a report
+  priced in percent of nominal (`PERC`): that is kept, its series keyed without a currency, and
+  no currency is taken from the notional.
   A blank price is `TradePrice::Missing`, with the `PNDG` or `NOAP` reason if the row gives one
   (none is invented) and the row's notation and currency, which a report keeps with or without a
   price. The quantity and the notional are as reported. `CANC` makes a
@@ -138,6 +141,8 @@ by `python/tests/test_ingest_parity.py`). This parser is stricter, and says so p
 | a number that is not a plain decimal (`1e5`, `nan`, ` 10`) | stored as missing, counted | row refused |
 | an invalid ISIN, MIC, currency, flag or notation | stored as delivered | row refused |
 | a row whose series key field is blank | stored | row refused (it has no series) |
+| a `PERC` report without a price currency, on an instrument-keyed feed (bonds on the TRADEcho reports, UK and EU layouts) | stored, currency empty | kept alike: price unit not reported, series keyed without a currency; no currency inferred from the notional |
+| flags | as delivered: in order, repeats kept | a set: code order, no repeats |
 | a quote side with a price and no size | stored with the size missing | row refused |
 | no publication time | the file's minute, flagged as estimated | absent (`published: None`) |
 | notional | price × quantity (÷ 100 for `PERC`) | the reported `notionalAmount` |

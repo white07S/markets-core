@@ -1,0 +1,54 @@
+{
+  "feed": "echo-eu-post",
+  "file": "ECEU-post-2026-01-05T10_04.csv",
+  "header": [
+    "Trading date and time",
+    "Instrument identification code",
+    "Price",
+    "Missing Price",
+    "Price currency",
+    "Price notation",
+    "Quantity",
+    "Notional amount",
+    "Notional currency",
+    "Venue of execution",
+    "Publication date and time",
+    "Venue of Publication",
+    "Transaction identification code",
+    "Flags",
+    "Trading systems"
+  ],
+  "rows": [
+    {
+      "line": 1,
+      "published": "2026-01-05T10:04:10Z",
+      "published_ns": 1767607450000000000,
+      "executed": "2026-01-05T10:03:10Z",
+      "executed_ns": 1767607390000000000,
+      "instrument": "ZZ0000000040",
+      "price": "101.5",
+      "quantity": null,
+      "currency": null,
+      "venue": "XOFF",
+      "transaction_id": "T-2001",
+      "flags": [],
+      "notation": "PERC"
+    },
+    {
+      "line": 2,
+      "published": "2026-01-05T10:04:20Z",
+      "published_ns": 1767607460000000000,
+      "executed": "2026-01-05T10:03:20Z",
+      "executed_ns": 1767607400000000000,
+      "instrument": "ZZ0000000040",
+      "price": "100.75",
+      "quantity": null,
+      "currency": "EUR",
+      "venue": "XOFF",
+      "transaction_id": "T-2002",
+      "flags": [],
+      "notation": "PERC"
+    }
+  ],
+  "problems": {}
+}

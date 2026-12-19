@@ -89,6 +89,7 @@ pub(crate) fn trade(version: FileVersionId, report: &Report) -> TradeEvent {
         instrument: "QZ4417020139",
         mic: "ZXAA",
         currency: "EUR",
+        notation: None,
     };
     let flags = match report.lifecycle {
         Lifecycle::Cancel => vec![FlagCode::parse("CANC").unwrap()],
@@ -136,6 +137,7 @@ pub(crate) fn quote(version: FileVersionId, line: u32, seconds: i64, bid: &str, 
         instrument: "",
         mic: "",
         currency: "",
+        notation: None,
     };
     let level = |price: &str| BookLevel {
         price: Price {

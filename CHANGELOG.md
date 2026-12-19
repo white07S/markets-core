@@ -6,6 +6,15 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- market-ingest keeps a trade report priced in percent of nominal (`PERC`) without a price
+  currency on the instrument-keyed feeds (Turquoise Europe post-trade, the TRADEcho reports),
+  as the Python parser does, instead of refusing it (`series key: currency blank`). Its price
+  unit is not reported, its series is keyed without a currency, and no currency is inferred
+  from the notional. Any other notation still needs the currency.
+- Store migration 12: `ref.event_series.currency` may be NULL on an instrument key, for such a
+  series.
+- Breaking (Rust): `market_core::KeyFields` has the field `notation`;
+  `SeriesKey::InstrumentMicCurrency::currency` is an `Option<Currency>`.
 - Store migration 11. The projector keeps how many reviews it has applied beside Q
   (`ingestion.heads.applied`): a review changes the serving tables without moving Q, so (Q,
   applied) names their state, and a reader keys what it keeps on that pair.

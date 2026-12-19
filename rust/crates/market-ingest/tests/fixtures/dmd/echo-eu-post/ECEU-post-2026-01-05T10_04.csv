@@ -1,0 +1,3 @@
+Trading date and time;Instrument identification code;Price;Missing Price;Price currency;Price notation;Quantity;Notional amount;Notional currency;Venue of execution;Publication date and time;Venue of Publication;Transaction identification code;Flags;Trading systems
+2026-01-05T10:03:10Z;ZZ0000000040;101.5;;;PERC;;2000000;EUR;XOFF;2026-01-05T10:04:10Z;ECEU;T-2001;,,,,,,;OTC
+2026-01-05T10:03:20Z;ZZ0000000040;100.75;;EUR;PERC;;500000;EUR;XOFF;2026-01-05T10:04:20Z;ECEU;T-2002;,,,,,,;OTC

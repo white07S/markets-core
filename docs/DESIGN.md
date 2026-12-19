@@ -73,7 +73,10 @@ The full design is [REFERENCE_DATA.md](REFERENCE_DATA.md). In short:
   listed line, a listing. Its key is declared per feed: the venue's order-book id, scoped by the
   source venue, where the feed gives one (ISIN, currency and MIC are then checked attributes);
   otherwise the identifier's scheme and value, the MIC and the currency. A blank field never
-  becomes a key part: the row gets no series. The price notation is not in the key; it is kept on
+  becomes a key part: the row gets no series. The one exception is a report priced in percent
+  of nominal (`PERC`) without a price currency, which such a price may legitimately lack: its
+  key records that no currency was reported, apart from the instrument's series in a currency,
+  and no currency is inferred from the notional. The price notation is not in the key; it is kept on
   every event, and price aggregates group by series and notation. For book-keyed series the MIC
   of execution is an event field.
 - These ids are internal and stable. LEI, CIK, ISIN, ticker and vendor ids are dated

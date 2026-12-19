@@ -341,7 +341,7 @@ fn series_ids<'r>(
                 Some(scheme(instrument)),
                 Some(instrument.as_str()),
                 Some(mic.as_str()),
-                Some(currency.as_str()),
+                currency.as_ref().map(|currency| currency.as_str()),
             ],
         };
         for (column, value) in columns.iter_mut().zip(values) {
@@ -362,7 +362,9 @@ fn series_ids<'r>(
         ),
         &args,
     )?;
-    // Two equality joins, so each uses the unique index (a NULL never equals a NULL).
+    // Two joins, so each uses the unique index (a NULL never equals a NULL). The currency, absent
+    // from a key priced in percent of nominal, is the index's last column: the equal prefix
+    // before it narrows the scan to the instrument's lines on the MIC.
     let found = tx.query(
         &format!(
             "WITH k AS (SELECT * FROM {keys})
@@ -373,7 +375,7 @@ fn series_ids<'r>(
                  ON e.feed_id = $1::text AND k.venue IS NULL
                 AND e.source_venue IS NULL AND e.book_id IS NULL
                 AND e.scheme = k.scheme::market.id_scheme AND e.instrument = k.instrument
-                AND e.mic = k.mic AND e.currency = k.currency"
+                AND e.mic = k.mic AND e.currency IS NOT DISTINCT FROM k.currency"
         ),
         &args,
     )?;

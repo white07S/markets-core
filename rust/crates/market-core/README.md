@@ -84,9 +84,9 @@ it travels on every event.
 | Type | What it is |
 |---|---|
 | `SeriesKeyRule` | `VenueBook`: the venue's order-book id scoped by the source venue, for feeds that give one (ISIN, currency and MIC are then attributes to check against reference data). `InstrumentMicCurrency`: identifier scheme and value, MIC and currency, for feeds that do not. |
-| `KeyFields` | A row's candidate key fields as delivered; `""` for a field the feed lacks. |
+| `KeyFields` | A row's candidate key fields as delivered; `""` for a field the feed lacks. Also the price notation, which is not a key part but decides whether the currency may be blank. |
 | `SeriesKey` | The key built by `SeriesKeyRule::key`. A store assigns a `SeriesId` to each new key. |
-| `KeyPart`, `SeriesKeyError` | A blank (empty or white-space-only) or invalid key field. A blank never becomes a key part: the row gets no series. |
+| `KeyPart`, `SeriesKeyError` | A blank (empty or white-space-only) or invalid key field. A blank never becomes a key part: the row gets no series. The exception: a price in percent of nominal (`PERC`) may have no currency, and its `InstrumentMicCurrency` key then has `currency: None`, a series of its own; no currency is inferred. `TradeEvent::new` accepts such a key only with prices whose unit is `NotReported`. |
 
 ## Events
 

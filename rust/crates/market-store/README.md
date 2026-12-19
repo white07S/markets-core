@@ -26,7 +26,7 @@ roles below may read the history it checks (migration 5).
 
 | Schema | Contents |
 | --- | --- |
-| `ref.event_series` | Numeric series by feed and venue/book or scheme/identifier/MIC/currency. The prototype's `ref.series` includes notation and cannot represent both keys. Its links stay separate. |
+| `ref.event_series` | Numeric series by feed and venue/book or scheme/identifier/MIC/currency; the currency is NULL for a key priced in percent of nominal that reports none (migration 12), one such series per feed, identifier and MIC. The prototype's `ref.series` includes notation and cannot represent both keys. Its links stay separate. |
 | `ingestion` | File identity, receipt and availability, reviewed replacements, batches, heads, affected ranges, seals, coverage, errors and work queues. |
 | `market` | Quotes by distribution, trade reports by publication (execution if missing), late rows by receipt, every report's lifecycle status (`trade_lifecycle`), trade revisions and the sparse execution-day map. |
 | `serving_v2` | Latest state, minute bars, counts per series and minute, and summaries, independent of the prototype's `serving` tables. |

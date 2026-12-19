@@ -5,12 +5,16 @@
 //! travels on every event, and price aggregates group by series and notation.
 //!
 //! A blank field never becomes a key part. A row whose declared key field is blank gets no series
-//! and stays unresolved; it is never filed under a key with a hole in it.
+//! and stays unresolved; it is never filed under a key with a hole in it. The one exception is
+//! the currency of a report priced in percent of nominal: such a price may legitimately have no
+//! currency, so the key records that none was reported (`currency: None`), and no currency is
+//! inferred from the notional or anywhere else.
 
 use std::fmt;
 
 use crate::codes::{CodeError, Currency, IdScheme, InstrumentCode, Mic, SourceVenue, VenueBookId};
 use crate::ids::FeedId;
+use crate::price::Notation;
 
 /// The key rule a feed declares for its rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,6 +46,9 @@ pub struct KeyFields<'a> {
     pub mic: &'a str,
     /// The currency.
     pub currency: &'a str,
+    /// The price notation. Not a key part, but a price in percent of nominal may come without a
+    /// currency.
+    pub notation: Option<Notation>,
 }
 
 /// A part of a series key, to name it in an error.
@@ -112,8 +119,9 @@ pub enum SeriesKey {
         instrument: InstrumentCode,
         /// The MIC.
         mic: Mic,
-        /// The currency, as reported.
-        currency: Currency,
+        /// The currency, as reported. `None` only for a report priced in percent of nominal
+        /// that gives no currency: that absence is recorded, never filled in.
+        currency: Option<Currency>,
     },
 }
 
@@ -149,12 +157,19 @@ fn part<T>(
     parse(text).map_err(|error| SeriesKeyError::Invalid(which, error))
 }
 
+/// Whether a row with this notation may have no currency in its instrument key: a price in
+/// percent of nominal is a percentage, not an amount of a currency.
+pub(crate) fn currency_optional(notation: Option<Notation>) -> bool {
+    notation == Some(Notation::Percentage)
+}
+
 impl SeriesKeyRule {
     /// The key of a row of `feed` under this rule.
     ///
     /// # Errors
-    /// [`SeriesKeyError::Blank`] when a field the rule needs is blank,
-    /// [`SeriesKeyError::Invalid`] when it is not a valid code; the row then has no series.
+    /// [`SeriesKeyError::Blank`] when a field the rule needs is blank (the currency of a row
+    /// priced in percent of nominal is not needed), [`SeriesKeyError::Invalid`] when it is not a
+    /// valid code; the row then has no series.
     ///
     /// ```
     /// use market_core::{FeedId, IdScheme, KeyFields, SeriesKeyError, KeyPart, SeriesKeyRule};
@@ -162,6 +177,7 @@ impl SeriesKeyRule {
     /// let feed = FeedId::parse("venue-pre")?;
     /// let row = KeyFields {
     ///     source_venue: "1", book: "12345", scheme: IdScheme::Isin, instrument: "", mic: "", currency: "",
+    ///     notation: None,
     /// };
     /// assert!(SeriesKeyRule::VenueBook.key(&feed, &row).is_ok());
     /// assert_eq!(
@@ -183,7 +199,11 @@ impl SeriesKeyRule {
                     InstrumentCode::parse(row.scheme, text)
                 })?,
                 mic: part(KeyPart::Mic, row.mic, Mic::parse)?,
-                currency: part(KeyPart::Currency, row.currency, Currency::parse)?,
+                currency: if row.currency.trim().is_empty() && currency_optional(row.notation) {
+                    None
+                } else {
+                    Some(part(KeyPart::Currency, row.currency, Currency::parse)?)
+                },
             }),
         }
     }

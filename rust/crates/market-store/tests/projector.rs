@@ -120,6 +120,7 @@ fn trade(id: FileVersionId, report: &Report) -> Event {
         instrument: "QZ4417020139",
         mic: "ZXAA",
         currency: "EUR",
+        notation: None,
     };
     let flags = match report.lifecycle {
         Lifecycle::Cancel => vec![FlagCode::parse("CANC").unwrap()],
@@ -164,6 +165,7 @@ fn quote(id: FileVersionId, line: u32, at: i64, bid: &str, offer: Option<&str>) 
         instrument: "",
         mic: "",
         currency: "",
+        notation: None,
     };
     let level = |price: &str| BookLevel {
         price: Price {
@@ -723,6 +725,7 @@ fn breakdowns_upgraded_by_migration_8_match_a_replay() -> Result {
             instrument: "US0378331005",
             mic: "ZXBB",
             currency: "USD",
+            notation: None,
         },
     )?;
     fields.price = TradePrice::Reported(Price {
@@ -925,6 +928,7 @@ fn a_review_applies_under_its_own_feed() -> Result {
             instrument: "QZ4417020139",
             mic: "ZXAA",
             currency: "EUR",
+            notation: None,
         },
     )?;
     commit(&mut writer, &version, &[Event::Trade(TradeEvent::new(fields)?)])?;
@@ -1233,6 +1237,7 @@ fn unpriced_latest_trades(admin: &mut Client, writer: &mut Client) -> Result {
                 instrument: "US0378331005",
                 mic: "ZXAA",
                 currency: "EUR",
+                notation: None,
             },
         )?;
         fields.price = TradePrice::Missing(MissingPrice {
@@ -1371,6 +1376,7 @@ mod synthetic {
                     instrument: "",
                     mic: "",
                     currency: "",
+                    notation: None,
                 };
                 let level = |cents: i64| BookLevel {
                     price: Price {
@@ -1432,6 +1438,7 @@ mod synthetic {
             instrument: &instrument,
             mic: venue,
             currency: "EUR",
+            notation: None,
         };
         // A cancellation repeats its original's line, so its digest; an amendment is a new line.
         let digest = {

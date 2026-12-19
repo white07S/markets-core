@@ -176,8 +176,7 @@ impl SeriesKeys {
                     instrument: instrument(&row, 4, 5)?.ok_or_else(|| stored("series instrument"))?,
                     mic: parsed(text(&row, 6)?, Mic::parse, "series MIC")?
                         .ok_or_else(|| stored("series MIC"))?,
-                    currency: parsed(text(&row, 7)?, Currency::parse, "series currency")?
-                        .ok_or_else(|| stored("series currency"))?,
+                    currency: parsed(text(&row, 7)?, Currency::parse, "series currency")?,
                 },
                 (Some(_), None) | (None, Some(_)) => return Err(stored("series key")),
             };

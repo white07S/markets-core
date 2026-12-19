@@ -39,6 +39,7 @@ fn trade(lifecycle: Lifecycle) -> TradeFields {
         instrument: "US0378331005",
         mic: "XOFF",
         currency: "EUR",
+        notation: None,
     };
     TradeFields {
         source: source(1, 1),
@@ -156,6 +157,7 @@ fn quote(at: i64, sequence: Option<u64>, file_version: i64, line: u32) -> QuoteE
         instrument: "",
         mic: "",
         currency: "",
+        notation: None,
     };
     let level = BookLevel {
         price: Price {
@@ -280,6 +282,64 @@ fn a_trade_agrees_with_its_series_key() {
     }
 }
 
+/// Issue #68: a series keyed without a currency takes only prices that report none, and a series
+/// in a currency never takes one without.
+#[test]
+fn a_percentage_trade_without_a_currency_agrees_with_its_key() {
+    let fields = KeyFields {
+        source_venue: "",
+        book: "",
+        scheme: IdScheme::Isin,
+        instrument: "US0378331005",
+        mic: "XOFF",
+        currency: "",
+        notation: Some(Notation::Percentage),
+    };
+    let no_currency = SeriesKeyRule::InstrumentMicCurrency
+        .key(&FeedId::parse("example-post").unwrap(), &fields)
+        .unwrap();
+    let percent = |unit: PriceUnit| {
+        TradePrice::Reported(Price {
+            value: "99.5".parse().unwrap(),
+            notation: Some(Notation::Percentage),
+            unit,
+        })
+    };
+    let kept = TradeFields {
+        series: no_currency.clone(),
+        price: percent(PriceUnit::NotReported),
+        ..trade(Lifecycle::New)
+    };
+    assert!(TradeEvent::new(kept).is_ok());
+    let pending = TradeFields {
+        series: no_currency.clone(),
+        price: TradePrice::Missing(MissingPrice {
+            reason: Some(MissingPriceReason::Pending),
+            notation: Some(Notation::Percentage),
+            unit: PriceUnit::NotReported,
+        }),
+        ..trade(Lifecycle::New)
+    };
+    assert!(TradeEvent::new(pending).is_ok());
+    let in_eur = TradeFields {
+        series: no_currency,
+        price: percent(PriceUnit::Currency(Currency::parse("EUR").unwrap())),
+        ..trade(Lifecycle::New)
+    };
+    assert_eq!(
+        TradeEvent::new(in_eur),
+        Err(EventError::KeyMismatch(KeyPart::Currency))
+    );
+    let unreported_in_eur_series = TradeFields {
+        price: percent(PriceUnit::NotReported),
+        ..trade(Lifecycle::New)
+    };
+    assert_eq!(
+        TradeEvent::new(unreported_in_eur_series),
+        Err(EventError::KeyMismatch(KeyPart::Currency))
+    );
+}
+
 /// Review finding: the lifecycle and the correction flags cannot disagree.
 #[test]
 fn lifecycle_and_correction_flags_agree() {
@@ -330,6 +390,7 @@ fn a_quote_agrees_with_its_series_key() {
         instrument: "US0378331005",
         mic: "XLON",
         currency: "GBP",
+        notation: None,
     };
     let series = SeriesKeyRule::InstrumentMicCurrency
         .key(&FeedId::parse("example-pre").unwrap(), &fields)
