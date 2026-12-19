@@ -29,7 +29,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -74,7 +74,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -114,7 +114,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -152,7 +152,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -203,7 +203,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -289,7 +289,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports:
-          - 5432:5432
+          - 127.0.0.1:5432:5432
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -327,6 +327,26 @@ jobs:
           if git ls-files | grep -E '(^|/)(target|__pycache__|dist|\.venv|node_modules)/|\.(pyc|so)$'; then
             echo "::error::build output is tracked (above); remove it and rely on .gitignore"; exit 1
           fi
+      # A service container's port is published on the runner's loopback only: its password is
+      # in this file. The one exception, the Compose run's external database, is reached from
+      # the stack's containers through the Docker host's gateway.
+      - name: Service ports are on the loopback interface
+        run: |
+          python3 - <<'PY'
+          import sys
+          import yaml
+          jobs = yaml.safe_load(open(".github/workflows/ci.yml"))["jobs"]
+          wide = [
+              f"{job}.{name}: {port}"
+              for job, spec in jobs.items()
+              for name, service in (spec.get("services") or {}).items()
+              for port in service.get("ports", [])
+              if not str(port).startswith("127.0.0.1:") and (job, name) != ("compose", "external-db")
+          ]
+          for line in wide:
+              print(f"::error::{line} is published on every interface; publish it on 127.0.0.1")
+          sys.exit(1 if wide else 0)
+          PY
 
   # The Docker Compose stack, as a user starts it: the image built from a clean checkout, then
   # `docker compose up` with a stand-in feed (ci/smoke) until the API is healthy and rows have
