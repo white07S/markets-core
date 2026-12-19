@@ -11,13 +11,13 @@ use std::path::Path;
 use std::str::FromStr;
 
 use market_collector::SettingsError;
-use serde::Deserialize;
+use market_collector::document::{Document, Section};
 
 /// The port `engine.port` defaults to.
 pub const DEFAULT_PORT: u16 = 8100;
 
 /// What the engine uses, validated, with the database password read from the environment.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Settings {
     /// `[collector]` and `[originals]`.
     pub collector: market_collector::Settings,
@@ -27,25 +27,14 @@ pub struct Settings {
     pub listen: SocketAddr,
 }
 
-#[derive(Deserialize)]
-struct File {
-    database: Database,
-    #[serde(default)]
-    engine: Engine,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Database {
-    url: String,
-    password_env: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Engine {
-    host: Option<String>,
-    port: Option<i64>,
+impl std::fmt::Debug for Settings {
+    /// Never the database's configuration: it holds the password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("collector", &self.collector)
+            .field("listen", &self.listen)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Settings {
@@ -81,11 +70,11 @@ impl Settings {
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, SettingsError> {
         let collector = market_collector::Settings::parse(text, base, home)?;
-        let file: File = toml::from_str(text).map_err(|error| SettingsError(error.message().to_owned()))?;
+        let file = Document::parse(text)?;
         Ok(Self {
             collector,
-            database: database(&file.database, &env)?,
-            listen: listen(&file.engine)?,
+            database: database(file.required("database")?, &env)?,
+            listen: listen(file.section("engine"))?,
         })
     }
 }
@@ -93,18 +82,20 @@ impl Settings {
 /// The connection from `database.url`, with the password from `database.password_env` or, as
 /// libpq does without one, from `PGPASSWORD`.
 fn database(
-    section: &Database,
+    section: Section<'_>,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<postgres::Config, SettingsError> {
     let refuse = |key: &str, why: &str| SettingsError(format!("database.{key}: {why}"));
-    if section.url.trim().is_empty() {
+    section.only(&["url", "password_env"])?;
+    let url = section.required_string("url")?;
+    if url.trim().is_empty() {
         return Err(refuse("url", "must not be empty"));
     }
-    if section.url.chars().any(char::is_control) {
+    if url.chars().any(char::is_control) {
         return Err(refuse("url", "must be one line, without control characters"));
     }
     // The parser's own message is not shown: it can quote the string, which may hold a password.
-    let mut config = postgres::Config::from_str(&section.url).map_err(|_| {
+    let mut config = postgres::Config::from_str(url).map_err(|_| {
         refuse(
             "url",
             "not a PostgreSQL connection string (a URL or key=value pairs) this program reads",
@@ -122,13 +113,8 @@ fn database(
             "names no database; give one, as in postgresql://user@host:5432/markets",
         ));
     }
-    if config.get_hosts().is_empty() && config.get_hostaddrs().is_empty() {
-        return Err(refuse(
-            "url",
-            "names no host; give one, as in postgresql://user@host:5432/markets",
-        ));
-    }
-    let password = match &section.password_env {
+    check_addresses(&config).map_err(|why| refuse("url", why))?;
+    let password = match section.string("password_env")? {
         Some(name) => {
             let valid = name
                 .bytes()
@@ -162,16 +148,37 @@ fn database(
     Ok(config)
 }
 
-fn listen(section: &Engine) -> Result<SocketAddr, SettingsError> {
+/// The address rules the PostgreSQL client applies only when it connects, checked here so a
+/// connection it can never make is refused at start, naming the option: a host or an address,
+/// as many addresses as hosts when both are given, and one port for all or one per host.
+fn check_addresses(config: &postgres::Config) -> Result<(), &'static str> {
+    let (hosts, addresses, ports) = (
+        config.get_hosts().len(),
+        config.get_hostaddrs().len(),
+        config.get_ports().len(),
+    );
+    if hosts == 0 && addresses == 0 {
+        return Err("names no host; give one, as in postgresql://user@host:5432/markets");
+    }
+    if hosts > 0 && addresses > 0 && hosts != addresses {
+        return Err("gives a different number of hosts and hostaddrs");
+    }
+    if ports > 1 && ports != hosts.max(addresses) {
+        return Err("gives more than one port, but not one per host");
+    }
+    Ok(())
+}
+
+fn listen(section: Section<'_>) -> Result<SocketAddr, SettingsError> {
+    section.only(&["host", "port"])?;
     let host: IpAddr = section
-        .host
-        .as_deref()
+        .string("host")?
         .unwrap_or("127.0.0.1")
         .parse()
         .map_err(|_| {
             SettingsError("engine.host: must be an IP address, such as 127.0.0.1, ::1 or 0.0.0.0".to_owned())
         })?;
-    let port = match section.port {
+    let port = match section.integer("port")? {
         None => DEFAULT_PORT,
         Some(port) => u16::try_from(port)
             .ok()
@@ -263,23 +270,32 @@ mod tests {
             ),
             (
                 "[database]\nurl = \"postgresql://h/m\"\nport = 1\n",
-                "unknown field `port`",
+                "database.port: unknown option",
             ),
-            ("[database]\n", "missing field `url`"),
-            ("", "missing field `database`"),
+            ("[database]\n", "database.url: required"),
+            ("", "database: required"),
+            ("[database]\nurl = 1\n", "database.url: must be a string"),
+            (
+                "[database]\nurl = \"postgresql://h/m\"\npassword_env = 1\n",
+                "database.password_env: must be a string",
+            ),
             ("[engine]\nport = 0\n", "engine.port: must be 1 to 65535"),
             ("[engine]\nport = 65536\n", "engine.port: must be 1 to 65535"),
-            ("[engine]\nport = \"8100\"\n", "invalid type"),
+            ("[engine]\nport = \"8100\"\n", "engine.port: must be an integer"),
+            ("[engine]\nhost = 1\n", "engine.host: must be a string"),
             (
                 "[engine]\nhost = \"localhost\"\n",
                 "engine.host: must be an IP address",
             ),
-            ("[engine]\nlisten = \"0.0.0.0\"\n", "unknown field `listen`"),
+            (
+                "[engine]\nlisten = \"0.0.0.0\"\n",
+                "engine.listen: unknown option",
+            ),
             (
                 "[collector]\nconcurrency = 0\n",
                 "collector.concurrency: must be 1 to 16",
             ),
-            ("[engines]\n", "unknown field `engines`"),
+            ("[engines]\n", "engines: unknown option"),
         ] {
             let text = if text.starts_with("[database]") || text.is_empty() {
                 text.to_owned()
@@ -290,6 +306,43 @@ mod tests {
             assert!(error.contains(message), "{text}: {error}");
             assert!(!error.contains("pw"), "{text}: a secret is never shown: {error}");
         }
+    }
+
+    #[test]
+    fn a_refusal_never_quotes_a_value() {
+        for text in [
+            "database = \"postgresql://user:hunter2@host/db\"\n",
+            "[database]\nurl = [\"postgresql://user:hunter2@host/db\"]\n",
+            "[database]\nurl = \"postgresql://h/m\"\npassword_env = { hunter2 = 1 }\n",
+            "[database]\nurl = \"postgresql://h/m\"\n[engine]\nport = \"hunter2\"\n",
+            "[database]\nurl = \"postgresql://h/m\"\n[engine]\nhost = 7\n",
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(!error.contains("hunter2"), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_connection_the_driver_would_refuse_is_refused_naming_the_url() {
+        for url in [
+            // One host, two ports.
+            "host=db.example.com port=5432,5433 dbname=m",
+            "postgresql://db.example.com:5432,db.example.org:5432,db.example.net/m?port=1,2",
+            // Two hosts, one address.
+            "host=a.example.com,b.example.com hostaddr=127.0.0.1 dbname=m",
+        ] {
+            let error = parse(&format!("[database]\nurl = \"{url}\"\n")).unwrap_err();
+            assert!(error.starts_with("database.url: "), "{url}: {error}");
+        }
+        // As many ports as hosts, or one for all, is fine.
+        parse("[database]\nurl = \"host=a.example.com,b.example.com port=5432,5433 dbname=m\"\n").unwrap();
+        parse("[database]\nurl = \"host=a.example.com,b.example.com port=5432 dbname=m\"\n").unwrap();
+    }
+
+    #[test]
+    fn the_password_is_not_in_the_debug_text() {
+        let settings = parse_with(DB, &[("PGPASSWORD", "hunter2")]).unwrap();
+        assert!(!format!("{settings:?}").contains("hunter2"));
     }
 
     #[test]

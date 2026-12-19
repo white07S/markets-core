@@ -5,6 +5,7 @@
 //! Every port here is blocking (HTTP, the file system, the PostgreSQL client), so the scheduler
 //! runs on threads it owns and joins; no async runtime is started.
 
+pub mod document;
 mod http;
 mod settings;
 

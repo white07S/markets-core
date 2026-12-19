@@ -12,7 +12,6 @@ repository.workspace = true
 http = "1"
 market-core.workspace = true
 market-ingest.workspace = true
-serde = { version = "1.0.230", features = ["derive"] }
 toml = "0.9"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 

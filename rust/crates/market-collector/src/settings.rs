@@ -11,8 +11,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::document::Document;
 use market_ingest::{DmdFeed, FEEDS, Limits, dmd_feed};
-use serde::Deserialize;
 
 /// The default user agent, as the Python collector's.
 pub const DEFAULT_USER_AGENT: &str = concat!(
@@ -35,49 +35,6 @@ impl std::fmt::Display for SettingsError {
 }
 
 impl std::error::Error for SettingsError {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    // Read by the Python programs; required there, so required here too.
-    #[expect(dead_code, reason = "validated by the programs that use it")]
-    database: toml::Table,
-    #[serde(default)]
-    collector: Collector,
-    #[serde(default)]
-    originals: Originals,
-    #[expect(dead_code, reason = "validated by the programs that use it")]
-    s3: Option<toml::Table>,
-    #[expect(dead_code, reason = "validated by the programs that use it")]
-    retention: Option<toml::Table>,
-    #[expect(dead_code, reason = "validated by the programs that use it")]
-    api: Option<toml::Table>,
-    #[expect(dead_code, reason = "validated by the programs that use it")]
-    names: Option<toml::Table>,
-    #[expect(dead_code, reason = "validated by the programs that use it")]
-    engine: Option<toml::Table>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Collector {
-    feeds: Option<Vec<String>>,
-    round_seconds: Option<i64>,
-    recheck_days: Option<i64>,
-    rechecks_per_round: Option<i64>,
-    concurrency: Option<i64>,
-    parse_workers: Option<i64>,
-    queue_files: Option<i64>,
-    queue_mib: Option<i64>,
-    user_agent: Option<String>,
-    dmd_url: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct Originals {
-    dir: Option<String>,
-}
 
 /// What the collector uses, validated, with relative paths resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,36 +76,64 @@ impl Settings {
     /// # Errors
     /// Not TOML, or a rule broken; the message names the option.
     pub fn parse(text: &str, base: &Path, home: Option<&Path>) -> Result<Self, SettingsError> {
-        let file: File = toml::from_str(text).map_err(|error| SettingsError(error.message().to_owned()))?;
-        let c = file.collector;
-        bounded("collector.recheck_days", c.recheck_days, 2, 1, 7)?;
-        bounded("collector.rechecks_per_round", c.rechecks_per_round, 8, 1, 100)?;
-        let round = bounded("collector.round_seconds", c.round_seconds, 30, 1, 3600)?;
+        let file = Document::parse(text)?;
+        // Read by the Python programs; required there, so required here too.
+        file.required("database")?;
+        let c = file.section("collector");
+        c.only(&[
+            "feeds",
+            "round_seconds",
+            "recheck_days",
+            "rechecks_per_round",
+            "concurrency",
+            "parse_workers",
+            "queue_files",
+            "queue_mib",
+            "user_agent",
+            "dmd_url",
+        ])?;
+        let originals = file.section("originals");
+        originals.only(&["dir"])?;
+        bounded("collector.recheck_days", c.integer("recheck_days")?, 2, 1, 7)?;
+        bounded(
+            "collector.rechecks_per_round",
+            c.integer("rechecks_per_round")?,
+            8,
+            1,
+            100,
+        )?;
+        let round = bounded(
+            "collector.round_seconds",
+            c.integer("round_seconds")?,
+            30,
+            1,
+            3600,
+        )?;
         let limits = Limits {
-            downloads: count("collector.concurrency", c.concurrency, 4, 16)?,
-            parse_workers: count("collector.parse_workers", c.parse_workers, 2, 16)?,
-            queue_files: count("collector.queue_files", c.queue_files, 64, 10_000)?,
+            downloads: count("collector.concurrency", c.integer("concurrency")?, 4, 16)?,
+            parse_workers: count("collector.parse_workers", c.integer("parse_workers")?, 2, 16)?,
+            queue_files: count("collector.queue_files", c.integer("queue_files")?, 64, 10_000)?,
             queue_bytes: {
-                let mib = bounded("collector.queue_mib", c.queue_mib, 256, 1, 65_536)?;
+                let mib = bounded("collector.queue_mib", c.integer("queue_mib")?, 256, 1, 65_536)?;
                 NonZeroU64::new(mib << 20)
                     .ok_or_else(|| SettingsError("collector.queue_mib: out of range".to_owned()))?
             },
         };
         Ok(Self {
-            feeds: feeds(c.feeds)?,
+            feeds: feeds(c.strings("feeds")?)?,
             round: Duration::from_secs(round),
             limits,
-            user_agent: match c.user_agent {
-                Some(agent) => header("collector.user_agent", agent)?,
+            user_agent: match c.string("user_agent")? {
+                Some(agent) => header("collector.user_agent", agent.to_owned())?,
                 None => DEFAULT_USER_AGENT.to_owned(),
             },
             dmd_url: http_url(
                 "collector.dmd_url",
-                c.dmd_url.as_deref().unwrap_or(DEFAULT_DMD_URL),
+                c.string("dmd_url")?.unwrap_or(DEFAULT_DMD_URL),
             )?,
             originals_dir: local(
                 "originals.dir",
-                file.originals.dir.as_deref().unwrap_or("originals"),
+                originals.string("dir")?.unwrap_or("originals"),
                 base,
                 home,
             )?,
@@ -174,7 +159,7 @@ fn count(key: &str, value: Option<i64>, default: u64, high: i64) -> Result<NonZe
         .ok_or_else(|| SettingsError(format!("{key}: must be 1 to {high}")))
 }
 
-fn feeds(ids: Option<Vec<String>>) -> Result<Vec<DmdFeed>, SettingsError> {
+fn feeds(ids: Option<Vec<&str>>) -> Result<Vec<DmdFeed>, SettingsError> {
     let Some(ids) = ids else {
         return Ok(FEEDS.to_vec());
     };
@@ -292,6 +277,47 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_never_quotes_a_value() {
+        // A secret pasted where a table or a number belongs is not shown, wherever it is.
+        for text in [
+            "database = \"postgresql://user:hunter2@host/db\"\n",
+            "[database]\nurl = \"postgresql:///m\"\n[collector]\nconcurrency = \"hunter2\"\n",
+            "[database]\nurl = \"postgresql:///m\"\n[collector]\nfeeds = \"hunter2\"\n",
+            "[database]\nurl = \"postgresql:///m\"\n[api]\nhost = [\"hunter2\"]\n[collector]\nfeeds = [1]\n",
+            "[database]\nurl = \"postgresql:///m\"\n[originals]\ndir = { hunter2 = 1 }\n",
+        ] {
+            let error = Settings::parse(text, Path::new("/srv"), None).unwrap_err().0;
+            assert!(!error.contains("hunter2"), "{text}: {error}");
+        }
+        let error = Settings::parse(
+            "database = \"postgresql://u:hunter2@h/m\"\n",
+            Path::new("/srv"),
+            None,
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(error, "database: must be a table");
+        let error = Settings::parse(
+            "collector = 1\n[database]\nurl = \"x\"\n",
+            Path::new("/srv"),
+            None,
+        )
+        .unwrap_err()
+        .0;
+        assert_eq!(error, "collector: must be a table");
+        // Not TOML: the line, never the text.
+        let error = Settings::parse(
+            "[database]\nurl = \"postgresql://u:hunter2@h/m\n",
+            Path::new("/srv"),
+            None,
+        )
+        .unwrap_err()
+        .0;
+        assert!(error.starts_with("not valid TOML at line 2"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
     fn each_refusal_names_its_option() {
         for (text, message) in [
             (
@@ -337,9 +363,28 @@ mod tests {
                 "[collector]\ndmd_url = \"https://example.com/#f\"\n",
                 "collector.dmd_url: must not",
             ),
-            ("[collector]\nconcurency = 4\n", "unknown field `concurency`"),
-            ("[collector]\nconcurrency = \"4\"\n", "invalid type"),
-            ("[cache]\nsize = 1\n", "unknown field `cache`"),
+            (
+                "[collector]\nconcurency = 4\n",
+                "collector.concurency: unknown option",
+            ),
+            (
+                "[collector]\nconcurrency = \"4\"\n",
+                "collector.concurrency: must be an integer",
+            ),
+            (
+                "[collector]\nround_seconds = 5.0\n",
+                "collector.round_seconds: must be an integer",
+            ),
+            (
+                "[collector]\nfeeds = \"lse-pre\"\n",
+                "collector.feeds: must be a list of strings",
+            ),
+            (
+                "[collector]\ndmd_url = 1\n",
+                "collector.dmd_url: must be a string",
+            ),
+            ("[originals]\ndir = 1\n", "originals.dir: must be a string"),
+            ("[cache]\nsize = 1\n", "cache: unknown option"),
         ] {
             let error = parse(text).unwrap_err();
             assert!(error.contains(message), "{text}: {error}");
