@@ -702,6 +702,7 @@ fn breakdowns_upgraded_by_migration_8_match_a_replay() -> Result {
         )?;
     }
     // Batch 1: 1.50 at 10 EUR on ZXAA. Batch 2: 2 at 20 USD on ZXBB, the same day.
+    stand_in_upload_records(&mut admin)?;
     let mut writer = scratch.writer()?;
     let first = version(&mut writer, "upgrade-1")?;
     commit(
@@ -766,6 +767,7 @@ fn breakdowns_upgraded_by_migration_8_match_a_replay() -> Result {
         )?;
     }
     admin.execute("UPDATE ingestion.heads SET projected = 2", &[])?;
+    drop_upload_records(&mut admin)?;
     market_store::migrate(&mut admin)?;
     let upgraded = breakdowns(&mut admin)?;
     admin.batch_execute(&format!(
@@ -819,6 +821,7 @@ fn migration_11_counts_the_reviews_applied() -> Result {
             &[&version, &sql.as_bytes()],
         )?;
     }
+    stand_in_upload_records(&mut admin)?;
     let mut writer = scratch.writer()?;
     let a = replaced_file(&mut writer, 1, "100", "11")?;
     let b = replaced_file(&mut writer, 2, "150", "11.25")?;
@@ -830,6 +833,7 @@ fn migration_11_counts_the_reviews_applied() -> Result {
         &[&a.id.get()],
     )?;
     review(&mut writer, &b, &c)?;
+    drop_upload_records(&mut admin)?;
     market_store::migrate(&mut admin)?;
     check(
         &mut admin,
@@ -841,6 +845,23 @@ fn migration_11_counts_the_reviews_applied() -> Result {
         .err()
         .and_then(|error| error.code().cloned());
     assert_eq!(refused, Some(SqlState::CHECK_VIOLATION));
+    Ok(())
+}
+
+/// This build's ledger records each version's upload (store migration 13), for which a store
+/// at an older schema has no table: one stands in while the fixtures are committed.
+fn stand_in_upload_records(admin: &mut Client) -> Result {
+    admin.batch_execute(
+        "CREATE TABLE ingestion.original_uploads (file_version_id bigint, landed_on date);
+         GRANT INSERT ON ingestion.original_uploads TO markets_ingest;",
+    )?;
+    Ok(())
+}
+
+/// Drops the stand-in before the store is migrated, as a ledger of that schema would have left
+/// the store: migration 13 then records every version as pending upload.
+fn drop_upload_records(admin: &mut Client) -> Result {
+    admin.batch_execute("DROP TABLE ingestion.original_uploads")?;
     Ok(())
 }
 
