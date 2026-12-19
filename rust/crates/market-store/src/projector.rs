@@ -59,6 +59,7 @@ pub(crate) mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use market_core::{
     BatchId, BookLevel, Decimal, IdError, Notation, OrderingKey, QuoteEvent, SeriesId, SourceRow, UtcNanos,
@@ -282,6 +283,27 @@ fn plus(at: UtcNanos, span: i64) -> Result<i64, ProjectError> {
     at.nanos()
         .checked_add(span)
         .ok_or_else(|| ProjectError::Stored("time".to_owned()))
+}
+
+/// The instant `at` as the store keeps it, floored to the microsecond (`market.floor_micros`),
+/// for a `timestamptz` parameter: computed here once rather than by that function for every row.
+fn stored_time(at: UtcNanos) -> Result<SystemTime, ProjectError> {
+    let micros = at.floor_to_micros();
+    let span = Duration::from_micros(micros.unsigned_abs());
+    if micros >= 0 {
+        UNIX_EPOCH.checked_add(span)
+    } else {
+        UNIX_EPOCH.checked_sub(span)
+    }
+    .ok_or_else(|| ProjectError::Stored("time".to_owned()))
+}
+
+/// [`stored_time`] of each instant in nanoseconds.
+fn stored_times(nanos: &[i64]) -> Result<Vec<SystemTime>, ProjectError> {
+    nanos
+        .iter()
+        .map(|&at| stored_time(UtcNanos::from_nanos(at)))
+        .collect()
 }
 
 fn count(value: u64) -> Result<i64, ProjectError> {
@@ -673,10 +695,10 @@ impl<'a, 'c> Projection<'a, 'c> {
         }
         let old = self.tx.query(
             "DELETE FROM serving_v2.series_minute s
-              USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
-              WHERE s.series_id = k.series AND s.minute = market.floor_micros(k.minute)
+              USING unnest($1::bigint[], $2::bigint[], $3::timestamptz[]) AS k(series, minute, at)
+              WHERE s.series_id = k.series AND s.minute = k.at
              RETURNING k.series, k.minute",
-            &[&series, &starts],
+            &[&series, &starts, &stored_times(&starts)?],
         )?;
         // Whether each series counts in each day in its touched minutes, before and after.
         let mut presence: BTreeMap<(UtcNanos, i64), (bool, bool)> = BTreeMap::new();
@@ -712,10 +734,18 @@ impl<'a, 'c> Projection<'a, 'c> {
             self.tx.execute(
                 "INSERT INTO serving_v2.series_minute
                      (series_id, feed_id, minute, batch_id, quotes, reports, last_available_ns)
-                 SELECT r.series, $1::text, market.floor_micros(r.minute), $2, r.quotes, r.reports, r.available
-                   FROM unnest($3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
+                 SELECT r.series, $1::text, r.minute, $2, r.quotes, r.reports, r.available
+                   FROM unnest($3::bigint[], $4::timestamptz[], $5::bigint[], $6::bigint[], $7::bigint[])
                         AS r(series, minute, quotes, reports, available)",
-                &[&feed, &batch, &new.series, &new.minute, &new.quotes, &new.reports, &new.available],
+                &[
+                    &feed,
+                    &batch,
+                    &new.series,
+                    &stored_times(&new.minute)?,
+                    &new.quotes,
+                    &new.reports,
+                    &new.available,
+                ],
             )?;
         }
         let minutes: Vec<i64> = starts
@@ -750,16 +780,20 @@ impl<'a, 'c> Projection<'a, 'c> {
         if probes.is_empty() {
             return Ok(Vec::new());
         }
-        let days: Vec<i64> = probes.iter().map(|(day, _, _)| day.nanos()).collect();
-        let series: Vec<i64> = probes.iter().map(|(_, series, _)| *series).collect();
+        let mut series = Vec::new();
+        let mut from = Vec::new();
+        let mut to = Vec::new();
+        for (day, id, _) in probes {
+            series.push(*id);
+            from.push(stored_time(*day)?);
+            to.push(stored_time(UtcNanos::from_nanos(plus(*day, DAY_NS)?))?);
+        }
         let found = self.tx.query(
-            &format!(
-                "SELECT k.n FROM unnest($1::bigint[], $2::bigint[]) WITH ORDINALITY AS k(series, day, n)
-                  WHERE EXISTS (SELECT 1 FROM serving_v2.series_minute s
-                                 WHERE s.series_id = k.series AND s.minute >= market.floor_micros(k.day)
-                                   AND s.minute < market.floor_micros(k.day + {DAY_NS}))"
-            ),
-            &[&series, &days],
+            "SELECT k.n FROM unnest($1::bigint[], $2::timestamptz[], $3::timestamptz[])
+                 WITH ORDINALITY AS k(series, from_at, to_at, n)
+              WHERE EXISTS (SELECT 1 FROM serving_v2.series_minute s
+                             WHERE s.series_id = k.series AND s.minute >= k.from_at AND s.minute < k.to_at)",
+            &[&series, &from, &to],
         )?;
         let found: BTreeSet<i64> = found.iter().map(|row| row.try_get(0)).collect::<Result<_, _>>()?;
         Ok((1_i64..).take(probes.len()).map(|n| found.contains(&n)).collect())
@@ -895,7 +929,7 @@ impl<'a, 'c> Projection<'a, 'c> {
             line: Vec<i64>,
             series: Vec<i64>,
             late: Vec<bool>,
-            received: Vec<i64>,
+            chunk: Vec<SystemTime>,
             at: Vec<i64>,
             sequence: Vec<Option<String>>,
             bar: Vec<i64>,
@@ -920,7 +954,12 @@ impl<'a, 'c> Projection<'a, 'c> {
             c.line.push(i64::from(fields.source.line.get()));
             c.series.push(trade.series.get());
             c.late.push(trade.late);
-            c.received.push(trade.received);
+            // Where the event row is kept: its time, or for a late row its receipt.
+            c.chunk.push(stored_time(if trade.late {
+                UtcNanos::from_nanos(trade.received)
+            } else {
+                key.at
+            })?);
             c.at.push(key.at.nanos());
             c.sequence.push(key.sequence.map(|value| value.get().to_string()));
             c.bar.push(at.nanos());
@@ -934,13 +973,13 @@ impl<'a, 'c> Projection<'a, 'c> {
                  chunk_time, at_ns, source_sequence, bar_ns, transaction_id, status, rule_name, rule_version,
                  changed_batch)
              SELECT r.fv, r.line, $1, $2::text, r.series, r.late,
-                    market.floor_micros(CASE WHEN r.late THEN r.received ELSE r.at END), r.at, r.seq::numeric,
+                    r.chunk, r.at, r.seq::numeric,
                     r.bar, r.tid, r.status::market.trade_status,
                     CASE WHEN r.tid IS NOT NULL THEN $3::text END,
                     CASE WHEN r.tid IS NOT NULL THEN $4::integer END, $1
-               FROM unnest($5::bigint[], $6::bigint[], $7::bigint[], $8::boolean[], $9::bigint[], $10::bigint[],
-                           $11::text[], $12::bigint[], $13::text[], $14::text[])
-                    AS r(fv, line, series, late, received, at, seq, bar, tid, status)",
+               FROM unnest($5::bigint[], $6::bigint[], $7::bigint[], $8::boolean[], $9::timestamptz[],
+                           $10::bigint[], $11::text[], $12::bigint[], $13::text[], $14::text[])
+                    AS r(fv, line, series, late, chunk, at, seq, bar, tid, status)",
             &[
                 &self.batch.get(),
                 &self.feed,
@@ -950,7 +989,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                 &c.line,
                 &c.series,
                 &c.late,
-                &c.received,
+                &c.chunk,
                 &c.at,
                 &c.sequence,
                 &c.bar,
@@ -1005,11 +1044,12 @@ impl<'a, 'c> Projection<'a, 'c> {
             .tx
             .query(
                 &format!(
-                    "DELETE FROM serving_v2.trade_minute m USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
-                      WHERE m.series_id = k.series AND m.minute = market.floor_micros(k.minute)
+                    "DELETE FROM serving_v2.trade_minute m
+                      USING unnest($1::bigint[], $2::bigint[], $3::timestamptz[]) AS k(series, minute, at)
+                      WHERE m.series_id = k.series AND m.minute = k.at
                      RETURNING {TRADE_BAR}, k.minute"
                 ),
-                &[&series, &starts],
+                &[&series, &starts, &stored_times(&starts)?],
             )?
             .iter()
             .map(|row| {
@@ -1042,7 +1082,7 @@ impl<'a, 'c> Projection<'a, 'c> {
             let price =
                 |pick: fn(&bars::Range) -> Decimal| bar.prices.as_ref().map(|range| pick(range).to_string());
             let text = |value: Option<Decimal>| value.map(|value| value.to_string());
-            c.minute.push(minute.nanos());
+            c.minute.push(stored_time(*minute)?);
             c.series.push(series.get());
             c.unit.push(key.unit.code().to_owned());
             c.notation.push(key.notation.map(Notation::code));
@@ -1066,11 +1106,11 @@ impl<'a, 'c> Projection<'a, 'c> {
             "INSERT INTO serving_v2.trade_minute (minute, series_id, unit, notation, batch_id, first_ns, last_ns,
                  open, high, low, close, execution_mic, reports, priced_first_ns, priced_last_ns,
                  quantity, priced_quantity, price_quantity, cash_turnover, last_available_ns)
-             SELECT market.floor_micros(r.minute), r.series, r.unit, r.notation::market.notation, $1, r.first,
+             SELECT r.minute, r.series, r.unit, r.notation::market.notation, $1, r.first,
                     r.last, r.open::numeric, r.high::numeric, r.low::numeric, r.close::numeric, r.mic, r.reports,
                     r.priced_first, r.priced_last, r.quantity::numeric, r.priced_quantity::numeric,
                     r.price_quantity::numeric, r.cash_turnover::numeric, r.available
-               FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], $7::bigint[],
+               FROM unnest($2::timestamptz[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], $7::bigint[],
                            $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::bigint[],
                            $14::bigint[], $15::bigint[], $16::text[], $17::text[], $18::text[], $19::text[],
                            $20::bigint[])
@@ -1255,7 +1295,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                     })
                 };
                 let (bid, offer) = (level(bar.bid.as_ref()), level(bar.offer.as_ref()));
-                c.minute.push(minute.nanos());
+                c.minute.push(stored_time(minute)?);
                 c.series.push(series.get());
                 c.unit.push(key.unit.as_ref().map(|unit| unit.code().to_owned()));
                 c.notation.push(key.notation.map(Notation::code));
@@ -1279,9 +1319,10 @@ impl<'a, 'c> Projection<'a, 'c> {
             }
         }
         self.tx.execute(
-            "DELETE FROM serving_v2.quote_minute m USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
-              WHERE m.series_id = k.series AND m.minute = market.floor_micros(k.minute)",
-            &[&series, &starts],
+            "DELETE FROM serving_v2.quote_minute m
+              USING unnest($1::bigint[], $2::timestamptz[]) AS k(series, at)
+              WHERE m.series_id = k.series AND m.minute = k.at",
+            &[&series, &stored_times(&starts)?],
         )?;
         if c.minute.is_empty() {
             return Ok(());
@@ -1290,12 +1331,12 @@ impl<'a, 'c> Projection<'a, 'c> {
             "INSERT INTO serving_v2.quote_minute (minute, series_id, unit, notation, batch_id, first_ns,
                  last_ns, open, high, low, close, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
                  offer_notation, offer_size, updates, spread_time_sum, valid_ns)
-             SELECT market.floor_micros(r.minute), r.series, r.unit, r.notation::market.notation, $1, r.first,
+             SELECT r.minute, r.series, r.unit, r.notation::market.notation, $1, r.first,
                     r.last, r.open::numeric, r.high::numeric, r.low::numeric, r.close::numeric,
                     r.bid::numeric, r.bid_unit, r.bid_notation::market.notation, r.bid_size::numeric,
                     r.offer::numeric, r.offer_unit, r.offer_notation::market.notation, r.offer_size::numeric,
                     r.updates, r.spread::numeric, r.valid
-               FROM unnest($2::bigint[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], $7::bigint[],
+               FROM unnest($2::timestamptz[], $3::bigint[], $4::text[], $5::text[], $6::bigint[], $7::bigint[],
                            $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[],
                            $14::text[], $15::text[], $16::text[], $17::text[], $18::text[], $19::text[],
                            $20::bigint[], $21::text[], $22::bigint[])
@@ -1495,7 +1536,7 @@ struct Counted {
 /// Quote bars, column by column, for one insert.
 #[derive(Default)]
 struct QuoteBars {
-    minute: Vec<i64>,
+    minute: Vec<SystemTime>,
     series: Vec<i64>,
     unit: Vec<Option<String>>,
     notation: Vec<Option<&'static str>>,
@@ -1540,7 +1581,7 @@ struct LatestQuotes {
 /// Trade bars, column by column, for one insert.
 #[derive(Default)]
 struct TradeBars {
-    minute: Vec<i64>,
+    minute: Vec<SystemTime>,
     series: Vec<i64>,
     unit: Vec<String>,
     notation: Vec<Option<&'static str>>,

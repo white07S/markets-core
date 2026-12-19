@@ -27,7 +27,7 @@ use market_engine::bars::{
 };
 use postgres::{Row, Transaction};
 
-use super::{ProjectError, count, numeric, plus, rows};
+use super::{ProjectError, count, numeric, plus, rows, stored_time};
 
 /// A minute's trade bar of a series.
 #[derive(Debug)]
@@ -200,30 +200,30 @@ fn probe(
         return Ok(Vec::new());
     }
     let mut series = Vec::new();
-    let mut days = Vec::new();
+    let mut from = Vec::new();
+    let mut to = Vec::new();
     let mut units = Vec::new();
     let mut notations = Vec::new();
     let mut mics = Vec::new();
     for ((day, id), group, _) in probes {
         let (unit, notation, mic) = group.probe();
         series.push(id.get());
-        days.push(day.nanos());
+        from.push(stored_time(*day)?);
+        to.push(stored_time(UtcNanos::from_nanos(plus(*day, DAY_NS)?))?);
         units.push(unit);
         notations.push(notation);
         mics.push(mic);
     }
     let found = tx.query(
-        &format!(
-            "SELECT k.n FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::text[])
-                 WITH ORDINALITY AS k(series, day, unit, notation, mic, n)
+        "SELECT k.n FROM unnest($1::bigint[], $2::timestamptz[], $3::timestamptz[], $4::text[], $5::text[],
+                                    $6::text[])
+                 WITH ORDINALITY AS k(series, from_at, to_at, unit, notation, mic, n)
               WHERE EXISTS (
                   SELECT 1 FROM serving_v2.trade_minute m
-                   WHERE m.series_id = k.series
-                     AND m.minute >= market.floor_micros(k.day) AND m.minute < market.floor_micros(k.day + {DAY_NS})
+                   WHERE m.series_id = k.series AND m.minute >= k.from_at AND m.minute < k.to_at
                      AND m.unit = k.unit AND m.notation IS NOT DISTINCT FROM k.notation::market.notation
-                     AND (k.mic IS NULL OR m.execution_mic = k.mic))"
-        ),
-        &[&series, &days, &units, &notations, &mics],
+                     AND (k.mic IS NULL OR m.execution_mic = k.mic))",
+        &[&series, &from, &to, &units, &notations, &mics],
     )?;
     let found: BTreeSet<i64> = found.iter().map(|row| row.try_get(0)).collect::<Result<_, _>>()?;
     Ok((1_i64..).take(probes.len()).map(|n| found.contains(&n)).collect())
