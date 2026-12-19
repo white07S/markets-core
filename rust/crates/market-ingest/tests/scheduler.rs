@@ -994,3 +994,71 @@ fn a_file_on_disk_whose_keep_failed_counts_against_the_limit() {
     let report = scheduler.run(|report| report.rounds < 3);
     assert_eq!(feed.fetches(), 1, "{report:?}");
 }
+
+/// Makes the feed's listing records unreadable until dropped.
+struct Unreadable(std::path::PathBuf);
+
+impl Unreadable {
+    fn records(root: &std::path::Path, feed: &Feed) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = root.join(".listed").join(feed.feed.id.as_str());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Self(folder)
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A listing record that cannot be read for a round (storage that hiccups at a restart) holds
+/// the file back until it can: committed with a later time, the first listing would be lost.
+#[test]
+fn a_listing_record_unreadable_for_a_while_holds_its_download_back() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let ledger = FakeLedger::new(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    *feed.failing.lock().unwrap() = 1;
+    let first = Stepped(Mutex::new(NOW));
+    Scheduler::new(&sources, &landing, &ledger, &first, Limits::default()).run(|_| false);
+    let mut unreadable = Some(Unreadable::records(root.path(), &feed));
+    let later = Stepped(Mutex::new(NOW + 3_600_000_000_000));
+    let report = Scheduler::new(&sources, &landing, &ledger, &later, Limits::default()).run(|report| {
+        unreadable = None;
+        report.rounds < 2
+    });
+    assert_eq!(report.committed, 1, "{report:?}");
+    assert_eq!(ledger.listed(), vec![Some(UtcNanos::from_nanos(NOW))]);
+}
+
+#[test]
+fn a_listing_record_unreadable_at_recovery_holds_the_kept_file_back() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let ledger = FakeLedger::new(Fault::Down);
+    run(&feed, &landing, &ledger, 1);
+    assert!(ledger.committed().is_empty());
+    // Restarted with the database back, the record unreadable for the first round.
+    ledger.set_fault(Fault::None);
+    let mut unreadable = Some(Unreadable::records(root.path(), &feed));
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let later = Stepped(Mutex::new(NOW + 3_600_000_000_000));
+    let report = Scheduler::new(&sources, &landing, &ledger, &later, Limits::default()).run(|report| {
+        unreadable = None;
+        report.rounds < 2
+    });
+    assert_eq!(report.committed, 1, "{report:?}");
+    assert_eq!(ledger.listed(), vec![Some(UtcNanos::from_nanos(NOW))]);
+}

@@ -258,12 +258,22 @@ struct Item {
     counted: u64,
 }
 
+/// When a kept file to queue again was first listed.
+#[derive(Clone, Copy)]
+enum Listed {
+    /// Known to this run (`None`: never recorded, the availability is estimated).
+    Known(Option<UtcNanos>),
+    /// To read from the landing area's listing record before the file is queued: a record
+    /// that cannot be read for now holds the file back, as one that cannot be read does.
+    FromRecord,
+}
+
 /// A kept file to queue again from the landing area.
 struct Again {
     source: usize,
     found: Found,
     received: Option<ReceivedAt>,
-    listed: Option<UtcNanos>,
+    listed: Listed,
     /// What it counts against `waiting_bytes` until it is done with.
     bytes: u64,
 }
@@ -469,18 +479,13 @@ where
             }
             for found in scan.found {
                 lock(queued).insert((index, found.date, found.name.clone()));
-                // Seen listed by an earlier run, if it recorded that; without a record the
-                // availability is estimated. A record that cannot be read is reported.
-                let listed = self.landing.listed(&source.feed, &found).unwrap_or_else(|error| {
-                    Self::fail(report, &source.feed, Some(&found.name), Stage::Recover, error);
-                    None
-                });
+                // Seen listed by an earlier run, if it recorded that.
                 let again = Again {
                     source: index,
                     bytes: kept_size(&found),
                     found,
                     received: None,
-                    listed,
+                    listed: Listed::FromRecord,
                 };
                 self.take_on(again.bytes);
                 if self.requeue(again, queue, report, retry) {
@@ -504,7 +509,7 @@ where
         let Some(source) = self.sources.get(again.source) else {
             return false;
         };
-        match self.read_back(&again, &source.feed) {
+        match self.read_back(&again, &source.feed, report) {
             Ok(item) => {
                 let length = size(&item.bytes);
                 if queue.push(item.source, item, length).is_ok() {
@@ -532,15 +537,35 @@ where
         false
     }
 
-    /// The queue item for a kept file, read back from the landing area.
-    fn read_back(&self, again: &Again, feed: &FeedId) -> Result<Item, (Stage, String)> {
+    /// The queue item for a kept file, read back from the landing area, with its listing
+    /// record. A damaged record is reported and the file taken as never seen listed (its
+    /// availability is estimated); one that cannot be read now is an error, tried again.
+    fn read_back(
+        &self,
+        again: &Again,
+        feed: &FeedId,
+        report: &Mutex<Report>,
+    ) -> Result<Item, (Stage, String)> {
         let found = &again.found;
+        let listed = match again.listed {
+            Listed::Known(listed) => listed,
+            Listed::FromRecord => match self.landing.listed(feed, found) {
+                Ok(listed) => listed,
+                Err(error @ LandingError::Damaged(_)) => {
+                    Self::fail(report, feed, Some(&found.name), Stage::Recover, error);
+                    None
+                }
+                Err(error) => return Err((Stage::Recover, error.to_string())),
+            },
+        };
         let (bytes, sha256) = Landing::read(found).map_err(|error| match error {
             LandingError::Mismatch(_) => (
                 Stage::Corrupt,
                 format!("{error}; refused, and left in place for review"),
             ),
-            LandingError::Unsafe(_) | LandingError::Io { .. } => (Stage::Land, error.to_string()),
+            LandingError::Unsafe(_) | LandingError::Damaged(_) | LandingError::Io { .. } => {
+                (Stage::Land, error.to_string())
+            }
         })?;
         // A recovered file was received when it was kept: its modification time. If the ledger
         // registered it before the crash, it keeps the time it was given then.
@@ -558,7 +583,7 @@ where
             date: found.date,
             path: found.path.clone(),
             received,
-            listed: again.listed,
+            listed,
             bytes,
             counted: again.bytes,
         })
@@ -609,12 +634,15 @@ where
                     Ok(Some(found)) => {
                         // Kept already (by another collector sharing the landing area, say), and
                         // listed in this response.
+                        let Some(first) = self.first_listed(&source.feed, &key, discovered_at, report) else {
+                            continue;
+                        };
                         let again_item = Again {
                             source: index,
                             bytes: kept_size(&found),
                             found,
                             received: None,
-                            listed: Some(self.first_listed(&source.feed, &key, discovered_at, report)),
+                            listed: Listed::Known(Some(first)),
                         };
                         // Taken on by this run from here: queued now, or retried each round.
                         lock(queued).insert(key);
@@ -622,8 +650,10 @@ where
                         self.requeue(again_item, queue, report, again);
                     }
                     Ok(None) => {
-                        let first = self.first_listed(&source.feed, &key, discovered_at, report);
-                        work.push((index, listing, first));
+                        // Not taken on while its record cannot be read: the next round asks again.
+                        if let Some(first) = self.first_listed(&source.feed, &key, discovered_at, report) {
+                            work.push((index, listing, first));
+                        }
                     }
                     Err(error) => Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error),
                 }
@@ -704,27 +734,33 @@ where
     }
 
     /// The time `key` was first seen listed: held by this run, else recorded in the landing
-    /// area by this or an earlier run, else `now`, recorded there. A record that cannot be read
-    /// or written is reported once, and this run keeps `now`.
+    /// area by this or an earlier run, else `now`, recorded there. `None` while the record
+    /// cannot be read: the file waits for a round that can, as its first listing would
+    /// otherwise be lost. A damaged record is reported, left in place, and this run takes `now`
+    /// (a later listing is still an upper bound on when it was listed).
     fn first_listed(
         &self,
         feed: &FeedId,
         key: &(usize, FileDate, FileName),
         now: UtcNanos,
         report: &Mutex<Report>,
-    ) -> UtcNanos {
+    ) -> Option<UtcNanos> {
         if let Some(listed) = lock(&self.first_listed).get(key) {
-            return *listed;
+            return Some(*listed);
         }
         let (_, date, name) = key;
-        let listed = self
-            .landing
-            .first_listed(feed, *date, name, now)
-            .unwrap_or_else(|error| {
+        let listed = match self.landing.first_listed(feed, *date, name, now) {
+            Ok(listed) => listed,
+            Err(error @ LandingError::Damaged(_)) => {
                 Self::fail(report, feed, Some(name), Stage::Discover, error);
                 now
-            });
-        *lock(&self.first_listed).entry(key.clone()).or_insert(listed)
+            }
+            Err(error) => {
+                Self::fail(report, feed, Some(name), Stage::Discover, error);
+                return None;
+            }
+        };
+        Some(*lock(&self.first_listed).entry(key.clone()).or_insert(listed))
     }
 
     /// Downloads, keeps and queues one file; true once it is queued.
@@ -769,7 +805,7 @@ where
                             source: index,
                             found,
                             received: None,
-                            listed: Some(listed),
+                            listed: Listed::Known(Some(listed)),
                             bytes,
                         });
                         true
@@ -836,7 +872,7 @@ where
                             expected: Some(item.key.sha256),
                         },
                         received: Some(item.received),
-                        listed: item.listed,
+                        listed: Listed::Known(item.listed),
                         bytes: item.counted,
                     });
                 }

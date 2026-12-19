@@ -398,12 +398,20 @@ fn a_damaged_listing_record_is_an_error_and_left_in_place() {
     let landing = Landing::new(root.path());
     let folder = root.path().join(".listed/lse-pre/2026-01-05");
     fs::create_dir_all(&folder).unwrap();
-    for damaged in ["", "-5\n", "soon\n", "12 34\n"] {
+    // `1797678000000000000\n` cut short is never a time: a record is whole only with its newline.
+    for damaged in [
+        "",
+        "-5\n",
+        "soon\n",
+        "12 34\n",
+        "1797678000",
+        "1797678000000000000",
+    ] {
         fs::write(folder.join(NAME), damaged).unwrap();
         let error = landing
             .first_listed(&feed(), date(), &name(), UtcNanos::from_nanos(1))
             .unwrap_err();
-        assert!(matches!(error, LandingError::Io { .. }), "{damaged:?}: {error}");
+        assert!(matches!(error, LandingError::Damaged(_)), "{damaged:?}: {error}");
         assert_eq!(fs::read_to_string(folder.join(NAME)).unwrap(), damaged);
     }
 }

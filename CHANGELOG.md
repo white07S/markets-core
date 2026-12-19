@@ -7,8 +7,9 @@ no stable API: a minor version may change any public item, and the entry says ho
 ## [Unreleased]
 
 - `markets-engine`: every wait on the database has a deadline. A connection attempt as a whole
-  (TCP, TLS and the login) ends after `connect_timeout` (default 10 s) per host, also against a
-  server that accepts and never answers; `tcp_user_timeout` (30 s) and `keepalives_idle` (30 s)
+  (TCP, TLS and the login) ends after `connect_timeout` (default 10 s), also against a server
+  that accepts and never answers; with several hosts, each is tried in turn with the whole
+  deadline; `tcp_user_timeout` (30 s) and `keepalives_idle` (30 s)
   default for the engine's connections; the server cancels a statement of the engine's
   sessions after 60 s (`statement_timeout`; not for `markets-engine migrate`). Options of
   `database.url` win over each default.
@@ -18,17 +19,21 @@ no stable API: a minor version may change any public item, and the entry says ho
 - `markets-engine` records when it first sees each file listed, in the landing area
   (`<originals>/.listed/<feed>/<date>/<name>`), so a file downloaded, or kept and committed,
   only after a restart keeps the time of its first listing as its observed availability,
-  instead of the restarted run's listing or an estimate.
+  instead of the restarted run's listing or an estimate. While a record cannot be read, its
+  file waits for a later round; a damaged record (not a whole time ended by its newline) is
+  reported, left in place and not trusted.
 - New option `database.ca_file`: a PEM file of the certificate authorities the database
   server's certificate must chain to, for a server whose certificate a private CA signed.
-  `markets-engine` trusts it instead of the Mozilla roots; the Python programs give it to
+  `markets-engine` trusts it instead of the Mozilla roots, and then requires TLS
+  (`sslmode=prefer` becomes `require`); the Python programs give it to
   libpq as `sslrootcert` with `sslmode=verify-full`. A CI job runs the engine over TLS against
   such a server.
 - The Python programs name an unknown feed in `collector.feeds` by its position (`item 2 is
   not a known feed`), as the engine does, instead of quoting it.
 - Breaking (Rust): `market_service::Database::new` takes the trusted certificates and the
   statement deadline, `Database::connect` returns a `market_service::ConnectError`, and
-  `market_service::Settings` has the field `database_ca`. `market_collector::local_path` is new.
+  `market_service::Settings` has the field `database_ca`. `market_collector::local_path` is new. `market_ingest::LandingError` has the variant
+  `Damaged`.
 
 ## [0.3.1] - 2026-12-19
 

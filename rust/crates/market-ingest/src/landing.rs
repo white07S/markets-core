@@ -25,9 +25,11 @@
 //!
 //! **Listing records.** The first time a collector sees a file listed in its feed's catalogue,
 //! it records that time at `<root>/.listed/<feed>/<date>/<name>` (nanoseconds since the Unix
-//! epoch, decimal, one line; [`Landing::first_listed`]). The first record written stays, so a
-//! file downloaded only after a restart, or kept and committed only after one, keeps the time
-//! it was first seen listed rather than a later run's.
+//! epoch, decimal, ended by a newline; [`Landing::first_listed`]). The first record written
+//! stays, so a file downloaded only after a restart, or kept and committed only after one, keeps
+//! the time it was first seen listed rather than a later run's. A record is written whole and
+//! then linked, so one that is not a whole time with its newline was damaged since: it is
+//! [`LandingError::Damaged`], left in place and never trusted.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -47,6 +49,9 @@ pub enum LandingError {
     /// A kept file's bytes do not match the digest its name or its record gives, or it is a
     /// symbolic link.
     Mismatch(PathBuf),
+    /// A listing record (`.listed/...`) holds no whole time: written only by a durable link
+    /// of a complete record, so it was damaged since. Left in place, and not trusted.
+    Damaged(PathBuf),
     /// The file system refused an operation.
     Io {
         /// The path operated on.
@@ -61,6 +66,7 @@ impl fmt::Display for LandingError {
         match self {
             Self::Unsafe(detail) => write!(f, "unsafe path: {detail}"),
             Self::Mismatch(path) => write!(f, "{}: existing file does not match its digest", path.display()),
+            Self::Damaged(path) => write!(f, "{}: damaged listing record, left in place", path.display()),
             Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
         }
     }
@@ -70,7 +76,7 @@ impl std::error::Error for LandingError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { error, .. } => Some(error),
-            Self::Unsafe(_) | Self::Mismatch(_) => None,
+            Self::Unsafe(_) | Self::Mismatch(_) | Self::Damaged(_) => None,
         }
     }
 }
@@ -568,22 +574,26 @@ fn recorded_at(record: &Path, file: &Path) -> Result<Option<Sha256>, LandingErro
 }
 
 /// The time the listing record at `record` holds; `None` without a record. One that is not a
-/// regular file holding a time is an error ([`io::ErrorKind::InvalidData`]), left in place.
+/// regular file holding one whole time, its digits and then its newline, is
+/// [`LandingError::Damaged`]: a record cut short (`1797678000` of `1797678000000000000\n`) would
+/// otherwise read as another time. One that cannot be read now is an I/O error, to try again.
 fn listed_at(record: &Path) -> Result<Option<UtcNanos>, LandingError> {
-    let damaged = || io_error(record)(io::Error::new(io::ErrorKind::InvalidData, "not a listing record"));
+    let damaged = || LandingError::Damaged(record.to_path_buf());
     match fs::symlink_metadata(record) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => return Err(damaged()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_error(record)(error)),
     }
-    let text = fs::read_to_string(record).map_err(io_error(record))?;
-    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let bytes = fs::read(record).map_err(io_error(record))?;
+    let line = bytes.strip_suffix(b"\n").ok_or_else(damaged)?;
     // Digits only: `parse` alone would take a sign.
-    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+    if line.is_empty() || !line.iter().all(u8::is_ascii_digit) {
         return Err(damaged());
     }
-    line.parse::<i64>()
+    std::str::from_utf8(line)
+        .map_err(|_| damaged())?
+        .parse::<i64>()
         .map(|nanos| Some(UtcNanos::from_nanos(nanos)))
         .map_err(|_| damaged())
 }
