@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 5 AND min(version) = 2 AND max(version) = 6 FROM ingestion.schema_version",
+        "SELECT count(*) = 6 AND min(version) = 2 AND max(version) = 7 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -338,9 +338,19 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
             refused(tx, "UPDATE ingestion.heads SET projected = NULL", denied)?;
             refused(tx, "DELETE FROM serving_v2.feed_day", denied)?;
         }
+        let record =
+            "INSERT INTO ingestion.releases (last_batch, first_batch, release_id) VALUES (1, 1, 'r1')";
         if role == "markets_publish" {
+            // B moves only to a release the store records (migration 7).
+            refused(
+                tx,
+                "UPDATE ingestion.heads SET verified = 1",
+                &SqlState::RAISE_EXCEPTION,
+            )?;
+            tx.batch_execute(record)?;
             tx.batch_execute("UPDATE ingestion.heads SET verified = 1")?;
         } else {
+            refused(tx, record, denied)?;
             refused(tx, "UPDATE ingestion.heads SET verified = 1", denied)?;
         }
         if role == "markets_evict" {

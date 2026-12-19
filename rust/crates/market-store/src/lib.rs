@@ -5,6 +5,7 @@ pub mod ledger;
 mod numeric;
 pub mod projector;
 pub mod recent;
+pub mod release;
 pub mod resolver;
 
 use std::fmt;
@@ -26,6 +27,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (4, include_str!("../migrations/004_projector.sql")),
     (5, include_str!("../migrations/005_schema_version_read.sql")),
     (6, include_str!("../migrations/006_query.sql")),
+    (7, include_str!("../migrations/007_releases.sql")),
 ];
 
 /// Why the store could not be brought to the supported schema.

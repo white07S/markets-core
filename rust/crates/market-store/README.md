@@ -205,6 +205,30 @@ review of a held version recorded before the review that releases it would let t
 of the file count. Migration 6 refuses to run on existing reviews that break this, so they can
 be corrected first.
 
+## Releases of the archive
+
+Migration 7 records the archive's releases for readers:
+
+- `ingestion.releases` holds each release's first and last batch and id.
+- `ingestion.release_files` holds each file's table, UTC day, object key, length and SHA-256,
+  plus, for a late-events file, the first and last distribution time of its quotes.
+
+`markets-archive` writes both (role `markets_publish`) in the transaction that moves B. Every
+role may read them. Two triggers keep them whole:
+
+- Releases follow one another from batch 1.
+- B moves only to a recorded release.
+
+`market_store::release` serves a reader of the archive (`market-archive`):
+
+- It reads the manifest up to B.
+- It locates trade reports in `market.trade_lifecycle`: by series and time, or by chain (feed
+  and transaction id). Each location gives the batch, whether the report is late, the UTC day
+  of its partition clock, the file version and the line. Eviction must keep this table.
+- It rebuilds archived rows (`TRADE_COLUMNS`, `QUOTE_COLUMNS`) into events with the same
+  decoding as the store's own rows (`projector::rows`, read through a `Columns` trait), adding
+  each file's availability and header and each series key.
+
 ## Tests
 
 From `rust/`, run `cargo test --locked -p market-store -- --nocapture` with

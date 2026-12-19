@@ -1,5 +1,6 @@
 //! Stored rows rebuilt into domain values through their validated constructors, and the series
-//! keys they need.
+//! keys they need. A row is read by position through [`Columns`]: a PostgreSQL row, or a row of
+//! the archive laid out the same way, so both are rebuilt by the same rules.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,7 @@ use market_core::{
 };
 use market_engine::bars::{Range, TradeBar, TradeBarKey};
 use market_engine::lifecycle::TradeStatus;
-use postgres::{Row, Transaction};
+use postgres::{GenericClient, Row};
 
 use super::ProjectError;
 
@@ -20,12 +21,57 @@ fn stored(what: &str) -> ProjectError {
     ProjectError::Stored(what.to_owned())
 }
 
-/// A text column, `None` when NULL.
-fn text(row: &Row, index: usize) -> Result<Option<String>, ProjectError> {
-    Ok(row.try_get::<_, Option<String>>(index)?)
+/// Stored columns read by position, each `None` when NULL.
+pub(crate) trait Columns {
+    /// A `bigint` column.
+    fn int(&self, index: usize) -> Result<Option<i64>, ProjectError>;
+    /// A text column.
+    fn text(&self, index: usize) -> Result<Option<String>, ProjectError>;
+    /// A `text[]` column.
+    fn texts(&self, index: usize) -> Result<Option<Vec<String>>, ProjectError>;
+    /// A `bytea` column.
+    fn bytes(&self, index: usize) -> Result<Option<Vec<u8>>, ProjectError>;
+    /// A `boolean` column.
+    fn boolean(&self, index: usize) -> Result<Option<bool>, ProjectError>;
 }
 
-fn decimal(row: &Row, index: usize) -> Result<Option<Decimal>, ProjectError> {
+impl Columns for Row {
+    fn int(&self, index: usize) -> Result<Option<i64>, ProjectError> {
+        Ok(self.try_get(index)?)
+    }
+
+    fn text(&self, index: usize) -> Result<Option<String>, ProjectError> {
+        Ok(self.try_get(index)?)
+    }
+
+    fn texts(&self, index: usize) -> Result<Option<Vec<String>>, ProjectError> {
+        Ok(self.try_get(index)?)
+    }
+
+    fn bytes(&self, index: usize) -> Result<Option<Vec<u8>>, ProjectError> {
+        Ok(self.try_get(index)?)
+    }
+
+    fn boolean(&self, index: usize) -> Result<Option<bool>, ProjectError> {
+        Ok(self.try_get(index)?)
+    }
+}
+
+/// A text column, `None` when NULL.
+fn text(row: &impl Columns, index: usize) -> Result<Option<String>, ProjectError> {
+    row.text(index)
+}
+
+/// A column that is never NULL.
+fn required<T>(value: Option<T>, what: &str) -> Result<T, ProjectError> {
+    value.ok_or_else(|| stored(what))
+}
+
+fn int(row: &impl Columns, index: usize, what: &str) -> Result<i64, ProjectError> {
+    required(row.int(index)?, what)
+}
+
+fn decimal(row: &impl Columns, index: usize) -> Result<Option<Decimal>, ProjectError> {
     text(row, index)?
         .map(|value| Decimal::parse(&value).map_err(|_| stored("numeric")))
         .transpose()
@@ -41,8 +87,8 @@ fn parsed<T, E>(
         .transpose()
 }
 
-fn nanos(row: &Row, index: usize) -> Result<Option<UtcNanos>, ProjectError> {
-    Ok(row.try_get::<_, Option<i64>>(index)?.map(UtcNanos::from_nanos))
+fn nanos(row: &impl Columns, index: usize) -> Result<Option<UtcNanos>, ProjectError> {
+    Ok(row.int(index)?.map(UtcNanos::from_nanos))
 }
 
 fn unit(text: &str) -> Result<PriceUnit, ProjectError> {
@@ -55,19 +101,19 @@ fn unit(text: &str) -> Result<PriceUnit, ProjectError> {
     }
 }
 
-fn notation(row: &Row, index: usize) -> Result<Option<Notation>, ProjectError> {
+fn notation(row: &impl Columns, index: usize) -> Result<Option<Notation>, ProjectError> {
     parsed(text(row, index)?, Notation::from_code, "notation")
 }
 
-fn source(row: &Row, file_version: usize, line: usize) -> Result<SourceRow, ProjectError> {
-    let line = u32::try_from(row.try_get::<_, i64>(line)?).map_err(|_| stored("line"))?;
+fn source(row: &impl Columns, file_version: usize, line: usize) -> Result<SourceRow, ProjectError> {
+    let line = u32::try_from(int(row, line, "line")?).map_err(|_| stored("line"))?;
     Ok(SourceRow {
-        file_version: FileVersionId::new(row.try_get(file_version)?)?,
+        file_version: FileVersionId::new(int(row, file_version, "file version")?)?,
         line: LineNumber::new(line).map_err(|_| stored("line"))?,
     })
 }
 
-fn sequence(row: &Row, index: usize) -> Result<Option<SourceSequence>, ProjectError> {
+fn sequence(row: &impl Columns, index: usize) -> Result<Option<SourceSequence>, ProjectError> {
     parsed(
         text(row, index)?,
         |v| v.parse::<u64>().map(SourceSequence::new),
@@ -75,7 +121,11 @@ fn sequence(row: &Row, index: usize) -> Result<Option<SourceSequence>, ProjectEr
     )
 }
 
-fn instrument(row: &Row, scheme: usize, code: usize) -> Result<Option<InstrumentCode>, ProjectError> {
+fn instrument(
+    row: &impl Columns,
+    scheme: usize,
+    code: usize,
+) -> Result<Option<InstrumentCode>, ProjectError> {
     match (text(row, scheme)?.as_deref(), text(row, code)?) {
         (None, None) => Ok(None),
         (Some(scheme), Some(code)) => {
@@ -100,14 +150,14 @@ impl SeriesKeys {
     /// Reads the keys of `ids` not read yet.
     pub(crate) fn load(
         &mut self,
-        tx: &mut Transaction<'_>,
+        client: &mut impl GenericClient,
         ids: impl IntoIterator<Item = i64>,
     ) -> Result<(), ProjectError> {
         let missing: Vec<i64> = ids.into_iter().filter(|id| !self.0.contains_key(id)).collect();
         if missing.is_empty() {
             return Ok(());
         }
-        let rows = tx.query(
+        let rows = client.query(
             "SELECT series_id, feed_id::text, source_venue::text, book_id::text, scheme::text,
                     instrument::text, mic::text, currency::text
                FROM ref.event_series WHERE series_id = ANY($1::bigint[])",
@@ -164,20 +214,20 @@ pub(crate) struct StoredTrade {
 /// The stored line digest of a trade row, or for a report stored before digests were kept, the
 /// one the parser takes of its raw line read with its file's header. `None` only when the header
 /// is not a layout the parser reads, and then the report repeats no line.
-fn line_digest(row: &Row) -> Result<Option<Sha256>, ProjectError> {
-    if let Some(bytes) = row.try_get::<_, Option<Vec<u8>>>(21)? {
+fn line_digest(row: &impl Columns) -> Result<Option<Sha256>, ProjectError> {
+    if let Some(bytes) = row.bytes(21)? {
         let bytes = <[u8; 32]>::try_from(bytes).map_err(|_| stored("line digest"))?;
         return Ok(Some(Sha256::from_bytes(bytes)));
     }
-    let raw: String = row.try_get(22)?;
-    let header: Vec<String> = row.try_get(26)?;
+    let raw = required(row.text(22)?, "raw line")?;
+    let header = required(row.texts(26)?, "file header")?;
     Ok(market_ingest::trade_line_digest(&header, &raw))
 }
 
 /// A trade row: [`TRADE`], then `late`, `available_ns`, the stored status (or NULL) and the
 /// file's header.
-pub(crate) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, ProjectError> {
-    let series: i64 = row.try_get(2)?;
+pub(crate) fn trade(row: &impl Columns, keys: &SeriesKeys) -> Result<StoredTrade, ProjectError> {
+    let series = int(row, 2, "series")?;
     let lifecycle = match text(row, 11)?.as_deref() {
         Some("new") => Lifecycle::New,
         Some("cancel") => Lifecycle::Cancel,
@@ -185,7 +235,7 @@ pub(crate) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, Project
         Some("supplement") => Lifecycle::Supplement,
         Some(_) | None => return Err(stored("lifecycle")),
     };
-    let flags: Vec<String> = row.try_get(13)?;
+    let flags = required(row.texts(13)?, "flags")?;
     let flags = flags
         .iter()
         .map(|flag| FlagCode::parse(flag).map_err(|_| stored("flag")))
@@ -236,9 +286,9 @@ pub(crate) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, Project
     Ok(StoredTrade {
         event,
         series: SeriesId::new(series)?,
-        received: row.try_get(3)?,
-        late: row.try_get(23)?,
-        available: UtcNanos::from_nanos(row.try_get(24)?),
+        received: int(row, 3, "receipt time")?,
+        late: required(row.boolean(23)?, "late")?,
+        available: UtcNanos::from_nanos(int(row, 24, "availability")?),
         status: parsed(
             text(row, 25)?,
             |code| TradeStatus::from_code(code).ok_or(()),
@@ -253,7 +303,7 @@ pub(crate) const QUOTE: &str = "t.file_version_id, t.line::bigint, t.series_id, 
     t.bid::text, t.bid_unit::text, t.bid_notation::text, t.bid_size::text,
     t.offer::text, t.offer_unit::text, t.offer_notation::text, t.offer_size::text";
 
-fn level(row: &Row, first: usize) -> Result<Option<BookLevel>, ProjectError> {
+fn level(row: &impl Columns, first: usize) -> Result<Option<BookLevel>, ProjectError> {
     let price = decimal(row, first)?;
     let unit_text = text(row, first.saturating_add(1))?;
     let notation = notation(row, first.saturating_add(2))?;
@@ -273,8 +323,8 @@ fn level(row: &Row, first: usize) -> Result<Option<BookLevel>, ProjectError> {
 }
 
 /// A quote row: [`QUOTE`].
-pub(crate) fn quote(row: &Row, keys: &SeriesKeys) -> Result<(SeriesId, QuoteEvent), ProjectError> {
-    let series: i64 = row.try_get(2)?;
+pub(crate) fn quote(row: &impl Columns, keys: &SeriesKeys) -> Result<(SeriesId, QuoteEvent), ProjectError> {
+    let series = int(row, 2, "series")?;
     let distributed = nanos(row, 6)?.ok_or_else(|| stored("distribution time"))?;
     let event = QuoteEvent::new(QuoteFields {
         source: source(row, 0, 1)?,
