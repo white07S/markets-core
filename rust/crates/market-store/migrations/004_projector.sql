@@ -10,9 +10,11 @@ ALTER TABLE market.late_events ADD COLUMN line_digest market.sha256;
 -- projection head Q. Its own record of every trade report's place in its chain:
 -- the status the lifecycle rule gave it, the batch that last changed it, and the
 -- times the effective view and the latest trade are found by. Reports without a
--- transaction id cannot be corrected and are effective without a rule.
+-- transaction id cannot be corrected and are effective without a rule. A report
+-- of a file version withdrawn by a reviewed replacement is 'replaced': it leaves
+-- its chain and every figure.
 CREATE TYPE market.trade_status AS ENUM
-    ('effective', 'superseded', 'cancelled', 'cancellation', 'orphan', 'unresolved');
+    ('effective', 'superseded', 'cancelled', 'cancellation', 'orphan', 'unresolved', 'replaced');
 CREATE TABLE market.trade_lifecycle (
     file_version_id bigint NOT NULL,
     line ingestion.line_number NOT NULL,
@@ -32,12 +34,14 @@ CREATE TABLE market.trade_lifecycle (
     PRIMARY KEY (file_version_id, line),
     FOREIGN KEY (batch_id, file_version_id) REFERENCES ingestion.batches (batch_id, file_version_id),
     FOREIGN KEY (series_id, feed_id) REFERENCES ref.event_series (series_id, feed_id),
-    CHECK ((transaction_id IS NULL AND rule_name IS NULL AND rule_version IS NULL AND status = 'effective')
+    CHECK ((transaction_id IS NULL AND rule_name IS NULL AND rule_version IS NULL
+            AND status IN ('effective', 'replaced'))
         OR (transaction_id IS NOT NULL AND rule_name = 'echo-tid-chain' AND rule_version = 1))
 );
 CREATE INDEX ON market.trade_lifecycle (feed_id, transaction_id) WHERE transaction_id IS NOT NULL;
 CREATE INDEX ON market.trade_lifecycle (series_id, bar_ns) WHERE status = 'effective';
-CREATE INDEX ON market.trade_lifecycle (series_id, at_ns) WHERE status = 'effective';
+CREATE INDEX ON market.trade_lifecycle (series_id, at_ns);
+CREATE INDEX ON market.trade_lifecycle (file_version_id) WHERE status <> 'replaced';
 
 -- The latest trade is a report as stored: without a price it keeps its unit and
 -- notation, and need not give a reason. Replace the two v2 checks it copied from
@@ -93,3 +97,21 @@ GRANT SELECT ON market.trade_lifecycle, serving_v2.series_minute
     TO markets_ingest, markets_read, markets_publish, markets_evict;
 GRANT INSERT, UPDATE ON market.trade_lifecycle TO markets_ingest;
 GRANT INSERT, UPDATE, DELETE ON serving_v2.series_minute TO markets_ingest;
+
+-- A reviewed replacement withdraws the version it replaces from the batch after
+-- the review, or from the replacement's own batch if that is later, so a replay
+-- withdraws it at the same batch. The review takes the ingestion head under a
+-- share lock on its row, so no batch can commit between reading and inserting.
+ALTER TABLE ingestion.replacements ADD COLUMN effective_batch bigint CHECK (effective_batch > 0);
+UPDATE ingestion.replacements SET effective_batch = 1;
+ALTER TABLE ingestion.replacements ALTER COLUMN effective_batch SET NOT NULL;
+CREATE FUNCTION ingestion.replacement_counts_from_next_batch() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+    SELECT coalesce(ingested, 0) + 1 INTO NEW.effective_batch FROM ingestion.heads FOR SHARE;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER replacement_counts_from_next_batch BEFORE INSERT ON ingestion.replacements
+    FOR EACH ROW EXECUTE FUNCTION ingestion.replacement_counts_from_next_batch();
+

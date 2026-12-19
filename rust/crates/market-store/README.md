@@ -129,10 +129,23 @@ resolves again every chain they touch (`echo-tid-chain` v1, see
 [market-engine](../market-engine/README.md#trade-lifecycles-echo-tid-chain-v1)),
 recomputes each minute whose effective trades or quotes changed from the events
 of batches up to the one projected, rewrites the day breakdowns of those
-minutes, adds the batch's counts per series and minute, and advances
+minutes, recounts each series and minute it touched as published, and advances
 `projected` only from the value it read and never past `ingested`. The tables
-at head Q are a function of batches 1..=Q, so replaying from empty gives the
-same rows.
+at head Q are a function of batches 1..=Q and the replacements that count by
+then, so replaying from empty gives the same rows.
+
+One version of a logical file counts at a time. A row inserted into
+`ingestion.replacements` (previous and replacement version of one feed and
+logical name) gets `effective_batch`, the batch after the ingestion head at
+the review. When the projector reaches the later of that batch and the
+replacement's own, the previous version is withdrawn: its reports become
+`replaced` in `market.trade_lifecycle` and leave their chains, and every bar,
+count and latest row it was in is recomputed without it.
+
+A cancellation is matched against its original on the whole line: each trade
+report keeps `line_digest`, the SHA-256 the parser takes of its line apart from
+the publication and distribution times and the `CANC` and `AMND` flags.
+Reports committed before migration 4 have none, so no cancellation matches them.
 
 Nothing is held in memory between batches. After a crash or an error, Q and
 the tables are as the last committed batch left them, and the next call
@@ -145,7 +158,7 @@ there, visible as I − Q.
 | `latest_trade` | The latest effective report per series by publication. |
 | `quote_minute` | Mid OHLC, close bid and offer, updates, Σ spread × ns and valid ns per series, minute, unit and notation. |
 | `trade_minute` | Effective reports by execution minute per series, unit, notation and venue: OHLC, quantity, priced quantity, Σ price × quantity, cash turnover, latest availability. |
-| `series_minute` | Quotes and reports as published per series and minute. |
+| `series_minute` | Quotes and reports as published per series and minute, without replaced versions. |
 | `feed_minute`, `feed_day` | Sums of `series_minute`, with distinct series. |
 | `venue_day`, `currency_day` | A day's `trade_minute` rows summed per venue or currency, unit and notation. |
 

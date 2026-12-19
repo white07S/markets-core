@@ -4,20 +4,28 @@
 //! ```text
 //! project_next ─ one transaction, one projector at a time (advisory lock)
 //!   ├─ Q + 1 ≤ I, else up to date
+//!   ├─ versions whose reviewed replacement counts from this batch: withdrawn
 //!   ├─ the batch's events, rebuilt into domain values
-//!   ├─ reports and quotes per series and minute (as published) → feed_minute, feed_day
-//!   ├─ trade chains (echo-tid-chain v1) of the batch's transaction ids → trade_lifecycle
+//!   ├─ trade chains (echo-tid-chain v1) of the batch's and the withdrawn transaction ids
+//!   │    → trade_lifecycle
 //!   ├─ every minute whose effective trades changed → trade_minute, latest_trade,
 //!   │    then its day → venue_day, currency_day
-//!   ├─ every minute with new quotes → quote_minute; latest_quote
+//!   ├─ every minute with new or withdrawn quotes → quote_minute; latest_quote
+//!   ├─ every series and minute counted in (as published) → series_minute, feed_minute, feed_day
 //!   └─ Q = Q + 1, conditional on the Q read
 //! ```
 //!
-//! **Determinism.** Each changed bar, latest row and breakdown is recomputed whole from the events
-//! of batches up to the one projected (never `batch_id > Q + 1`, even when the writer has
-//! committed more); counts as published are added once per batch; and chains are resolved in
-//! publication order over every report held. The serving tables at head Q are
-//! therefore a function of batches 1..=Q, and replaying from empty gives the same rows.
+//! **Determinism.** Each changed row is recomputed whole from the events of batches up to the one
+//! projected (never `batch_id > Q + 1`, even when the writer has committed more), and chains are
+//! resolved in publication order over every report held. The serving tables at head Q are
+//! therefore a function of batches 1..=Q and of the reviewed replacements that count by then,
+//! and replaying from empty gives the same rows.
+//!
+//! **Replacements.** One version of a logical file counts at a time. A row of
+//! `ingestion.replacements` takes effect at the later of the batch after its review (recorded as
+//! `effective_batch` when it is inserted) and the replacement's own batch: from then the replaced
+//! version's reports are `replaced` and its quotes and reports count nowhere. A review with no
+//! later batch waits for the next one.
 //!
 //! **Recovery.** Nothing is kept in memory between batches: the state is the tables, committed
 //! with Q in one transaction. A crash leaves Q at the last batch fully applied, and the next call
@@ -175,6 +183,31 @@ fn unchained() -> ProjectError {
 /// A (series, minute) whose bars must be recomputed.
 type MinuteKey = (SeriesId, UtcNanos);
 
+/// The file versions [`ingestion.replacements`] withdraws at a batch, and what they counted in.
+#[derive(Debug, Default)]
+struct Withdrawn {
+    /// The withdrawn versions.
+    versions: Vec<i64>,
+    /// Minutes of their reports and quotes as published.
+    counts: BTreeSet<MinuteKey>,
+    /// Minutes where one of their reports was effective.
+    trade_minutes: BTreeSet<MinuteKey>,
+    /// Minutes of their quotes.
+    quote_minutes: BTreeSet<MinuteKey>,
+    /// Transaction ids of their reports, whose chains resolve again without them.
+    transactions: BTreeSet<String>,
+}
+
+/// The file versions withdrawn by a reviewed replacement as of batch `$n` (`param`): a replacement
+/// counts from the later of the batch after its review and its own batch.
+fn replaced(param: &str) -> String {
+    format!(
+        "SELECT r.previous_id FROM ingestion.replacements r
+           JOIN ingestion.batches b ON b.file_version_id = r.replacement_id
+          WHERE greatest(r.effective_batch, b.batch_id) <= {param}"
+    )
+}
+
 fn plus(at: UtcNanos, span: i64) -> Result<i64, ProjectError> {
     at.nanos()
         .checked_add(span)
@@ -202,14 +235,13 @@ struct Projection<'a, 'c> {
     batch: BatchId,
     feed: String,
     received: i64,
-    available: i64,
     keys: SeriesKeys,
 }
 
 impl<'a, 'c> Projection<'a, 'c> {
     fn open(tx: &'a mut Transaction<'c>, batch: BatchId) -> Result<Self, ProjectError> {
         let row = tx.query_one(
-            "SELECT f.feed_id::text, f.received_ns, f.available_ns
+            "SELECT f.feed_id::text, f.received_ns
                FROM ingestion.batches b JOIN ingestion.file_versions f ON f.file_version_id = b.file_version_id
               WHERE b.batch_id = $1",
             &[&batch.get()],
@@ -219,7 +251,6 @@ impl<'a, 'c> Projection<'a, 'c> {
             batch,
             feed: row.try_get(0)?,
             received: row.try_get(1)?,
-            available: row.try_get(2)?,
             keys: SeriesKeys::default(),
         })
     }
@@ -241,16 +272,95 @@ impl<'a, 'c> Projection<'a, 'c> {
                 _ => return Err(ProjectError::Stored("stream".to_owned())),
             }
         }
-        self.published(&trades, &quotes)?;
-        let minutes = self.lifecycles(trades)?;
+        let withdrawn = self.withdraw()?;
+        let mut counts = withdrawn.counts;
+        counts.extend(
+            quotes
+                .iter()
+                .map(|(series, quote)| (*series, minute_of(quote.ordering_key().at))),
+        );
+        counts.extend(
+            trades
+                .iter()
+                .map(|trade| (trade.series, minute_of(trade.event.ordering_key().at))),
+        );
+        let mut minutes = self.lifecycles(trades, &withdrawn.transactions)?;
+        minutes.extend(withdrawn.trade_minutes);
         self.trade_minutes(&minutes)?;
         self.latest_trades(minutes.iter().map(|&(series, _)| series).collect())?;
         let days: BTreeSet<UtcNanos> = minutes.iter().map(|&(_, minute)| day_of(minute)).collect();
         for day in days {
             self.breakdowns(day)?;
         }
-        self.quotes(&quotes)?;
+        self.quotes(&quotes, withdrawn.quote_minutes, &withdrawn.versions)?;
+        self.counts(&counts)?;
         Ok(())
+    }
+
+    /// Withdraws the file versions whose reviewed replacement counts from this batch: their
+    /// reports leave their chains (status `replaced`), and what they counted in is returned to
+    /// be recomputed without them.
+    fn withdraw(&mut self) -> Result<Withdrawn, ProjectError> {
+        let mut withdrawn = Withdrawn::default();
+        let pending = self.tx.query(
+            "SELECT r.previous_id, p.batch_id, f.received_ns
+               FROM ingestion.replacements r
+               JOIN ingestion.batches b ON b.file_version_id = r.replacement_id
+               JOIN ingestion.batches p ON p.file_version_id = r.previous_id
+               JOIN ingestion.file_versions f ON f.file_version_id = r.previous_id
+              WHERE greatest(r.effective_batch, b.batch_id) = $1
+              ORDER BY r.previous_id",
+            &[&self.batch.get()],
+        )?;
+        for row in pending {
+            let (version, batch, received): (i64, i64, i64) =
+                (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
+            withdrawn.versions.push(version);
+            let reports = self.tx.query(
+                "WITH old AS (
+                     SELECT file_version_id, line, status FROM market.trade_lifecycle
+                      WHERE file_version_id = $2 AND status <> 'replaced' FOR UPDATE)
+                 UPDATE market.trade_lifecycle l SET status = 'replaced', changed_batch = $1
+                   FROM old WHERE l.file_version_id = old.file_version_id AND l.line = old.line
+                 RETURNING l.series_id, l.at_ns, l.bar_ns, l.transaction_id::text, old.status = 'effective'",
+                &[&self.batch.get(), &version],
+            )?;
+            for report in reports {
+                let series = SeriesId::new(report.try_get(0)?)?;
+                withdrawn
+                    .counts
+                    .insert((series, minute_of(UtcNanos::from_nanos(report.try_get(1)?))));
+                if report.try_get::<_, bool>(4)? {
+                    withdrawn
+                        .trade_minutes
+                        .insert((series, minute_of(UtcNanos::from_nanos(report.try_get(2)?))));
+                }
+                if let Some(id) = report.try_get::<_, Option<String>>(3)? {
+                    withdrawn.transactions.insert(id);
+                }
+            }
+            let quotes = self.tx.query(
+                "SELECT t.series_id, t.distributed_ns FROM market.quote_events t
+                   JOIN (SELECT min(first_ns) AS first, max(last_ns) AS last FROM ingestion.affected_ranges
+                          WHERE batch_id = $2 AND stream = 'quote') r ON true
+                  WHERE t.feed_id = $1::text AND t.batch_id = $2
+                    AND t.chunk_time BETWEEN market.floor_micros(r.first) AND market.floor_micros(r.last)
+                 UNION ALL
+                 SELECT t.series_id, t.distributed_ns FROM market.late_events t
+                  WHERE t.stream = 'quote' AND t.feed_id = $1::text AND t.batch_id = $2
+                    AND t.chunk_time = market.floor_micros($3)",
+                &[&self.feed, &batch, &received],
+            )?;
+            for quote in quotes {
+                let key = (
+                    SeriesId::new(quote.try_get(0)?)?,
+                    minute_of(UtcNanos::from_nanos(quote.try_get(1)?)),
+                );
+                withdrawn.counts.insert(key);
+                withdrawn.quote_minutes.insert(key);
+            }
+        }
+        Ok(withdrawn)
     }
 
     fn decode_trades(&mut self, rows: &[Row]) -> Result<Vec<StoredTrade>, ProjectError> {
@@ -332,57 +442,61 @@ impl<'a, 'c> Projection<'a, 'c> {
         self.decode_quotes(&rows)
     }
 
-    /// Counts as published per series and minute, then the feed's minutes and days they fall in.
-    fn published(
-        &mut self,
-        trades: &[StoredTrade],
-        quotes: &[(SeriesId, QuoteEvent)],
-    ) -> Result<(), ProjectError> {
-        let mut counts: BTreeMap<MinuteKey, (u64, u64)> = BTreeMap::new();
-        for (series, quote) in quotes {
-            let entry = counts
-                .entry((*series, minute_of(quote.ordering_key().at)))
-                .or_default();
-            entry.0 = entry.0.checked_add(1).ok_or(BarError::Count)?;
-        }
-        for trade in trades {
-            let entry = counts
-                .entry((trade.series, minute_of(trade.event.ordering_key().at)))
-                .or_default();
-            entry.1 = entry.1.checked_add(1).ok_or(BarError::Count)?;
-        }
-        if counts.is_empty() {
+    /// Counts as published per series and minute, recomputed from the events of batches up to this
+    /// one without withdrawn versions, then the feed's minutes and days they fall in.
+    fn counts(&mut self, keys: &BTreeSet<MinuteKey>) -> Result<(), ProjectError> {
+        if keys.is_empty() {
             return Ok(());
         }
-        let mut columns: (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) = Default::default();
-        for (&(series, minute), &(quotes, reports)) in &counts {
-            columns.0.push(series.get());
-            columns.1.push(minute.nanos());
-            columns.2.push(count(quotes)?);
-            columns.3.push(count(reports)?);
-        }
-        let (feed, batch, available) = (self.feed.clone(), self.batch.get(), self.available);
+        let series: Vec<i64> = keys.iter().map(|(series, _)| series.get()).collect();
+        let starts: Vec<i64> = keys.iter().map(|(_, minute)| minute.nanos()).collect();
+        let (feed, batch) = (self.feed.clone(), self.batch.get());
         self.tx.execute(
-            "INSERT INTO serving_v2.series_minute
-                 (series_id, feed_id, minute, batch_id, quotes, reports, last_available_ns)
-             SELECT r.series, $1::text, market.floor_micros(r.minute), $2, r.quotes, r.reports, $3
-               FROM unnest($4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
-                    AS r(series, minute, quotes, reports)
-             ON CONFLICT (series_id, minute) DO UPDATE SET
-                 batch_id = EXCLUDED.batch_id,
-                 quotes = series_minute.quotes + EXCLUDED.quotes,
-                 reports = series_minute.reports + EXCLUDED.reports,
-                 last_available_ns = greatest(series_minute.last_available_ns, EXCLUDED.last_available_ns)",
-            &[
-                &feed, &batch, &available, &columns.0, &columns.1, &columns.2, &columns.3,
-            ],
+            "DELETE FROM serving_v2.series_minute s
+              USING unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+              WHERE s.series_id = k.series AND s.minute = market.floor_micros(k.minute)",
+            &[&series, &starts],
         )?;
-        let minutes: Vec<i64> = counts
-            .keys()
-            .map(|(_, minute)| minute.nanos())
+        let replaced = replaced("$2");
+        self.tx.execute(
+            &format!(
+                "INSERT INTO serving_v2.series_minute
+                     (series_id, feed_id, minute, batch_id, quotes, reports, last_available_ns)
+                 SELECT k.series, $1::text, market.floor_micros(k.minute), $2, c.quotes, c.reports, c.available
+                   FROM unnest($3::bigint[], $4::bigint[]) AS k(series, minute)
+                  CROSS JOIN LATERAL (
+                      SELECT count(*) FILTER (WHERE e.quote) AS quotes,
+                             count(*) FILTER (WHERE NOT e.quote) AS reports,
+                             max(f.available_ns) AS available
+                        FROM (SELECT true AS quote, t.file_version_id FROM market.quote_events t
+                               WHERE t.series_id = k.series AND t.batch_id <= $2
+                                 AND t.chunk_time >= market.floor_micros(k.minute)
+                                 AND t.chunk_time < market.floor_micros(k.minute + {MINUTE_NS})
+                              UNION ALL
+                              SELECT true, t.file_version_id FROM market.late_events t
+                               WHERE t.stream = 'quote' AND t.series_id = k.series AND t.batch_id <= $2
+                                 AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
+                              UNION ALL
+                              SELECT false, l.file_version_id FROM market.trade_lifecycle l
+                               WHERE l.series_id = k.series AND l.status <> 'replaced'
+                                 AND l.at_ns >= k.minute AND l.at_ns < k.minute + {MINUTE_NS}) e
+                        JOIN ingestion.file_versions f ON f.file_version_id = e.file_version_id
+                       WHERE e.file_version_id NOT IN ({replaced})) c
+                  WHERE c.quotes + c.reports > 0"
+            ),
+            &[&feed, &batch, &series, &starts],
+        )?;
+        let minutes: Vec<i64> = starts
+            .iter()
+            .copied()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        self.tx.execute(
+            "DELETE FROM serving_v2.feed_minute
+              WHERE feed_id = $1::text AND minute IN (SELECT market.floor_micros(m) FROM unnest($2::bigint[]) AS m)",
+            &[&feed, &minutes],
+        )?;
         self.tx.execute(
             "INSERT INTO serving_v2.feed_minute
                  (feed_id, batch_id, last_available_ns, pending, quotes, reports, series_count, minute)
@@ -390,39 +504,47 @@ impl<'a, 'c> Projection<'a, 'c> {
                FROM serving_v2.series_minute s
               WHERE s.feed_id = $1::text
                 AND s.minute IN (SELECT market.floor_micros(m) FROM unnest($3::bigint[]) AS m)
-              GROUP BY s.minute
-             ON CONFLICT (feed_id, minute) DO UPDATE SET
-                 batch_id = EXCLUDED.batch_id, last_available_ns = EXCLUDED.last_available_ns,
-                 quotes = EXCLUDED.quotes, reports = EXCLUDED.reports, series_count = EXCLUDED.series_count",
+              GROUP BY s.minute",
             &[&feed, &batch, &minutes],
         )?;
-        let days: BTreeSet<UtcNanos> = counts.keys().map(|&(_, minute)| day_of(minute)).collect();
+        let days: BTreeSet<UtcNanos> = keys.iter().map(|&(_, minute)| day_of(minute)).collect();
         for day in days {
             let end = plus(day, DAY_NS)?;
+            let day_sql = "(market.floor_micros($3) AT TIME ZONE 'UTC')::date";
             self.tx.execute(
-                "INSERT INTO serving_v2.feed_day
-                     (feed_id, batch_id, last_available_ns, pending, quotes, reports, series_count, day)
-                 SELECT $1::text, $2, max(s.last_available_ns), false, sum(s.quotes), sum(s.reports),
-                        count(DISTINCT s.series_id), (market.floor_micros($3) AT TIME ZONE 'UTC')::date
-                   FROM serving_v2.series_minute s
-                  WHERE s.feed_id = $1::text
-                    AND s.minute >= market.floor_micros($3) AND s.minute < market.floor_micros($4)
-                 ON CONFLICT (feed_id, day) DO UPDATE SET
-                     batch_id = EXCLUDED.batch_id, last_available_ns = EXCLUDED.last_available_ns,
-                     quotes = EXCLUDED.quotes, reports = EXCLUDED.reports, series_count = EXCLUDED.series_count",
+                "DELETE FROM serving_v2.feed_day
+                  WHERE feed_id = $1::text AND day = (market.floor_micros($2) AT TIME ZONE 'UTC')::date",
+                &[&feed, &day.nanos()],
+            )?;
+            self.tx.execute(
+                &format!(
+                    "INSERT INTO serving_v2.feed_day
+                         (feed_id, batch_id, last_available_ns, pending, quotes, reports, series_count, day)
+                     SELECT $1::text, $2, max(s.last_available_ns), false, sum(s.quotes), sum(s.reports),
+                            count(DISTINCT s.series_id), {day_sql}
+                       FROM serving_v2.series_minute s
+                      WHERE s.feed_id = $1::text
+                        AND s.minute >= market.floor_micros($3) AND s.minute < market.floor_micros($4)
+                     HAVING count(*) > 0"
+                ),
                 &[&feed, &batch, &day.nanos(), &end],
             )?;
         }
         Ok(())
     }
 
-    /// Records the batch's reports in their chains, resolves every chain they touch again, and
-    /// returns the minutes whose effective trades changed.
-    fn lifecycles(&mut self, trades: Vec<StoredTrade>) -> Result<BTreeSet<MinuteKey>, ProjectError> {
+    /// Records the batch's reports in their chains, resolves every chain they or the withdrawn
+    /// reports touch again, and returns the minutes whose effective trades changed.
+    fn lifecycles(
+        &mut self,
+        trades: Vec<StoredTrade>,
+        withdrawn: &BTreeSet<String>,
+    ) -> Result<BTreeSet<MinuteKey>, ProjectError> {
         let ids: Vec<String> = trades
             .iter()
             .filter_map(|trade| trade.event.fields().transaction_id.as_ref())
             .map(|id| id.as_str().to_owned())
+            .chain(withdrawn.iter().cloned())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -431,7 +553,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         } else {
             let feed = self.feed.clone();
             self.projected_trades(
-                "l.feed_id = $1::text AND l.transaction_id = ANY($2::text[])",
+                "l.feed_id = $1::text AND l.transaction_id = ANY($2::text[]) AND l.status <> 'replaced'",
                 &[&feed, &ids],
             )?
         };
@@ -783,9 +905,22 @@ impl<'a, 'c> Projection<'a, 'c> {
     }
 
     /// The latest quote of each series, and every minute the batch's quotes fall in.
-    fn quotes(&mut self, quotes: &[(SeriesId, QuoteEvent)]) -> Result<(), ProjectError> {
+    fn quotes(
+        &mut self,
+        quotes: &[(SeriesId, QuoteEvent)],
+        mut minutes: BTreeSet<MinuteKey>,
+        withdrawn: &[i64],
+    ) -> Result<(), ProjectError> {
+        if !withdrawn.is_empty() {
+            let stale = self.tx.query(
+                "SELECT series_id FROM serving_v2.latest_quote WHERE file_version_id = ANY($1::bigint[])",
+                &[&withdrawn],
+            )?;
+            for row in stale {
+                self.refresh_latest_quote(SeriesId::new(row.try_get(0)?)?)?;
+            }
+        }
         let mut latest: BTreeMap<SeriesId, &QuoteEvent> = BTreeMap::new();
-        let mut minutes: BTreeSet<MinuteKey> = BTreeSet::new();
         for (series, quote) in quotes {
             minutes.insert((*series, minute_of(quote.ordering_key().at)));
             match latest.get(series) {
@@ -800,14 +935,17 @@ impl<'a, 'c> Projection<'a, 'c> {
         }
         for (series, minute) in minutes {
             let end = plus(minute, MINUTE_NS)?;
+            let replaced = replaced("$2");
             let sql = format!(
                 "SELECT {QUOTE} FROM market.quote_events t
                   WHERE t.series_id = $1 AND t.batch_id <= $2
                     AND t.chunk_time >= market.floor_micros($3) AND t.chunk_time < market.floor_micros($4)
+                    AND t.file_version_id NOT IN ({replaced})
                  UNION ALL
                  SELECT {QUOTE} FROM market.late_events t
                   WHERE t.stream = 'quote' AND t.series_id = $1 AND t.batch_id <= $2
-                    AND t.distributed_ns >= $3 AND t.distributed_ns < $4"
+                    AND t.distributed_ns >= $3 AND t.distributed_ns < $4
+                    AND t.file_version_id NOT IN ({replaced})"
             );
             let rows = self
                 .tx
@@ -894,44 +1032,86 @@ impl<'a, 'c> Projection<'a, 'c> {
             );
         }
         for (series, quote) in latest {
-            let key = quote.ordering_key();
-            if held.get(&series.get()).is_some_and(|stored| *stored >= key) {
+            if held
+                .get(&series.get())
+                .is_some_and(|stored| *stored >= quote.ordering_key())
+            {
                 continue;
             }
-            let fields = quote.fields();
-            let (bid, offer) = (side(fields.bid.as_ref()), side(fields.offer.as_ref()));
-            self.tx.execute(
-                "INSERT INTO serving_v2.latest_quote (series_id, batch_id, file_version_id, line, distributed_ns,
-                     status, source_sequence, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
-                     offer_notation, offer_size)
-                 VALUES ($1, $2, $3, $4::bigint, $5, $6, $7::numeric, $8::numeric, $9::text, $10::text::market.notation,
-                     $11::numeric, $12::numeric, $13::text, $14::text::market.notation, $15::numeric)
-                 ON CONFLICT (series_id) DO UPDATE SET
-                     (batch_id, file_version_id, line, distributed_ns, status, source_sequence, bid, bid_unit,
-                      bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size) =
-                     (EXCLUDED.batch_id, EXCLUDED.file_version_id, EXCLUDED.line, EXCLUDED.distributed_ns,
-                      EXCLUDED.status, EXCLUDED.source_sequence, EXCLUDED.bid, EXCLUDED.bid_unit,
-                      EXCLUDED.bid_notation, EXCLUDED.bid_size, EXCLUDED.offer, EXCLUDED.offer_unit,
-                      EXCLUDED.offer_notation, EXCLUDED.offer_size)",
-                &[
-                    &series.get(),
-                    &self.batch.get(),
-                    &key.source.file_version.get(),
-                    &i64::from(key.source.line.get()),
-                    &key.at.nanos(),
-                    &QuoteStatus::of(quote)?.code(),
-                    &sequence(&key)?,
-                    &bid.0,
-                    &bid.1,
-                    &bid.2,
-                    &bid.3,
-                    &offer.0,
-                    &offer.1,
-                    &offer.2,
-                    &offer.3,
-                ],
-            )?;
+            self.write_latest_quote(*series, quote)?;
         }
+        Ok(())
+    }
+
+    /// The latest quote of `series` found again among the events of batches up to this one,
+    /// without withdrawn versions, after its latest quote was withdrawn.
+    fn refresh_latest_quote(&mut self, series: SeriesId) -> Result<(), ProjectError> {
+        let columns = "file_version_id, line, series_id, source_sequence, scheme, instrument, distributed_ns,
+                       bid, bid_unit, bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size";
+        let replaced = replaced("$2");
+        let rows = self.tx.query(
+            &format!(
+                "SELECT {QUOTE} FROM (
+                     SELECT {columns} FROM market.quote_events
+                      WHERE series_id = $1 AND batch_id <= $2 AND file_version_id NOT IN ({replaced})
+                     UNION ALL
+                     SELECT {columns} FROM market.late_events
+                      WHERE stream = 'quote' AND series_id = $1 AND batch_id <= $2
+                        AND file_version_id NOT IN ({replaced})) t
+                 ORDER BY t.distributed_ns DESC, t.source_sequence DESC NULLS LAST, t.file_version_id DESC,
+                          t.line DESC
+                 LIMIT 1"
+            ),
+            &[&series.get(), &self.batch.get()],
+        )?;
+        let found = self.decode_quotes(&rows)?;
+        match found.first() {
+            Some((_, quote)) => self.write_latest_quote(series, quote),
+            None => {
+                self.tx.execute(
+                    "DELETE FROM serving_v2.latest_quote WHERE series_id = $1",
+                    &[&series.get()],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    fn write_latest_quote(&mut self, series: SeriesId, quote: &QuoteEvent) -> Result<(), ProjectError> {
+        let key = quote.ordering_key();
+        let fields = quote.fields();
+        let (bid, offer) = (side(fields.bid.as_ref()), side(fields.offer.as_ref()));
+        self.tx.execute(
+            "INSERT INTO serving_v2.latest_quote (series_id, batch_id, file_version_id, line, distributed_ns,
+                 status, source_sequence, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
+                 offer_notation, offer_size)
+             VALUES ($1, $2, $3, $4::bigint, $5, $6, $7::numeric, $8::numeric, $9::text, $10::text::market.notation,
+                 $11::numeric, $12::numeric, $13::text, $14::text::market.notation, $15::numeric)
+             ON CONFLICT (series_id) DO UPDATE SET
+                 (batch_id, file_version_id, line, distributed_ns, status, source_sequence, bid, bid_unit,
+                  bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size) =
+                 (EXCLUDED.batch_id, EXCLUDED.file_version_id, EXCLUDED.line, EXCLUDED.distributed_ns,
+                  EXCLUDED.status, EXCLUDED.source_sequence, EXCLUDED.bid, EXCLUDED.bid_unit,
+                  EXCLUDED.bid_notation, EXCLUDED.bid_size, EXCLUDED.offer, EXCLUDED.offer_unit,
+                  EXCLUDED.offer_notation, EXCLUDED.offer_size)",
+            &[
+                &series.get(),
+                &self.batch.get(),
+                &key.source.file_version.get(),
+                &i64::from(key.source.line.get()),
+                &key.at.nanos(),
+                &QuoteStatus::of(quote)?.code(),
+                &sequence(&key)?,
+                &bid.0,
+                &bid.1,
+                &bid.2,
+                &bid.3,
+                &offer.0,
+                &offer.1,
+                &offer.2,
+                &offer.3,
+            ],
+        )?;
         Ok(())
     }
 }
