@@ -3,7 +3,11 @@ for DuckDB's reads (HEAD, ranged GET). Like a store that keeps no additional che
 returns no x-amz-checksum-sha256: the ETag is the MD5 of a single PUT's bytes.
 
 Path-style requests only (`/<bucket>/<key>`); signatures are not checked. Tests can make the
-next requests fail, and act after a PUT.
+next requests fail, and act after a PUT or a HEAD.
+
+Object Lock: PutObjectRetention (`PUT ?retention`) is taken when the bucket has Object Lock
+enabled (`Store.object_lock`), never shortening a retention; HEAD and GET state it, and
+`Store.delete` refuses an object under retention, as a store does.
 """
 
 import hashlib
@@ -12,9 +16,11 @@ import time
 from base64 import b64decode
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
+from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 
@@ -24,6 +30,9 @@ class Object:
     metadata: dict[str, str]
     etag: str = ""
     modified: float = 0.0
+    # Object Lock: the mode and the end of the retention, as the PUT ?retention gave them.
+    lock_mode: str | None = None
+    retain_until: datetime | None = None
 
     def __post_init__(self):
         self.etag = self.etag or hashlib.md5(self.body).hexdigest()
@@ -42,14 +51,26 @@ class Store:
     objects: dict[str, Object] = field(default_factory=dict)
     failures: list[Failure] = field(default_factory=list)
     requests: list[tuple[str, str]] = field(default_factory=list)
-    # Called with the key after every PUT the store accepts.
+    # Called with the key after every PUT the store accepts, and after every HEAD answered.
     after_put: Callable[[str], None] | None = None
+    after_head: Callable[[str], None] | None = None
+    # Whether the bucket was created with Object Lock enabled.
+    object_lock: bool = True
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def fail(self, method: str, key_part: str, times: int, status: int = 503) -> None:
         """The next `times` requests of `method` on a key containing `key_part` get `status`."""
         with self.lock:
             self.failures.append(Failure(method, key_part, times, status))
+
+    def delete(self, key: str) -> bool:
+        """Delete an object, as DeleteObject would: refused (False) while it is retained."""
+        with self.lock:
+            obj = self.objects.get(key)
+            if obj is not None and obj.retain_until is not None and obj.retain_until > datetime.now(UTC):
+                return False
+            self.objects.pop(key, None)
+            return True
 
     def _failure(self, method: str, key: str) -> int | None:
         with self.lock:
@@ -107,6 +128,9 @@ def handler_for(store: Store, bucket: str):
             if md5 and b64decode(md5) != hashlib.md5(body).digest():
                 _error(self, 400, "BadDigest")
                 return
+            if "retention" in parse_qs(urlsplit(self.path).query, keep_blank_values=True):
+                self._retain(key, body)
+                return
             metadata = {
                 name[len("x-amz-meta-") :]: value
                 for name, value in self.headers.items()
@@ -121,6 +145,27 @@ def handler_for(store: Store, bucket: str):
                 store.after_put(key)
             self.send_response(200)
             self.send_header("ETag", f'"{store.objects[key].etag}"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _retain(self, key: str, body: bytes) -> None:
+            if not store.object_lock:
+                _error(self, 400, "InvalidRequest")
+                return
+            tree = ElementTree.fromstring(body)
+            ns = tree.tag[: tree.tag.index("}") + 1] if tree.tag.startswith("{") else ""
+            mode = tree.findtext(f"{ns}Mode")
+            until = datetime.fromisoformat(tree.findtext(f"{ns}RetainUntilDate"))
+            with store.lock:
+                obj = store.objects.get(key)
+                if obj is None:
+                    _error(self, 404, "NoSuchKey")
+                    return
+                if obj.retain_until is not None and until < obj.retain_until:
+                    _error(self, 403, "AccessDenied")
+                    return
+                obj.lock_mode, obj.retain_until = mode, until
+            self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -141,6 +186,10 @@ def handler_for(store: Store, bucket: str):
             self.send_header("Accept-Ranges", "bytes")
             for name, value in obj.metadata.items():
                 self.send_header(f"x-amz-meta-{name}", value)
+            if obj.retain_until is not None:
+                self.send_header("x-amz-object-lock-mode", obj.lock_mode)
+                until = obj.retain_until.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                self.send_header("x-amz-object-lock-retain-until-date", until)
 
         def do_HEAD(self):
             found = self._object()
@@ -150,6 +199,8 @@ def handler_for(store: Store, bucket: str):
             self.send_response(200)
             self._headers(obj, len(obj.body))
             self.end_headers()
+            if store.after_head:
+                store.after_head(found[0])
 
         def _list(self) -> None:
             """ListObjectsV2 under a prefix, in one page."""

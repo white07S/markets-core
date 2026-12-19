@@ -1113,16 +1113,48 @@ fn archive_unavailable() {
     });
 }
 
-/// One object of [`MemoryS3`]: its bytes and its `x-amz-meta-*` headers.
+/// One object of [`MemoryS3`]: its bytes, its `x-amz-meta-*` headers and its Object Lock
+/// retention (mode and end, as the PUT `?retention` gave them).
 struct Stored {
     body: Vec<u8>,
     metadata: Vec<(String, String)>,
+    retention: Option<(String, String)>,
+}
+
+/// The mode and the end of an Object Lock retention, from a PutObjectRetention body.
+fn retention(body: &[u8]) -> (String, String) {
+    let mut reader = quick_xml::Reader::from_reader(body);
+    let (mut inside, mut mode, mut until) = (None, String::new(), String::new());
+    let mut buf = Vec::new();
+    loop {
+        let event = reader.read_event_into(&mut buf).unwrap();
+        if let quick_xml::events::Event::Start(start) = &event {
+            inside = Some(String::from_utf8(start.local_name().as_ref().to_vec()).unwrap());
+        } else if let quick_xml::events::Event::Text(text) = &event {
+            let text = std::str::from_utf8(text).unwrap().to_owned();
+            match inside.as_deref() {
+                Some("Mode") => mode = text,
+                Some("RetainUntilDate") => until = text,
+                Some(_) | None => {}
+            }
+        } else if let quick_xml::events::Event::End(_) = &event {
+            inside = None;
+        } else if let quick_xml::events::Event::Eof = &event {
+            break;
+        }
+        buf.clear();
+    }
+    assert!(
+        !mode.is_empty() && !until.is_empty(),
+        "a retention with a mode and an end"
+    );
+    (mode, until)
 }
 
 /// An S3-compatible bucket held in memory on the loopback interface, for `markets-archive`,
 /// `markets-evict` (botocore and DuckDB) and `market_archive::S3`: PUT (with `If-None-Match`),
-/// HEAD, GET with or without a range, and ListObjectsV2 under a prefix, path style, signatures
-/// not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
+/// HEAD, GET with or without a range, ListObjectsV2 under a prefix, and PutObjectRetention
+/// (Object Lock, stated on HEAD and GET), path style, signatures not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
 /// the MD5 of the bytes (as `python/tests/fake_s3.py`).
 struct MemoryS3 {
     port: u16,
@@ -1235,6 +1267,16 @@ impl MemoryS3 {
                 }
                 let mut body = Vec::new();
                 io::Read::read_to_end(request.as_reader(), &mut body).unwrap();
+                if url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == "retention") {
+                    let found = objects
+                        .lock()
+                        .unwrap()
+                        .get_mut(&key)
+                        .map(|stored| stored.retention = Some(retention(&body)))
+                        .is_some();
+                    let status = if found { 200 } else { 404 };
+                    return Self::reply(request, status, Vec::new(), Vec::new());
+                }
                 let metadata = request
                     .headers()
                     .iter()
@@ -1257,7 +1299,14 @@ impl MemoryS3 {
                             Vec::new(),
                         );
                     }
-                    objects.insert(key, Stored { body, metadata });
+                    objects.insert(
+                        key,
+                        Stored {
+                            body,
+                            metadata,
+                            retention: None,
+                        },
+                    );
                 }
                 Self::reply(request, 200, Vec::new(), vec![Self::header("ETag", &etag)]);
             }
@@ -1286,6 +1335,10 @@ impl MemoryS3 {
                             .iter()
                             .map(|(name, value)| Self::header(&format!("x-amz-meta-{name}"), value)),
                     );
+                    if let Some((mode, until)) = &stored.retention {
+                        headers.push(Self::header("x-amz-object-lock-mode", mode));
+                        headers.push(Self::header("x-amz-object-lock-retain-until-date", until));
+                    }
                     match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
                         Some(range) if method == tiny_http::Method::Get => {
                             let (start, end) = range.split_once('-').unwrap();
@@ -1343,7 +1396,7 @@ fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Op
              access_key_id_env = \"DRILL_S3_KEY_ID\"\nsecret_access_key_env = \"DRILL_S3_SECRET\"\n\
              [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\n\
              [evict]\nurl = \"{url}&options=-c%20role%3Dmarkets_evict\"\n{password_env}\
-             keep_days = 1\nlock_timeout_seconds = 120\n",
+             keep_days = 1\nretain_days = 30\nlock_timeout_seconds = 120\n",
             MemoryS3::BUCKET,
             s3.endpoint(),
             work.join("archive-work").display()
@@ -1447,12 +1500,14 @@ fn eviction_interrupted() {
         eprintln!("{}: {status}\n{said}", log.display());
         (status, said)
     };
+    // Only recording the eviction waits for ingestion.evictions: the day's chunks are dropped by
+    // then, in the eviction's transaction.
     let evictor_waiting = |admin: &mut Client| -> bool {
         admin
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity
-                  WHERE datname = $1 AND application_name = 'markets-evict' AND wait_event_type = 'Lock'
-                    AND query LIKE '%evict_day%'",
+                "SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted
+                  WHERE a.datname = $1 AND a.application_name = 'markets-evict'
+                    AND l.relation = 'ingestion.evictions'::regclass",
                 &[&SCRATCH],
             )
             .unwrap()

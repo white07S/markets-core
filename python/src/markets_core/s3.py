@@ -103,6 +103,18 @@ class Bucket:
             for obj in page.get("Contents", [])
         }
 
+    def retention(self, key: str) -> tuple[str | None, datetime | None]:
+        """The object's S3 Object Lock mode and the instant its retention ends, if any."""
+        head = self.client.head_object(Bucket=self.name, Key=key)
+        return head.get("ObjectLockMode"), head.get("ObjectLockRetainUntilDate")
+
+    def retain(self, key: str, mode: str, until: datetime) -> None:
+        """Put the object under Object Lock retention until `until` (the bucket must have Object
+        Lock enabled; a store refuses to shorten a retention)."""
+        self.client.put_object_retention(
+            Bucket=self.name, Key=key, Retention={"Mode": mode.upper(), "RetainUntilDate": until}
+        )
+
     def download(self, key: str, path: Path) -> None:
         """Write the object's bytes to `path`, a chunk at a time."""
         body = self.client.get_object(Bucket=self.name, Key=key)["Body"]

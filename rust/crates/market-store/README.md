@@ -55,15 +55,20 @@ cluster-wide role names and refuses pre-existing roles with those names.
 | `markets_read` | None |
 | `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads |
 | `markets_publish` | Advance the verified head |
-| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through)` (migration 8) |
+| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through, files)` (migration 8) |
 
 ## Evict a day
 
 Migration 8 lets the eviction role drop event chunks only through
-`market.evict_day(target_day, through)`, a function that runs as the owner (the
-role's earlier `market.drop_chunks` grant is revoked). `target_day` is a UTC day
-as days since 1970-01-01, `through` the release head B the caller verified
-against. In the caller's transaction it:
+`market.evict_day(target_day, through, files)`, a function that runs as the
+owner (the role's earlier `market.drop_chunks` grant is revoked). `target_day`
+is a UTC day as days since 1970-01-01, `through` the release head B the caller
+verified against, and `files` a JSON array of what the caller attests of each
+release file of the day: `{"object_key", "sha256", "retained_until_ns"}`, the
+last being when the object store's retention (S3 Object Lock) ends. It runs only
+in a READ COMMITTED transaction (in REPEATABLE READ the snapshot could predate
+the lock, and miss a row committed while it waited). In the caller's transaction
+it:
 
 1. takes `ingestion.heads` in ACCESS EXCLUSIVE mode (`market.lock_for_eviction()`,
    which the caller may call first to hold the lock while it checks more);
@@ -71,11 +76,13 @@ against. In the caller's transaction it:
    release ending at B is recorded, no row of the day in `market.quote_events`,
    `market.trade_reports` or `market.late_events` is in a batch after B, and,
    for each table, each release's rows of the day are as many as the
-   `ingestion.release_files` row of that release, table and day records;
+   `ingestion.release_files` row of that release, table and day records, and
+   every such file is attested with its recorded SHA-256 and a retention ending
+   an hour from now at least;
 3. drops the day's chunks of the three tables, checks that no row of the day is
    left (a chunk not aligned to the day is refused), and records the day, B and
-   the rows dropped per table in `ingestion.evictions`. It returns the rows
-   dropped per table.
+   the rows dropped per table and the attestation in `ingestion.evictions`. It
+   returns the rows dropped per table.
 
 It does not compare the rows with the archive's objects: that is the caller's
 part (`markets-evict` verifies every file again just before). The trade
@@ -198,8 +205,10 @@ projects the batch after Q. A batch that keeps failing stops the projection
 there, visible as I − Q.
 
 A batch that would recompute anything of an evicted day (a minute of it, a
-chain with a report whose row is gone, the quotes of a withdrawn or released
-version there, a latest quote found again among older events) is refused with
+minute with late quotes received on an evicted day by the distribution times
+their release recorded, a chain with a report whose row is gone, the quotes of a
+withdrawn or released version there, a latest quote found again among older
+events) is refused with
 `ProjectError::Evicted(day)`: its rows are not in the store to recompute from,
 and rebuilding them from the archive is not implemented. Q stays before it.
 

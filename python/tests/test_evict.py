@@ -5,6 +5,8 @@ server that cannot be reached is a failure.
 """
 
 import json
+import logging
+import sys
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -28,7 +30,7 @@ LATER = NOW + timedelta(days=1)
 JAN = {n: (date(2026, 1, n) - date(1970, 1, 1)).days for n in (4, 5, 6, 7, 8)}
 
 
-def configured(tmp_path, store_url, s3, lock_timeout_seconds=5):
+def configured(tmp_path, store_url, s3, lock_timeout_seconds=5, role="markets_evict"):
     parts = conninfo_to_dict(store_url)
     password = parts.pop("password", None)
     env = SECRETS | ({"ARCHIVE_TEST_PASSWORD": password} if password else {})
@@ -41,9 +43,9 @@ def configured(tmp_path, store_url, s3, lock_timeout_seconds=5):
         "access_key_id_env = 'S3_ACCESS_KEY_ID'\nsecret_access_key_env = 'S3_SECRET_ACCESS_KEY'\n"
         "[archive]\nwork_dir = 'work'\nduckdb_threads = 1\nduckdb_memory_mib = 256\n"
         # The eviction role, and nothing more.
-        f"[evict]\nurl = {json.dumps(make_conninfo(url, options='-c role=markets_evict'))}\n"
+        f"[evict]\nurl = {json.dumps(make_conninfo(url, options=f'-c role={role}') if role else url)}\n"
         + ("password_env = 'ARCHIVE_TEST_PASSWORD'\n" if password else "")
-        + f"keep_days = 1\nlock_timeout_seconds = {lock_timeout_seconds}\n"
+        + f"keep_days = 1\nretain_days = 30\nlock_timeout_seconds = {lock_timeout_seconds}\n"
     )
     return load(path, env)
 
@@ -119,7 +121,9 @@ def test_only_released_and_verified_days_are_evicted(settings):
     with store(settings) as c:
         c.execute("DROP SCHEMA lake CASCADE")
     archive.restore_catalog(settings, "000000000003-000000000003")
-    # A correction to an evicted day comes back to the store and is archived as usual.
+    # Rows that land on an evicted day again, once a release holds them, go too. (The projector
+    # does not take in a correction to an evicted day yet, ProjectError::Evicted: these are
+    # written straight into the store, Q included.)
     with store(settings) as c:
         series = c.execute("SELECT min(series_id) FROM ref.event_series").fetchone()[0]
         add_batch(c, 4, JAN_5 + 4 * DAY_NS, trades=[(series, JAN_5 + 9, "98", [], None)])
@@ -169,13 +173,24 @@ def test_releases_not_yet_recorded_in_the_store_block_eviction_until_back_filled
     assert [o.action for o in evict.run(settings, LATER)] == ["evicted", "evicted"]
 
 
-def backend_waiting(application_name: str) -> int | None:
-    with admin() as c:
+def backend_waiting(settings, relation: str) -> int | None:
+    """The eviction's backend, if it waits for a lock on `relation`."""
+    with store(settings) as c:
         row = c.execute(
-            "SELECT pid FROM pg_stat_activity WHERE application_name = %s AND wait_event_type = 'Lock'",
-            [application_name],
+            "SELECT a.pid FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted"
+            " WHERE a.application_name = %s AND l.relation = %s::regclass",
+            [evict.APPLICATION_NAME, relation],
         ).fetchone()
     return row[0] if row else None
+
+
+def wait_for(settings, relation: str) -> int:
+    for _ in range(300):
+        pid = backend_waiting(settings, relation)
+        if pid:
+            return pid
+        time.sleep(0.1)
+    raise AssertionError(f"the eviction never waited for {relation}")
 
 
 def test_a_crash_mid_eviction_leaves_the_day_whole(tmp_path, store_url, s3):
@@ -198,12 +213,8 @@ def test_a_crash_mid_eviction_leaves_the_day_whole(tmp_path, store_url, s3):
         holder.execute("LOCK TABLE ingestion.evictions IN EXCLUSIVE MODE")
         thread = threading.Thread(target=evicting)
         thread.start()
-        for _ in range(300):
-            pid = backend_waiting(evict.APPLICATION_NAME)
-            if pid:
-                break
-            time.sleep(0.1)
-        assert pid, "the eviction reached the lock"
+        # Only that INSERT waits for this table: the day's chunks are dropped by then.
+        pid = wait_for(settings, "ingestion.evictions")
         with admin() as c:
             c.execute("SELECT pg_terminate_backend(%s)", [pid])
         thread.join(30)
@@ -223,7 +234,10 @@ def test_an_open_reader_holds_the_drop_back(tmp_path, store_url, s3):
         reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         reader.execute("LOCK TABLE ingestion.heads IN ACCESS SHARE MODE")
         [kept] = evict.run(settings, LATER, day=date(2026, 1, 5))
+        # A dry run meets the same lock, and says the same.
+        [dry] = evict.run(settings, LATER, day=date(2026, 1, 5), dry_run=True)
     assert kept.action == "kept" and "evict.lock_timeout_seconds (1s)" in kept.reason
+    assert (dry.action, dry.reason) == (kept.action, kept.reason)
     assert rows(settings) == before
     assert evict.run(settings, LATER, day=date(2026, 1, 5))[0].action == "evicted"
 
@@ -232,3 +246,135 @@ def test_the_day_bounds_are_utc_days():
     assert evict._iso(JAN[5]) == "2026-01-05"
     assert evict._day_number(date(2026, 1, 5)) == JAN[5]
     assert lake.day_bounds(JAN[5])[0] == datetime(2026, 1, 5, tzinfo=UTC)
+
+
+# Review of the first version: each case below failed before its fix.
+
+
+def series_of(settings) -> int:
+    with store(settings) as c:
+        return c.execute("SELECT min(series_id) FROM ref.event_series").fetchone()[0]
+
+
+def test_a_correction_committed_while_the_drop_waits_for_its_lock_is_kept(tmp_path, store_url, s3):
+    """A writer takes in a correction to the day and holds the release head; the eviction waits
+    for it. Once it commits, the eviction must see the correction, even when the login's default
+    isolation is REPEATABLE READ (whose snapshot would predate the lock)."""
+    settings = configured(tmp_path, store_url, s3, lock_timeout_seconds=60)
+    three_batches(settings)
+    archive.run(settings, NOW)
+    with store(settings) as c:
+        c.execute(
+            f"ALTER DATABASE {test_archive.DATABASE} SET default_transaction_isolation = 'repeatable read'"
+        )
+    series = series_of(settings)
+    outcomes = []
+    with store(settings) as writer:
+        with writer.transaction():
+            add_batch(writer, 4, JAN_5 + 3 * DAY_NS, quotes=[(series, JAN_5 + 3, "5", "1")])
+            thread = threading.Thread(
+                target=lambda: outcomes.extend(evict.run(settings, LATER, day=date(2026, 1, 5)))
+            )
+            thread.start()
+            wait_for(settings, "ingestion.heads")
+        thread.join(60)
+    [kept] = outcomes
+    assert kept.action == "kept" and "rows of batch 4, after B (batch 2)" in kept.reason, kept
+    assert (4, 1) in rows(settings)["quote_events"] and evictions(settings) == []
+
+
+def test_the_archive_copy_is_retained_before_the_store_copy_goes(settings, s3):
+    three_batches(settings)
+    archive.run(settings, NOW)
+    before = rows(settings)
+    # A bucket without Object Lock cannot keep the archive's copy: nothing is dropped.
+    s3.store.object_lock = False
+    with pytest.raises(archive.Refused, match="Object Lock"):
+        evict.run(settings, LATER)
+    assert rows(settings) == before and evictions(settings) == []
+    s3.store.object_lock = True
+
+    # Once the quote file is retained, it is deleted while the trade file is being checked.
+    [quotes] = [k for k in s3.store.objects if k.startswith("archive/data/quote_events/2026-01-05/")]
+    deleted = []
+
+    def delete_quotes(key: str) -> None:
+        if "/trade_reports/2026-01-05/" in key and s3.store.objects[quotes].retain_until is not None:
+            deleted.append(s3.store.delete(quotes))
+
+    s3.store.after_head = delete_quotes
+    assert [o.action for o in evict.run(settings, LATER)] == ["evicted", "evicted"]
+    s3.store.after_head = None
+    assert deleted and not any(deleted), "the store refuses to delete a retained object"
+    with store(settings) as c:
+        keys = [row[0] for row in c.execute("SELECT object_key FROM ingestion.release_files").fetchall()]
+    soon = datetime.now(UTC) + timedelta(days=29)
+    for key in keys:
+        assert s3.store.objects[key].retain_until > soon, key
+        assert s3.store.objects[key].lock_mode == "GOVERNANCE"
+
+
+def test_only_the_eviction_role_may_evict(tmp_path, store_url, s3):
+    settings = configured(tmp_path, store_url, s3, role=None)  # the store's owner, a superuser
+    three_batches(settings)
+    archive.run(settings, NOW)
+    before = rows(settings)
+    with pytest.raises(archive.Refused, match="markets_evict role only"):
+        evict.run(settings, LATER)
+    assert rows(settings) == before and evictions(settings) == []
+
+
+def test_a_dry_run_sees_what_the_drop_would(settings, monkeypatch):
+    """A correction to the day is committed while the files are verified: the dry run says the
+    day is kept, as the real run would."""
+    three_batches(settings)
+    archive.run(settings, NOW)
+    series = series_of(settings)
+    verify = evict._verify
+
+    def verify_then_correct(*args):
+        verified = verify(*args)
+        with store(settings) as c:
+            add_batch(c, 4, JAN_5 + 3 * DAY_NS, quotes=[(series, JAN_5 + 3, "5", "1")])
+        return verified
+
+    monkeypatch.setattr(evict, "_verify", verify_then_correct)
+    [dry] = evict.run(settings, LATER, day=date(2026, 1, 5), dry_run=True)
+    assert dry.action == "kept" and "rows of batch 4, after B (batch 2)" in dry.reason, dry
+    assert evictions(settings) == []
+
+
+def test_the_report_never_shows_a_credential(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "markets.toml"
+    path.write_text(
+        "[database]\nurl = 'postgresql:///m'\n"
+        f"[s3]\nbucket = '{BUCKET}'\nendpoint = 'https://storage.example.com'\nregion = 'us-east-1'\n"
+        "access_key_id_env = 'S3_ACCESS_KEY_ID'\nsecret_access_key_env = 'S3_SECRET_ACCESS_KEY'\n"
+        "[archive]\n[evict]\nkeep_days = 1\nretain_days = 30\n"
+    )
+    monkeypatch.setenv("MARKETS_CONFIG", str(path))
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(evict, "limit_memory", lambda archive: None)
+    access_key = SECRETS["S3_ACCESS_KEY_ID"]
+
+    def failing_run(settings, now, *, dry_run, day, report):
+        # An S3 error that quotes the access key, as some stores do.
+        report(evict.Outcome(JAN[5], "failed", f"InvalidAccessKeyId: {access_key} is not known"))
+        raise archive.Refused(f"2026-01-05: InvalidAccessKeyId: {access_key} is not known")
+
+    monkeypatch.setattr(evict, "run", failing_run)
+    monkeypatch.setattr("sys.argv", ["markets-evict"])
+    # main() sets up logging for the process: leave it as it was.
+    monkeypatch.setattr("sys.excepthook", sys.excepthook)
+    monkeypatch.setattr("threading.excepthook", threading.excepthook)
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    try:
+        with pytest.raises(SystemExit):
+            evict.main()
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)
+    out, err = capsys.readouterr()
+    assert "InvalidAccessKeyId" in out and access_key not in out + err

@@ -467,21 +467,39 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
 
 /// The quote of 1969-12-31 (UTC day -1) is batch 1's, of the release ending at 1 (B), recorded
 /// with no file: eviction refuses the day until the release records the file holding it.
-const EVICT_QUOTE_DAY: &str = "SELECT * FROM market.evict_day(-1, 1)";
+const EVICT_QUOTE_DAY: &str = "SELECT * FROM market.evict_day(-1, 1, '[]')";
+
+/// `market.evict_day(-1, through, files)` with one attested file: `sha256` and a retention
+/// `retained_days` from now.
+fn evict_attested(through: i64, sha256: &str, retained_days: i64) -> String {
+    format!(
+        "SELECT * FROM market.evict_day(-1, {through}, jsonb_build_array(jsonb_build_object(
+             'object_key', 'archive/data/quote_events/example.parquet', 'sha256', '{sha256}',
+             'retained_until_ns', (extract(epoch FROM now()) * 1e9)::bigint + {retained_days} * 86400000000000)))"
+    )
+}
 
 fn evict(tx: &mut Transaction<'_>) -> Result {
     let refusal = &SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
+    let zeros = "0".repeat(64);
     refused(tx, EVICT_QUOTE_DAY, refusal)?;
     // B is batch 1, not 2.
-    refused(tx, "SELECT * FROM market.evict_day(-1, 2)", refusal)?;
+    refused(tx, &evict_attested(2, &zeros, 2), refusal)?;
     tx.batch_execute(
         "RESET ROLE;
          INSERT INTO ingestion.release_files (last_batch, table_name, day, object_key, rows, bytes, sha256)
              VALUES (1, 'quote_events', -1, 'archive/data/quote_events/example.parquet', 1, 10, repeat('0', 64));
          SET LOCAL ROLE markets_evict",
     )?;
+    // A direct call that attests nothing, another SHA-256 or too short a retention drops nothing:
+    // the store cannot see the object, so the caller must say what it verified.
+    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    refused(tx, &evict_attested(1, &"1".repeat(64), 2), refusal)?;
+    refused(tx, &evict_attested(1, &zeros, 0), refusal)?;
+    refused(tx, "SELECT * FROM market.evict_day(-1, 1, '{}')", refusal)?;
+    check(tx, "SELECT count(*) = 1 FROM market.quote_events")?;
     let dropped: Vec<(String, i64)> = tx
-        .query(EVICT_QUOTE_DAY, &[])?
+        .query(&evict_attested(1, &zeros, 2), &[])?
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
@@ -497,11 +515,12 @@ fn evict(tx: &mut Transaction<'_>) -> Result {
     check(
         tx,
         "SELECT (day, through_batch, quote_rows, trade_rows, late_rows) = (-1, 1, 1, 0, 0)
+                AND files -> 0 ->> 'sha256' = repeat('0', 64)
            FROM ingestion.evictions",
     )?;
     // Nothing is left to evict on that day; the trades of 1 January have no file yet.
-    refused(tx, EVICT_QUOTE_DAY, refusal)?;
-    refused(tx, "SELECT * FROM market.evict_day(0, 1)", refusal)?;
+    refused(tx, &evict_attested(1, &zeros, 2), refusal)?;
+    refused(tx, "SELECT * FROM market.evict_day(0, 1, '[]')", refusal)?;
     check(tx, "SELECT count(*) = 2 FROM market.trade_reports")?;
     Ok(())
 }

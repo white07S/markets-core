@@ -364,6 +364,21 @@ class Evict(_Section):
         "an older day is evicted once verified releases hold every row of it",
         examples=[60],
     )
+    retain_days: int = Field(
+        ge=1,
+        le=36500,
+        description="days for which `markets-evict` puts every release file of a day it evicts under "
+        "S3 Object Lock retention (extended, never shortened), so the archive's copy cannot be "
+        "deleted when the store's goes; the bucket must have Object Lock enabled",
+        examples=[3650],
+    )
+    retention_mode: str = Field(
+        default="governance",
+        pattern=r"^(governance|compliance)$",
+        description="the Object Lock mode of that retention: `governance` (a user with the "
+        "bypass permission can still delete) or `compliance` (nobody can until it ends)",
+        examples=["compliance"],
+    )
     lock_timeout_seconds: int = Field(
         default=5,
         ge=1,
@@ -384,6 +399,8 @@ class EvictSettings:
     database_url: str = field(repr=False)  # may hold the password
     keep_days: int
     lock_timeout_seconds: int
+    retain_days: int
+    retention_mode: str
 
 
 class Retention(_Section):
@@ -579,6 +596,8 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
             database_url=make_conninfo(url, password=evict_password) if evict_password else url,
             keep_days=config.evict.keep_days,
             lock_timeout_seconds=config.evict.lock_timeout_seconds,
+            retain_days=config.evict.retain_days,
+            retention_mode=config.evict.retention_mode,
         )
     theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():

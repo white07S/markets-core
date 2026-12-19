@@ -69,6 +69,10 @@ password_env = "MARKETS_EVICT_PASSWORD"
 # Whole UTC days of event rows kept in the store, today included; older days go once verified
 # releases hold every row of them.
 keep_days = 60
+# Days for which every release file of an evicted day is put under S3 Object Lock retention, and
+# its mode (governance or compliance); the bucket must have Object Lock enabled.
+retain_days = 3650
+retention_mode = "compliance"
 # How long to wait for readers and writers of the store before giving up on a day.
 lock_timeout_seconds = 10
 

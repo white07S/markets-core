@@ -220,7 +220,7 @@ fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId) -> Result<(), ProjectErr
     for review in due {
         let (previous, replacement, feed): (i64, i64, String) =
             (review.try_get(0)?, review.try_get(1)?, review.try_get(2)?);
-        let evicted = evicted_days(tx)?;
+        let evicted = Evicted::read(tx)?;
         let mut projection = Projection {
             tx: &mut *tx,
             batch: at,
@@ -343,19 +343,72 @@ struct Projection<'a, 'c> {
     version: i64,
     received: i64,
     keys: SeriesKeys,
-    /// The start of each UTC day whose event rows were evicted.
-    evicted: BTreeSet<UtcNanos>,
+    /// What eviction has removed.
+    evicted: Evicted,
 }
 
-/// The start of each UTC day whose event rows were evicted (`ingestion.evictions`).
-fn evicted_days(tx: &mut Transaction<'_>) -> Result<BTreeSet<UtcNanos>, ProjectError> {
-    tx.query(
-        "SELECT DISTINCT day::bigint * $1 FROM ingestion.evictions",
-        &[&DAY_NS],
-    )?
-    .iter()
-    .map(|row| Ok(UtcNanos::from_nanos(row.try_get(0)?)))
-    .collect()
+/// What eviction has removed from the store (`ingestion.evictions`).
+#[derive(Debug, Default)]
+struct Evicted {
+    /// The start of each UTC day whose event rows were evicted.
+    days: BTreeSet<UtcNanos>,
+    /// Late quotes are kept by their receipt, so an evicted day also removed quotes distributed
+    /// on other days: for each late-events file of an evicted day, the day and the first and
+    /// last distribution time of its quotes, as the release recorded them.
+    late_quotes: Vec<(UtcNanos, i64, i64)>,
+}
+
+impl Evicted {
+    fn read(tx: &mut Transaction<'_>) -> Result<Self, ProjectError> {
+        let days = tx
+            .query(
+                "SELECT DISTINCT day::bigint * $1 FROM ingestion.evictions",
+                &[&DAY_NS],
+            )?
+            .iter()
+            .map(|row| Ok(UtcNanos::from_nanos(row.try_get(0)?)))
+            .collect::<Result<_, ProjectError>>()?;
+        let late_quotes = tx
+            .query(
+                "SELECT DISTINCT e.day::bigint * $1, f.quotes_first_ns, f.quotes_last_ns
+                   FROM ingestion.evictions e
+                   JOIN ingestion.release_files f
+                     ON f.day = e.day AND f.table_name = 'late_events' AND f.last_batch <= e.through_batch
+                  WHERE f.quotes_first_ns IS NOT NULL",
+                &[&DAY_NS],
+            )?
+            .iter()
+            .map(|row| {
+                Ok((
+                    UtcNanos::from_nanos(row.try_get(0)?),
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                ))
+            })
+            .collect::<Result<_, ProjectError>>()?;
+        Ok(Self { days, late_quotes })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.days.is_empty()
+    }
+
+    /// The evicted day that held rows of the minute starting at `minute`: its own day, or, for
+    /// `quotes`, the day an evicted late quote distributed in it was received.
+    fn holding(&self, minute: UtcNanos, quotes: bool) -> Option<UtcNanos> {
+        let day = day_of(minute);
+        if self.days.contains(&day) {
+            return Some(day);
+        }
+        if !quotes {
+            return None;
+        }
+        let end = minute.nanos().saturating_add(MINUTE_NS);
+        self.late_quotes
+            .iter()
+            .find(|&&(_, first, last)| first < end && last >= minute.nanos())
+            .map(|&(day, _, _)| day)
+    }
 }
 
 impl<'a, 'c> Projection<'a, 'c> {
@@ -366,7 +419,7 @@ impl<'a, 'c> Projection<'a, 'c> {
               WHERE b.batch_id = $1",
             &[&batch.get()],
         )?;
-        let evicted = evicted_days(tx)?;
+        let evicted = Evicted::read(tx)?;
         Ok(Self {
             tx,
             batch,
@@ -378,15 +431,19 @@ impl<'a, 'c> Projection<'a, 'c> {
         })
     }
 
-    /// Refuses the batch if any of `times` falls on an evicted day.
-    fn refuse_evicted(&self, times: impl IntoIterator<Item = UtcNanos>) -> Result<(), ProjectError> {
+    /// Refuses the batch if any minute starting at one of `minutes` held rows that were evicted;
+    /// with `quotes`, late quotes distributed in it included.
+    fn refuse_evicted(
+        &self,
+        minutes: impl IntoIterator<Item = UtcNanos>,
+        quotes: bool,
+    ) -> Result<(), ProjectError> {
         if self.evicted.is_empty() {
             return Ok(());
         }
-        match times
+        match minutes
             .into_iter()
-            .map(day_of)
-            .find(|day| self.evicted.contains(day))
+            .find_map(|minute| self.evicted.holding(minute, quotes))
         {
             Some(day) => Err(ProjectError::Evicted(day)),
             None => Ok(()),
@@ -400,7 +457,7 @@ impl<'a, 'c> Projection<'a, 'c> {
         if self.evicted.is_empty() {
             return Ok(());
         }
-        self.refuse_evicted([UtcNanos::from_nanos(received)])?;
+        self.refuse_evicted([minute_of(UtcNanos::from_nanos(received))], false)?;
         let range = self.tx.query_one(
             "SELECT min(first_ns), max(last_ns) FROM ingestion.affected_ranges WHERE batch_id = $1",
             &[&batch],
@@ -413,7 +470,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                 day_of(UtcNanos::from_nanos(first)),
                 day_of(UtcNanos::from_nanos(last)),
             );
-            if let Some(day) = self.evicted.range(first..=last).next() {
+            if let Some(day) = self.evicted.days.range(first..=last).next() {
                 return Err(ProjectError::Evicted(*day));
             }
         }
@@ -494,13 +551,16 @@ impl<'a, 'c> Projection<'a, 'c> {
         );
         let mut minutes = self.lifecycles(trades, &changes.transactions)?;
         minutes.extend(changes.trade_minutes);
+        // Counts and quote minutes read late quotes by distribution time; trade minutes read
+        // the lifecycle, whose rows' days `projected_trades` checks.
         self.refuse_evicted(
             counts
                 .iter()
-                .chain(&minutes)
                 .chain(&changes.quote_minutes)
                 .map(|&(_, minute)| minute),
+            true,
         )?;
+        self.refuse_evicted(minutes.iter().map(|&(_, minute)| minute), false)?;
         self.trade_minutes(&minutes)?;
         self.latest_trades(minutes.iter().map(|&(series, _)| series).collect())?;
         self.quotes(quotes, quotes_version, changes.quote_minutes, &changes.withdrawn)?;
@@ -1540,13 +1600,21 @@ impl<'a, 'c> Projection<'a, 'c> {
             &[&series.get(), &self.batch.get()],
         )?;
         let found = self.decode_quotes(&rows)?;
-        // A later quote may have been on an evicted day after the one found.
-        if let Some(last) = self.evicted.last().copied()
-            && found
-                .first()
-                .is_none_or(|(_, quote)| day_of(quote.ordering_key().at) < last)
+        // A later quote may have been on an evicted day after the one found, or an evicted late
+        // quote distributed after it.
+        let found_at = found.first().map(|(_, quote)| quote.ordering_key().at);
+        if let Some(last) = self.evicted.days.last().copied()
+            && found_at.is_none_or(|at| day_of(at) < last)
         {
             return Err(ProjectError::Evicted(last));
+        }
+        if let Some(&(day, _, _)) = self
+            .evicted
+            .late_quotes
+            .iter()
+            .find(|&&(_, _, last)| found_at.is_none_or(|at| last >= at.nanos()))
+        {
+            return Err(ProjectError::Evicted(day));
         }
         match found.first() {
             Some((_, quote)) => self.write_latest_quotes(&[(series, quote)]),

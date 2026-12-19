@@ -146,14 +146,15 @@ counts in no figure, unless no version of that file was committed before.
 
 The engine takes in two files (I = Q = 2); their batches are dated a day back, and
 `markets-archive` publishes them to an S3 stand-in in the drill, which holds objects in memory
-(B = 2). `markets-evict` runs with `evict.keep_days = 1`, logged in with the `markets_evict`
-role. The drill checks that:
+(B = 2); the stand-in keeps Object Lock retention too. `markets-evict` runs with
+`evict.keep_days = 1` and `evict.retain_days = 30`, logged in with the `markets_evict` role. The drill checks that:
 
 - the query layer answers the day's quotes and trades the same from the store alone and through
   the archive (`market_archive::Lake` reading the stand-in), naming release 2;
 - `markets-evict --dry-run` says the day would go and why it is safe, and drops nothing;
 - **killed mid-eviction:** the drill holds a lock on `ingestion.evictions`, so a run drops the
-  day's chunks in its transaction and then waits to record the eviction; it is killed there
+  day's chunks in its transaction and then waits to record the eviction (the drill waits until
+  its session waits for that table, and no other); it is killed there
   (SIGKILL) and the lock released. Once its session has ended, every event row is still in the
   store, no eviction is recorded, the heads are as they were, the store alone answers as before,
   and the engine is ready;

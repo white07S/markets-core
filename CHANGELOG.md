@@ -18,11 +18,16 @@ no stable API: a minor version may change any public item, and the entry says ho
   them. Before each day it verifies the release files again against the store; the drop holds
   the release head's row exclusively and checks B and the store's rows again. `--dry-run` lists
   what would go and why it is safe; `--day` takes one day. A release that fails verification
-  stops the run with exit status 1. New options: `evict.url`, `evict.password_env`,
-  `evict.keep_days` (required in `[evict]`), `evict.lock_timeout_seconds` (default 5). Run
+  stops the run with exit status 1. Every file of a day is put under S3 Object Lock retention
+  before the day is dropped (the bucket must have Object Lock enabled); the drop runs READ
+  COMMITTED and plans the day again under its lock; the dry run takes the same steps and rolls
+  the drop back; the run refuses a superuser or owner login. New options: `evict.url`,
+  `evict.password_env`, `evict.keep_days` and `evict.retain_days` (both required in `[evict]`),
+  `evict.retention_mode` (default `governance`), `evict.lock_timeout_seconds` (default 5). Run
   `markets-archive` once before the first eviction, so every release up to B is recorded.
 - Store migration 8: `ingestion.evictions` records each evicted day and B at the drop;
-  `market.evict_day(day, through)` checks and drops a day, as the eviction role.
+  `market.evict_day(day, through, files)` checks and drops a day, as the eviction role, given
+  the release files attested as verified and retained.
   Breaking: `markets_evict` may no longer call `market.drop_chunks`.
 - Breaking (Rust): `market_store::recent::Snapshot` locks `ingestion.heads` before its snapshot
   and refuses to read batches up to the last one evicted (`ReadError::Evicted`), so

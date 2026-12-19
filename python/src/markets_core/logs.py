@@ -15,10 +15,16 @@ class _Redacting(logging.Formatter):
         self._secrets = [s for s in secrets if s]
 
     def format(self, record: logging.LogRecord) -> str:
-        text = super().format(record)
-        for secret in self._secrets:
+        return redact(super().format(record), self._secrets)
+
+
+def redact(text: str, secrets: Iterable[str]) -> str:
+    """`text` with every non-empty secret in it written as [redacted]: for what a program writes
+    other than through its logs (a report on standard output)."""
+    for secret in secrets:
+        if secret:
             text = text.replace(secret, "[redacted]")
-        return text
+    return text
 
 
 def redacting_handler(secrets: Iterable[str]) -> logging.Handler:

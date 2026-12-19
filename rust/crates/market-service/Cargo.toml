@@ -35,6 +35,7 @@ workspace = true
 market-archive = { path = "../market-archive" }
 market-query.workspace = true
 md-5 = "0.11"
+quick-xml = "0.38"
 sha2 = "0.11"
 tempfile = "3.27.0"
 url = "2"

@@ -12,16 +12,25 @@ A day is a candidate when it is older than `evict.keep_days` and a release recor
    length and SHA-256 recorded, S3 must state the same (HEAD), its rows must be in the store's
    replay order, and per series its rows and their digest must be the store's rows of its
    release's batches on that day.
-3. **Drop**, in one transaction: lock the release head's row exclusively (every reader of the
-   recent store and every writer takes it too, so none is in a snapshot that could still need
-   the rows), check that B has not moved, compare the store's rows of the day with what was
-   verified and HEAD every object again, then `market.evict_day` checks the plan's conditions
-   once more, drops the day's chunks and records the eviction. A crash anywhere leaves the day
-   whole or gone, never in part.
+3. **Retain** each of those files under S3 Object Lock until at least now + `evict.retain_days`
+   (extended, never shortened): once the store's copy is gone, the archive's cannot be deleted.
+   The bucket must have Object Lock enabled.
+4. **Drop**, in one READ COMMITTED transaction (a REPEATABLE READ snapshot could predate the
+   lock and miss a row committed while it waited): lock the release head's row exclusively
+   (every reader of the recent store and every writer takes it too, so none is in a snapshot
+   that could still need the rows), check that B has not moved, plan the day again and find it
+   unchanged, compare the store's rows with what was verified, HEAD every object again for its
+   digest and its retention, then `market.evict_day` checks the plan's conditions once more
+   with the files attested, drops the day's chunks and records the eviction. A crash anywhere
+   leaves the day whole or gone, never in part.
 
-`--dry-run` plans and verifies every candidate, drops nothing, and says for each day what would
-go and why it is safe, or why it is kept. A release that fails verification stops the run with
-exit status 1: nothing more is evicted until it is resolved.
+`--dry-run` does all of this but setting retention, and rolls the drop back: it says for each
+day what would go and why it is safe, or why it is kept, by the same checks as a real run (a
+file whose retention would be extended is checked as if it had been). A release that fails
+verification stops the run with exit status 1: nothing more is evicted until it is resolved.
+
+The run refuses to start unless it is logged in with the `markets_evict` role alone: neither a
+superuser nor a member of the role that owns the event tables.
 
 Back-fill before the first eviction: a release can be recorded in the store (`markets-archive`
 does it for releases published before the store kept them) only while its rows are still in the
@@ -30,11 +39,12 @@ store to be verified against, so eviction refuses to run while B names an unreco
 
 import argparse
 import bisect
+import json
 import logging
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import duckdb
 import psycopg
@@ -66,6 +76,12 @@ class File:
     # Filled by verification: the object's MD5 (for HEAD) and its rows per series.
     md5: str = ""
     series: dict[int, tuple[int, int]] = field(default_factory=dict, compare=False)
+    # The end of its Object Lock retention (for a dry run, what it would be extended to).
+    retained_until: datetime | None = None
+
+    def recorded(self) -> tuple:
+        """What the store records of it."""
+        return (self.first, self.last, self.release, self.table, self.key, self.rows, self.bytes, self.sha256)
 
 
 @dataclass
@@ -88,7 +104,8 @@ class Outcome:
         for f in self.files:
             lines.append(
                 f"  {f.table}: {f.rows} rows of batches {f.first}-{f.last} in release {f.release},"
-                f" {f.key} ({f.bytes} bytes, SHA-256 {f.sha256[:16]}…), verified for {len(f.series)} series"
+                f" {f.key} ({f.bytes} bytes, SHA-256 {f.sha256[:16]}…), verified for {len(f.series)} series,"
+                f" retained until {f.retained_until:%Y-%m-%dT%H:%M:%SZ}"
             )
         return lines
 
@@ -104,9 +121,12 @@ def run(
     dry_run: bool = False,
     day: date | None = None,
     report: Callable[[Outcome], None] = lambda outcome: None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> list[Outcome]:
-    """Evict (or with `dry_run`, plan and verify) every candidate day, or only `day`. Each outcome
-    is passed to `report` as it is decided. Raises Refused when a day fails: the run stops there."""
+    """Evict (or with `dry_run`, check without dropping) every candidate day, or only `day`.
+    `now` chooses the days; `clock` is the object store's and the database's time, for
+    retention. Each outcome is passed to `report` as it is decided. Raises Refused when a day
+    fails: the run stops there."""
     evict, archive, s3 = settings.evict, settings.archive, settings.s3
     if evict is None or archive is None or s3 is None:
         raise Refused("configure [evict], [archive] and [s3] to evict")
@@ -117,6 +137,7 @@ def run(
         locked = pg.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", [HEAVY_JOB_LOCK])
         if not locked.fetchone()[0]:
             raise Refused("another heavy job holds the lock; run again when it has finished")
+        _check_role(pg)
         if day is not None:
             asked = _day_number(day)
             if asked > newest:
@@ -127,12 +148,28 @@ def run(
         else:
             days = _candidates(pg, newest)
         for number in days:
-            outcome = _one_day(pg, bucket, archive, evict, number, dry_run)
+            retain_until = (clock() + timedelta(days=evict.retain_days)).replace(microsecond=0)
+            outcome = _one_day(pg, bucket, archive, evict, number, dry_run, retain_until)
             outcomes.append(outcome)
             report(outcome)
             if outcome.action == "failed":
                 raise Refused(f"{_iso(number)}: {outcome.reason}")
     return outcomes
+
+
+def _check_role(pg: psycopg.Connection) -> None:
+    """Refuse a login that can do more than evict: the drop must go through the eviction role's
+    checks, never the owner's or a superuser's rights."""
+    superuser, evicts, owns = pg.execute(
+        "SELECT r.rolsuper, pg_has_role(current_user, 'markets_evict', 'USAGE'),"
+        " pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = 'market.quote_events'::regclass),"
+        " 'USAGE') FROM pg_roles r WHERE r.rolname = current_user"
+    ).fetchone()
+    if superuser or owns or not evicts:
+        raise Refused(
+            "markets-evict must log in with the markets_evict role only (evict.url), not as a superuser"
+            " or the owner of the event tables"
+        )
 
 
 def _candidates(pg: psycopg.Connection, newest: int) -> list[int]:
@@ -153,31 +190,25 @@ def _one_day(
     evict: EvictSettings,
     day: int,
     dry_run: bool,
+    retain_until: datetime,
 ) -> Outcome:
     try:
         head, files, rows = _plan(pg, day)
         files = _verify(pg, bucket, archive, day, files)
+        files = _retain(bucket, evict, files, retain_until, dry_run)
+        dropped = _drop(pg, bucket, evict, day, (head, files, rows), retain_until, dry_run)
     except Keep as kept:
         return Outcome(day, "kept", str(kept))
     except Refused as refused:
         return Outcome(day, "failed", str(refused))
     except (OSError, BotoCoreError, ClientError, duckdb.Error) as error:
-        return Outcome(day, "failed", f"the release files could not be verified: {error}")
+        return Outcome(day, "failed", f"the release files could not be verified or retained: {error}")
     reason = (
-        f"B is batch {head}; every row of the day is in a batch up to it, and each release's rows"
-        " of the day are those of its file, verified again just now"
+        f"B is batch {head}; every row of the day is in a batch up to it, each release's rows of the"
+        " day are those of its file, verified again just now, and every file is under Object Lock"
+        f" retention until {retain_until:%Y-%m-%dT%H:%M:%SZ} at least"
     )
-    if dry_run:
-        return Outcome(day, "would evict", reason, rows, files, head)
-    try:
-        dropped = _drop(pg, bucket, evict, day, head, files)
-    except Keep as kept:
-        return Outcome(day, "kept", str(kept))
-    except Refused as refused:
-        return Outcome(day, "failed", str(refused))
-    except (OSError, BotoCoreError, ClientError) as error:
-        return Outcome(day, "failed", f"an object could not be checked again: {error}")
-    return Outcome(day, "evicted", reason, dropped, files, head)
+    return Outcome(day, "would evict" if dry_run else "evicted", reason, dropped, files, head)
 
 
 def _releases(pg: psycopg.Connection, head: int) -> list[tuple[int, int, str]]:
@@ -304,28 +335,83 @@ def _verify(
     return verified
 
 
+def _retain(
+    bucket: Bucket, evict: EvictSettings, files: list[File], until: datetime, dry_run: bool
+) -> list[File]:
+    """Put each file under Object Lock retention until `until` at least; a dry run only says
+    what it would be. Returns the files with the end of their retention."""
+    retained = []
+    for f in files:
+        _, current = bucket.retention(f.key)
+        if current is None or current < until:
+            if not dry_run:
+                try:
+                    bucket.retain(f.key, evict.retention_mode, until)
+                except ClientError as error:
+                    raise Refused(
+                        f"{f.key} could not be put under Object Lock retention (the bucket must have"
+                        f" Object Lock enabled): {error}"
+                    ) from None
+            current = until
+        retained.append(replace(f, retained_until=current))
+    return retained
+
+
 def _drop(
-    pg: psycopg.Connection, bucket: Bucket, evict: EvictSettings, day: int, head: int, files: list[File]
+    pg: psycopg.Connection,
+    bucket: Bucket,
+    evict: EvictSettings,
+    day: int,
+    plan: tuple[int, list[File], dict[str, int]],
+    retain_until: datetime,
+    dry_run: bool,
 ) -> dict[str, int]:
-    """Under the lock on the release head, check again and drop the day; returns the rows dropped
-    per table."""
+    """Under the lock on the release head, check everything again and drop the day; a dry run
+    rolls the drop back. Returns the rows dropped per table."""
+    head, files, rows = plan
+    dropped: dict[str, int] = {}
     try:
         with pg.transaction():
+            # Whatever the login's default: each statement then sees every commit before it.
+            pg.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             pg.execute(f"SET LOCAL lock_timeout = '{int(evict.lock_timeout_seconds)}s'")
             now = pg.execute("SELECT market.lock_for_eviction()").fetchone()[0]
             if now != head:
                 raise Keep(
                     f"B moved from batch {head} to {now} during the run; the day is checked again next run"
                 )
+            again, again_files, again_rows = _plan(pg, day)
+            if (again, [f.recorded() for f in again_files], again_rows) != (
+                head,
+                [f.recorded() for f in files],
+                rows,
+            ):
+                raise Keep("the day's rows or releases changed during the run; it is checked again next run")
             for f in files:
                 if _store_digests(pg, f, day) != f.series:
                     raise Refused(
                         f"the store's rows of release {f.release} in market.{f.table} changed during the run"
                     )
                 bucket.verify(f.key, f.sha256, f.bytes, f.md5, legacy=False)
-            dropped = pg.execute(
-                "SELECT evicted_table, evicted_rows FROM market.evict_day(%s, %s)", [day, head]
-            ).fetchall()
+                _, until = bucket.retention(f.key)
+                if not dry_run and (until is None or until < retain_until):
+                    raise Refused(f"{f.key} is no longer under Object Lock retention until {retain_until}")
+            attested = [
+                {
+                    "object_key": f.key,
+                    "sha256": f.sha256,
+                    "retained_until_ns": int(f.retained_until.timestamp()) * 1_000_000_000,
+                }
+                for f in files
+            ]
+            dropped = dict(
+                pg.execute(
+                    "SELECT evicted_table, evicted_rows FROM market.evict_day(%s, %s, %s::jsonb)",
+                    [day, head, json.dumps(attested)],
+                ).fetchall()
+            )
+            if dry_run:
+                raise psycopg.Rollback()
     except psycopg.errors.LockNotAvailable:
         raise Keep(
             f"readers or writers held the store for evict.lock_timeout_seconds ({evict.lock_timeout_seconds}s);"
@@ -333,8 +419,9 @@ def _drop(
         ) from None
     except psycopg.errors.ObjectNotInPrerequisiteState as refused:
         raise Refused(f"the store refused: {refused.diag.message_primary}") from None
-    log.info("%s evicted through batch %d: %s", _iso(day), head, dict(dropped))
-    return dict(dropped)
+    if not dry_run:
+        log.info("%s evicted through batch %d: %s", _iso(day), head, dropped)
+    return dropped
 
 
 def _iso(day: int) -> str:
@@ -358,8 +445,11 @@ def main() -> None:
         parser.error("configure [evict], [archive] and [s3] to evict")
     limit_memory(settings.archive)
 
+    secrets = settings.secrets()
+
     def report(outcome: Outcome) -> None:
-        print("\n".join(outcome.lines()), flush=True)
+        # A reason may quote an S3 or database error, which may quote a credential.
+        print(logs.redact("\n".join(outcome.lines()), secrets), flush=True)
 
     try:
         outcomes = run(settings, datetime.now(UTC), dry_run=args.dry_run, day=args.day, report=report)

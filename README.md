@@ -383,7 +383,8 @@ markets-evict`), with an `[evict]` section that says how many days to keep (`evi
 and the `[archive]` and `[s3]` sections the releases were published with. It takes the same
 advisory lock as the archive, so the two never run at once. It logs in with the `markets_evict`
 role (`evict.url`), the only role that may drop event chunks, and only through
-`market.evict_day`.
+`market.evict_day`; it refuses to run as a superuser or as the owner of the event tables. The
+bucket must have S3 Object Lock enabled (`evict.retain_days`, below).
 
 Each day older than `evict.keep_days` that a release records a file of is taken in turn, oldest
 first, one UTC day at a time:
@@ -395,15 +396,23 @@ first, one UTC day at a time:
 2. **Verify** each of those files again: download it, check its length and SHA-256 against the
    record and against what S3 states, check its replay order, and compare its rows and their
    digest, per series, with the store's rows of its release's batches on that day.
-3. **Drop**, in one transaction: take the release head's row exclusively (every reader of the
-   recent store and every writer takes that row first, so none is in a snapshot that could still
-   need the rows; `evict.lock_timeout_seconds` bounds the wait), check that B has not moved,
-   compare the store's rows with what was verified and every object's HEAD again, then drop the
-   day's chunks and record the eviction (`ingestion.evictions`). The store checks the plan's
-   conditions once more itself before it drops anything. A crash leaves the day whole or gone.
+3. **Retain** each of those files under S3 Object Lock until at least `evict.retain_days` from
+   now, in `evict.retention_mode` (extended, never shortened), so that once the store's copy is
+   gone the archive's cannot be deleted. A store without Object Lock refuses, and nothing is
+   dropped. (On a versioned bucket a plain DELETE still adds a delete marker, which hides the
+   object from readers until it is removed; the retained version itself stays.)
+4. **Drop**, in one READ COMMITTED transaction: take the release head's row exclusively (every
+   reader of the recent store and every writer takes that row first, so none is in a snapshot
+   that could still need the rows; `evict.lock_timeout_seconds` bounds the wait), check that B
+   has not moved, plan the day again and find it unchanged, compare the store's rows with what
+   was verified, HEAD every object again for its digest and its retention, then drop the day's
+   chunks and record the eviction (`ingestion.evictions`, with the files it attested). The store
+   checks the plan's conditions once more itself before it drops anything, and refuses a file
+   not attested as verified and retained. A crash leaves the day whole or gone.
 
-`markets-evict --dry-run` plans and verifies every candidate and drops nothing; it lists each day
-with what would go and why it is safe, or why it is kept. `--day YYYY-MM-DD` takes one day only.
+`markets-evict --dry-run` runs the same checks, the last step included, then rolls the drop back
+(it sets no retention: a file it would retain is checked as if it were); it lists each day with
+what would go and why it is safe, or why it is kept. `--day YYYY-MM-DD` takes one day only.
 A release that fails verification (a changed or missing object, rows that differ from the store)
 stops the run with exit status 1, and nothing more is evicted until it is resolved.
 
@@ -413,8 +422,9 @@ tables. Afterwards:
 - `market-query` with an archive (`Store::with_archive`) answers exactly as before, since the
   batches up to B come from the release. Without one (`Store::new`), a request that needs an
   evicted batch fails with `ReadError::Evicted` rather than answer without its rows.
-- A batch that would recompute an evicted day (a late correction to it, a review of one of its
-  files) is not projected: the projector stops there with `ProjectError::Evicted`, visible as
+- A batch that would recompute an evicted day (a late correction to it, a quote of a minute
+  whose late quotes were received on an evicted day, a review of one of its files) is not
+  projected: the projector stops there with `ProjectError::Evicted`, visible as
   I − Q, because rebuilding a day's serving rows from the archive is not implemented yet. Keep
   `evict.keep_days` beyond the time your feeds take to correct a day.
 - `markets-archive --restore-catalog` still verifies a restored release: an evicted day of it is
@@ -473,6 +483,8 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `evict.url` | string | unset | the database login that evicts (the `markets_evict` role), as `database.url` and in the same database; unset, `database.url` | `"postgresql://markets_evict@db.example.com:5432/markets?sslmode=require"` |
 | `evict.password_env` | string | unset | the environment variable that holds that login's password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `evict.url` is unset) | `"MARKETS_EVICT_PASSWORD"` |
 | `evict.keep_days` | integer, 1 to 36500 | required | whole UTC days of event rows `markets-evict` keeps in the store, today included; an older day is evicted once verified releases hold every row of it | `60` |
+| `evict.retain_days` | integer, 1 to 36500 | required | days for which `markets-evict` puts every release file of a day it evicts under S3 Object Lock retention (extended, never shortened), so the archive's copy cannot be deleted when the store's goes; the bucket must have Object Lock enabled | `3650` |
+| `evict.retention_mode` | string | `"governance"` | the Object Lock mode of that retention: `governance` (a user with the bypass permission can still delete) or `compliance` (nobody can until it ends) | `"compliance"` |
 | `evict.lock_timeout_seconds` | integer, 1 to 600 | `5` | how long `markets-evict` waits for readers and writers of the store to let it drop a day; while it waits, new ones wait behind it | `10` |
 | `retention.days` | integer, 1 to 36500 | unset | drop rows, their day summaries and per-minute aggregates older than this many whole UTC days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
