@@ -54,6 +54,9 @@ pub enum Failure {
     Feed(market_core::IdError),
     /// The store's schema is not the one this build writes: not migrated, newer or changed.
     Schema(MigrationError),
+    /// The PostgreSQL client refused the connection as configured (a password the server asks
+    /// for and the configuration does not give, say): no retry can succeed.
+    Connection(String),
     /// A worker panicked; the others were stopped.
     Worker(&'static str),
 }
@@ -66,6 +69,7 @@ impl fmt::Display for Failure {
             Self::Signals(error) => write!(f, "installing the signal handlers: {error}"),
             Self::Feed(error) => write!(f, "collector.feeds: {error}"),
             Self::Schema(error) => write!(f, "{error}; run `markets-engine migrate` with this build"),
+            Self::Connection(error) => write!(f, "database.url, database.password_env: {error}"),
             Self::Worker(name) => write!(f, "the {name} failed"),
         }
     }
@@ -197,9 +201,17 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
             committed.ring();
         });
         let http = scope.spawn(|| {
-            http::serve(&server, &http_stop, &health, || {
-                scrape(&database, &health, &scheduler.feed_usage())
-            });
+            let scrape_database = database.clone();
+            http::serve(
+                &server,
+                &http_stop,
+                &health,
+                || match health.phase() {
+                    Phase::Starting => Err("starting".to_owned()),
+                    Phase::Running | Phase::Stopping | Phase::Failed => Ok(scheduler.feed_usage()),
+                },
+                move |usage| scrape(&scrape_database, &usage),
+            );
         });
 
         let result = match wait_for_store(&database, &health, stop) {
@@ -211,7 +223,7 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
                         let _guard = StopOnExit::new("collector", &health, stop, &committed);
                         let report = collector.run(&scheduler, stop, |report| {
                             log_round(report);
-                            health.set_recovered();
+                            health.round_done(report);
                         });
                         tracing::info!(
                             committed = report.committed,
@@ -234,9 +246,9 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
                 result
             }
             Ok(false) => Ok(()),
-            Err(error) => {
+            Err(failure) => {
                 health.set_phase(Phase::Failed);
-                Err(Failure::Schema(error))
+                Err(failure)
             }
         };
         // Ends the watcher above when the engine stops on its own (a failure).
@@ -284,7 +296,9 @@ impl Drop for StopOnExit<'_> {
 
 /// Waits until the database answers and its schema is this build's: `Ok(true)`, or `Ok(false)`
 /// when stopped first.
-fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<bool, MigrationError> {
+/// A refusal that no retry can change (the schema, or a connection the client refuses as
+/// configured) stops the start.
+fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<bool, Failure> {
     let mut backoff = Duration::from_secs(1);
     loop {
         let problem = match database.connect() {
@@ -294,8 +308,11 @@ fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<b
                     return Ok(true);
                 }
                 Err(MigrationError::Database(error)) => describe(&error),
-                Err(refused) => return Err(refused),
+                Err(refused) => return Err(Failure::Schema(refused)),
             },
+            Err(error) if database::is_configuration(&error) => {
+                return Err(Failure::Connection(describe(&error)));
+            }
             Err(error) => describe(&error),
         };
         tracing::warn!(error = %problem, retry_in_seconds = backoff.as_secs(), "waiting for the database");
@@ -309,12 +326,8 @@ fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<b
 /// One scrape: the heads and each feed's day under one snapshot, with the scheduler's sample.
 fn scrape(
     database: &Database,
-    health: &Health,
     usage: &BTreeMap<market_core::FeedId, market_ingest::FeedUsage>,
 ) -> Result<String, String> {
-    if health.phase() == Phase::Starting {
-        return Err("starting".to_owned());
-    }
     let now = SystemClock.now();
     let day = FileDate::utc(now);
     let database_error = |error: postgres::Error| format!("reading the store: {}", describe(&error));

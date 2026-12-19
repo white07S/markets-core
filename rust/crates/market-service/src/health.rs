@@ -12,6 +12,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use market_ingest::{Report, Stage};
+
 /// Where the engine is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -70,14 +72,32 @@ impl Health {
         self.database.store(answered, Ordering::SeqCst);
     }
 
-    /// Records that the collector recovered the landing area and finished its first round.
-    pub fn set_recovered(&self) {
-        self.recovered.store(true, Ordering::SeqCst);
+    /// Takes a collector round's report: recovery is complete at the first round that ends with
+    /// nothing queued or being committed and no file left to retry (no failure to land, recover
+    /// or commit one). A round whose files are still being committed does not count.
+    pub fn round_done(&self, report: &Report) {
+        let unfinished = report
+            .failures
+            .iter()
+            .any(|failure| matches!(failure.stage, Stage::Land | Stage::Recover | Stage::Ledger));
+        if report.queue.files == 0 && !unfinished {
+            self.recovered.store(true, Ordering::SeqCst);
+        }
     }
 
-    /// Records that the projector reached I once since the start.
-    pub fn set_caught_up(&self) {
-        self.caught_up.store(true, Ordering::SeqCst);
+    /// Whether recovery is complete; read before a projector step, for [`Health::up_to_date`].
+    #[must_use]
+    pub fn recovered(&self) -> bool {
+        self.recovered.load(Ordering::SeqCst)
+    }
+
+    /// Records that a projector step found Q = I. It counts as the backlog projected only if the
+    /// step began after recovery was complete (`recovered_before`): a step that began earlier
+    /// may have run before the recovered files were committed.
+    pub fn up_to_date(&self, recovered_before: bool) {
+        if recovered_before {
+            self.caught_up.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The liveness answer.
@@ -116,6 +136,9 @@ impl Health {
 
 #[cfg(test)]
 mod tests {
+    use market_core::FeedId;
+    use market_ingest::{Failure, Report, Stage};
+
     use super::{Health, Phase};
 
     #[test]
@@ -126,8 +149,8 @@ mod tests {
         health.set_phase(Phase::Running);
         assert_eq!(health.ready().reason, "database unavailable");
         health.set_database(true);
-        health.set_recovered();
-        health.set_caught_up();
+        health.round_done(&Report::default());
+        health.up_to_date(true);
         assert!(health.ready().ok);
         health.set_phase(Phase::Stopping);
         assert_eq!(health.ready().reason, "stopping");
@@ -140,13 +163,46 @@ mod tests {
         health.set_phase(Phase::Running);
         health.set_database(true);
         assert_eq!(health.ready().reason, "recovering");
-        health.set_recovered();
+        health.round_done(&Report::default());
         assert_eq!(health.ready().reason, "projecting the backlog");
-        health.set_caught_up();
+        health.up_to_date(health.recovered());
         assert!(health.ready().ok);
         // Both are once per start: a later lag is the metrics' business, not readiness's.
         health.set_database(false);
         assert_eq!(health.ready().reason, "database unavailable");
+    }
+
+    /// The race of a restart with a kept file not yet committed and Q = I: the projector finds
+    /// itself up to date before the file commits, and the collector's first round ends while the
+    /// file is still being committed. Neither makes the engine ready.
+    #[test]
+    fn a_restart_is_not_ready_before_its_recovered_files_are_committed_and_projected() {
+        let health = Health::default();
+        health.set_phase(Phase::Running);
+        health.set_database(true);
+        // The projector's step began before recovery was complete.
+        let before = health.recovered();
+        let mut round = Report::default();
+        round.queue.files = 1;
+        health.round_done(&round);
+        health.up_to_date(before);
+        assert_eq!(health.ready().reason, "recovering");
+        // The commit failed: the file waits for the next round.
+        round.queue.files = 0;
+        round.failures.push(Failure {
+            feed: FeedId::parse("example-pre").unwrap(),
+            name: None,
+            stage: Stage::Ledger,
+            message: "database unreachable".to_owned(),
+        });
+        health.round_done(&round);
+        assert_eq!(health.ready().reason, "recovering");
+        // Committed at the next round: recovered, but the earlier step does not count.
+        health.round_done(&Report::default());
+        health.up_to_date(before);
+        assert_eq!(health.ready().reason, "projecting the backlog");
+        health.up_to_date(health.recovered());
+        assert!(health.ready().ok);
     }
 
     #[test]

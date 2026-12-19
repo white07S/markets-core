@@ -12,6 +12,7 @@ use std::str::FromStr;
 
 use market_collector::SettingsError;
 use market_collector::document::{Document, Section};
+use postgres::config::{SslMode, SslNegotiation};
 
 /// The port `engine.port` defaults to.
 pub const DEFAULT_PORT: u16 = 8100;
@@ -150,7 +151,8 @@ fn database(
 
 /// The address rules the PostgreSQL client applies only when it connects, checked here so a
 /// connection it can never make is refused at start, naming the option: a host or an address,
-/// as many addresses as hosts when both are given, and one port for all or one per host.
+/// as many addresses as hosts when both are given, one port for all or one per host, direct TLS
+/// negotiation only with `sslmode=require`, and a host name for a required TLS handshake.
 fn check_addresses(config: &postgres::Config) -> Result<(), &'static str> {
     let (hosts, addresses, ports) = (
         config.get_hosts().len(),
@@ -165,6 +167,19 @@ fn check_addresses(config: &postgres::Config) -> Result<(), &'static str> {
     }
     if ports > 1 && ports != hosts.max(addresses) {
         return Err("gives more than one port, but not one per host");
+    }
+    let tls = config.get_ssl_mode();
+    if tls == SslMode::Prefer && config.get_ssl_negotiation() == SslNegotiation::Direct {
+        return Err("sslnegotiation=direct needs sslmode=require");
+    }
+    let named = config
+        .get_hosts()
+        .iter()
+        .any(|host| matches!(host, postgres::config::Host::Tcp(_)));
+    if tls == SslMode::Require && !named {
+        return Err(
+            "sslmode=require needs a host name to check the certificate against; give host as well as hostaddr",
+        );
     }
     Ok(())
 }
@@ -330,10 +345,18 @@ mod tests {
             "postgresql://db.example.com:5432,db.example.org:5432,db.example.net/m?port=1,2",
             // Two hosts, one address.
             "host=a.example.com,b.example.com hostaddr=127.0.0.1 dbname=m",
+            // Direct TLS needs sslmode=require; the client refuses it with prefer, the default.
+            "postgresql://db.example.com/m?sslnegotiation=direct",
+            "postgresql://db.example.com/m?sslnegotiation=direct&sslmode=prefer",
+            // TLS required but no host name to check the certificate against.
+            "hostaddr=127.0.0.1 dbname=m sslmode=require",
         ] {
             let error = parse(&format!("[database]\nurl = \"{url}\"\n")).unwrap_err();
             assert!(error.starts_with("database.url: "), "{url}: {error}");
         }
+        parse("[database]\nurl = \"postgresql://db.example.com/m?sslnegotiation=direct&sslmode=require\"\n")
+            .unwrap();
+        parse("[database]\nurl = \"hostaddr=127.0.0.1 dbname=m\"\n").unwrap();
         // As many ports as hosts, or one for all, is fine.
         parse("[database]\nurl = \"host=a.example.com,b.example.com port=5432,5433 dbname=m\"\n").unwrap();
         parse("[database]\nurl = \"host=a.example.com,b.example.com port=5432 dbname=m\"\n").unwrap();

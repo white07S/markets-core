@@ -27,6 +27,11 @@ no stable API: a minor version may change any public item, and the entry says ho
 - Store migration 5 lets the group roles (`markets_ingest`, `markets_read`, `markets_publish`,
   `markets_evict`) read `ingestion.schema_version`, so a program logged in with one of them can
   check the schema at start.
+- `markets-engine` refuses at start a TLS setting the PostgreSQL client would refuse only when
+  connecting, and stops at once on a connection it refuses as configured; it is ready only once
+  every recovered file is committed and projected; a scrape blocked on a silent store holds up
+  its stop for 2 s at most. The scheduler keeps the time a file was first listed when its
+  download is retried.
 - The Rust readers of `markets.toml` name the key in every refusal and never quote a value;
   messages change from serde's (`unknown field ...`, `invalid type ...`) to the Python programs'
   form (`collector.concurency: unknown option`, `collector.concurrency: must be an integer`).

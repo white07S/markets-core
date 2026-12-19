@@ -59,3 +59,44 @@ impl Database {
         self.config.connect(self.tls.clone())
     }
 }
+
+/// Whether the client refused to connect because of its configuration (no host, a password the
+/// server asks for and none given, a TLS mode it cannot use), which no retry changes, rather than
+/// because the server could not be reached. The client tells it only by its kind's text, which
+/// it prints without the cause; the tests below pin that for the client this build uses.
+pub(crate) fn is_configuration(error: &postgres::Error) -> bool {
+    error.as_db_error().is_none() && error.to_string() == "invalid configuration"
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use postgres::NoTls;
+
+    use super::is_configuration;
+
+    #[test]
+    fn a_refusal_of_the_configuration_is_told_from_an_unreachable_server() {
+        // No host: refused by the client before any connection.
+        let error = postgres::Config::new().dbname("m").connect(NoTls).err().unwrap();
+        assert!(is_configuration(&error), "{error}");
+
+        // Nothing listens: the server is unreachable, which a retry may change.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = postgres::Config::new()
+            .host("127.0.0.1")
+            .port(port)
+            .dbname("m")
+            .connect_timeout(Duration::from_secs(2))
+            .connect(NoTls)
+            .err()
+            .unwrap();
+        assert!(!is_configuration(&error), "{error}");
+    }
+}

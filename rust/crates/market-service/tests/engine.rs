@@ -121,6 +121,31 @@ fn without_a_database_it_is_live_not_ready_and_stops_when_asked() {
 }
 
 #[test]
+fn a_connection_the_client_refuses_as_configured_stops_the_start() {
+    let originals = tempfile::tempdir().unwrap();
+    let port = free_port();
+    // No host: the client refuses it whatever the server does; no retry can change that.
+    let mut database = postgres::Config::new();
+    database.dbname("markets");
+    let settings = settings("http://127.0.0.1:9/api/web", originals.path(), port, database);
+    let stop = Stop::default();
+    let (done, outcome) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| done.send(run_until(&settings, &stop)).unwrap());
+        let result = outcome.recv_timeout(Duration::from_secs(20));
+        stop.stop();
+        let error = result.expect("still retrying after 20 s").unwrap_err();
+        assert!(matches!(error, Failure::Connection(_)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .starts_with("database.url, database.password_env: invalid configuration: "),
+            "{error}"
+        );
+    });
+}
+
+#[test]
 fn a_port_in_use_is_refused_naming_the_options() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
@@ -175,55 +200,83 @@ fn serve_feed(server: &tiny_http::Server, stop: &Stop) {
     }
 }
 
-/// A database of its own on the test server, dropped with the store's roles at the end.
+/// A database of its own on the test server. It drops, at the end, only what it created: the
+/// database, the store's roles (which it checked were absent before migrating), and the login
+/// once it has created it.
 struct Scratch {
     server: Client,
     config: postgres::Config,
+    login_created: bool,
 }
 
 const SCRATCH: &str = "markets_engine_test";
 /// The engine's login: it holds `markets_ingest` and nothing else, as the store's README says.
 const LOGIN: &str = "markets_engine_test_login";
 
+/// The test server's URL; `None` when unset (the test is skipped).
+fn test_server() -> Option<postgres::Config> {
+    match env::var("MARKETS_TEST_DATABASE_URL") {
+        Ok(url) => {
+            assert!(!url.trim().is_empty(), "MARKETS_TEST_DATABASE_URL is empty");
+            Some(url.parse().unwrap())
+        }
+        Err(env::VarError::NotPresent) => {
+            eprintln!("Skipping the TimescaleDB test: MARKETS_TEST_DATABASE_URL is unset");
+            None
+        }
+        Err(error) => panic!("MARKETS_TEST_DATABASE_URL: {error}"),
+    }
+}
+
 impl Scratch {
-    fn create() -> Option<Self> {
-        let url = match env::var("MARKETS_TEST_DATABASE_URL") {
-            Ok(url) => url,
-            Err(env::VarError::NotPresent) => {
-                eprintln!("Skipping the TimescaleDB test: MARKETS_TEST_DATABASE_URL is unset");
-                return None;
-            }
-            Err(error) => panic!("MARKETS_TEST_DATABASE_URL: {error}"),
-        };
-        assert!(!url.trim().is_empty(), "MARKETS_TEST_DATABASE_URL is empty");
-        let server_config: postgres::Config = url.parse().unwrap();
-        let mut server = server_config.connect(NoTls).unwrap();
+    /// Refuses a cluster where any role it would create exists, before creating anything.
+    fn create(server_config: postgres::Config) -> Result<Self, String> {
+        let mut server = server_config.connect(NoTls).map_err(|error| error.to_string())?;
+        let ours: Vec<&str> = ROLES.iter().copied().chain([LOGIN]).collect();
         let taken: i64 = server
             .query_one(
                 "SELECT count(*) FROM pg_roles WHERE rolname = ANY($1)",
-                &[&ROLES.as_slice()],
+                &[&ours.as_slice()],
             )
-            .unwrap()
+            .map_err(|error| error.to_string())?
             .get(0);
-        assert_eq!(
-            taken, 0,
-            "the store's migration creates the markets_* roles; run on a cluster without them"
-        );
+        if taken > 0 {
+            return Err(format!(
+                "the test creates the roles {}; run it on a cluster without them",
+                ours.join(", ")
+            ));
+        }
         server
             .batch_execute(&format!("CREATE DATABASE {SCRATCH}"))
-            .unwrap();
+            .map_err(|error| error.to_string())?;
         let mut config = server_config;
         config.dbname(SCRATCH);
-        Some(Self { server, config })
+        Ok(Self {
+            server,
+            config,
+            login_created: false,
+        })
+    }
+
+    /// Creates the engine's login, holding only `markets_ingest`.
+    fn create_login(&mut self, password: &str) {
+        self.server
+            .batch_execute(&format!(
+                "CREATE ROLE {LOGIN} LOGIN PASSWORD '{password}' IN ROLE markets_ingest"
+            ))
+            .unwrap();
+        self.login_created = true;
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for cleanup in [
-            format!("DROP DATABASE IF EXISTS {SCRATCH} WITH (FORCE)"),
-            format!("DROP ROLE IF EXISTS {LOGIN}, {}", ROLES.join(", ")),
-        ] {
+        let mut cleanups = vec![format!("DROP DATABASE IF EXISTS {SCRATCH} WITH (FORCE)")];
+        if self.login_created {
+            cleanups.push(format!("DROP ROLE IF EXISTS {LOGIN}"));
+        }
+        cleanups.push(format!("DROP ROLE IF EXISTS {}", ROLES.join(", ")));
+        for cleanup in cleanups {
             if let Err(error) = self.server.batch_execute(&cleanup) {
                 eprintln!("could not clean up: {cleanup}: {error}");
             }
@@ -233,9 +286,21 @@ impl Drop for Scratch {
 
 #[test]
 fn a_feed_is_taken_in_committed_and_projected() {
-    let Some(scratch) = Scratch::create() else {
+    let Some(server_config) = test_server() else {
         return;
     };
+    // A login of the same name that someone else made is refused, never taken over or dropped.
+    let mut server = server_config.connect(NoTls).unwrap();
+    server
+        .batch_execute(&format!("CREATE ROLE {LOGIN} NOLOGIN"))
+        .unwrap();
+    let refused = Scratch::create(server_config.clone()).err();
+    server.batch_execute(&format!("DROP ROLE {LOGIN}")).unwrap();
+    assert!(
+        refused.is_some_and(|why| why.contains(LOGIN)),
+        "a cluster with the login is refused"
+    );
+    let mut scratch = Scratch::create(server_config).unwrap();
     let originals = tempfile::tempdir().unwrap();
     let feed = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let feed_url = format!("http://{}/api/web", feed.server_addr().to_ip().unwrap());
@@ -250,11 +315,7 @@ fn a_feed_is_taken_in_committed_and_projected() {
     market_service::migrate(&settings).unwrap();
     market_service::migrate(&settings).unwrap();
     let mut client = scratch.config.connect(NoTls).unwrap();
-    client
-        .batch_execute(&format!(
-            "CREATE ROLE {LOGIN} LOGIN PASSWORD 'example-password' IN ROLE markets_ingest"
-        ))
-        .unwrap();
+    scratch.create_login("example-password");
     let mut settings = settings;
     settings
         .database

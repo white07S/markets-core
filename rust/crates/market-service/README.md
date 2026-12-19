@@ -43,8 +43,9 @@ place).
 
 - `database.url` is read by the Rust PostgreSQL client, which takes libpq URLs and `key=value`
   strings with the options it knows; one it does not know is refused at start, and so is an
-  address the client would refuse only when it connects (more than one port but not one per
-  host, a different number of hosts and `hostaddr`s). The password
+  address or TLS setting the client would refuse only when it connects (more than one port but
+  not one per host, a different number of hosts and `hostaddr`s, `sslnegotiation=direct`
+  without `sslmode=require`, `sslmode=require` without a host name). The password
   comes from `database.password_env`, or else from `PGPASSWORD`; `~/.pgpass` is not read. With
   `sslmode=prefer` (the default) or `require`, the server's certificate is verified against the
   Mozilla roots and its host name, which is stricter than libpq: a server with a self-signed
@@ -56,16 +57,21 @@ place).
 **Start.** It listens on `engine.host:engine.port` at once, then waits for the database (not
 ready meanwhile, retrying with a pause up to 30 s) and checks the store's schema
 (`market_store::verify`): a schema not migrated, newer than this build or changed stops it with
-exit status 1, naming `markets-engine migrate`. Then the collector, after recovering the landing
-area, and the projector start. It is ready once the collector has finished its first round
-(recovery included) and the projector has projected the backlog it found (Q reached I once);
+exit status 1, naming `markets-engine migrate`; so does a connection the client refuses as
+configured (a password the server asks for and the configuration does not give, say), since no
+retry can change it. Then the collector, after recovering the landing area, and the projector
+start. It is ready once a collector round has ended with nothing queued or being committed and
+no file left to retry (so every recovered file is committed), and a projector step begun after
+that found Q = I;
 later lag shows in the metrics as I − Q, not as readiness, so a busy engine is not taken out of
 service.
 
 **Stop.** On SIGTERM or SIGINT it is no longer ready; the collector finishes its round (the files
 it kept are committed) and the projector its batch; then the endpoints close and it exits 0. A
 harder stop loses nothing: the landing area and the ledger hold what was kept, and the next
-start takes it up. A worker that panics stops the others and the engine exits 1.
+start takes it up. A scrape still waiting on a store that stopped answering holds the stop up
+for 2 s at most, then is left to end with the process. A worker that panics stops the others
+and the engine exits 1.
 
 ## Endpoints
 
@@ -77,7 +83,8 @@ start takes it up. A worker that panics stops the others and the engine exits 1.
 
 Health is answered from memory, at once, on the endpoints' own thread; a scrape reads the store
 on a thread of its own, one at a time, and one that comes while another runs is turned away. So
-a store that stops answering, even during a connection attempt, never holds up a health probe.
+a store that stops answering, even during a connection attempt, never holds up a health probe
+and holds up the stop for 2 s at most.
 The endpoints carry no secret and change nothing; publish them only where the monitoring needs
 them.
 
