@@ -143,41 +143,27 @@ CREATE TABLE IF NOT EXISTS trades (
 SELECT create_hypertable('trades', by_range('published', INTERVAL '1 day'), if_not_exists => true);
 ALTER TABLE trades ADD COLUMN IF NOT EXISTS published_estimated boolean NOT NULL DEFAULT false;
 
--- Whether file_days describes the file's rows: set by the collector as it takes a file in. It is
--- required and has no default, so a collector from before file_days, which does not set it,
--- cannot take a file in once this has run: its load fails and is retried by a current one.
+-- Whether file_days describes the file's rows: set by the collector as it takes a file in.
+-- markets-migrate describes the rows of files taken in before this column (migrate.py, "Held
+-- days"), then requires it.
 ALTER TABLE files ADD COLUMN IF NOT EXISTS days_recorded boolean;
--- Upgrading: describe the rows of the files taken in before, once, then require the column.
--- The lock lets loads in progress finish and holds new ones until the column is required, so
--- no file is taken in between the description and the requirement. This reads every row and
--- can take minutes on a large database; later runs find the column required and skip it.
-DO $$
+-- A collector of an earlier release does not set it. Its load is refused, whole, with a message
+-- that says what to do, before the column is required (a not-null error would not say). From here
+-- on no file without its description is taken in, so describing the ones before needs no lock.
+CREATE OR REPLACE FUNCTION files_refuse_older_collector() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF (SELECT NOT attnotnull FROM pg_attribute
-        WHERE attrelid = 'files'::regclass AND attname = 'days_recorded') THEN
-        LOCK TABLE files IN SHARE MODE;
-        INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)
-        SELECT r.feed, r.file, r.day, r.n, r.first_at, r.last_at, format('%I.%I', c.chunk_schema, c.chunk_name)
-        FROM (
-            SELECT 'quotes' AS tbl, feed, file, (ts AT TIME ZONE 'UTC')::date AS day,
-                   count(*) AS n, min(ts) AS first_at, max(ts) AS last_at
-            FROM quotes GROUP BY 1, 2, 3, 4
-            UNION ALL
-            SELECT 'trades', feed, file, (published AT TIME ZONE 'UTC')::date,
-                   count(*), min(published), max(published)
-            FROM trades GROUP BY 1, 2, 3, 4
-        ) r
-        JOIN files f ON f.feed = r.feed AND f.name = r.file AND f.days_recorded IS NULL
-        JOIN timescaledb_information.chunks c
-            ON format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = r.tbl::regclass
-           AND c.range_start <= r.day::timestamp AT TIME ZONE 'UTC'
-           AND c.range_end > r.day::timestamp AT TIME ZONE 'UTC'
-        ON CONFLICT DO NOTHING;
-        UPDATE files SET days_recorded = true WHERE days_recorded IS NULL;
-        ALTER TABLE files ALTER COLUMN days_recorded SET NOT NULL;
+    IF NEW.days_recorded IS NULL THEN
+        RAISE EXCEPTION 'file % of feed % was sent by a collector older than this database''s schema',
+            NEW.name, NEW.feed
+            USING ERRCODE = 'object_not_in_prerequisite_state',
+                  HINT = 'Restart the collector on the markets-core release that ran markets-migrate.'
+                         ' Nothing of this file was kept; the restarted collector takes it in.';
     END IF;
+    RETURN NEW;
 END
 $$;
+CREATE OR REPLACE TRIGGER files_refuse_older_collector BEFORE INSERT ON files
+    FOR EACH ROW EXECUTE FUNCTION files_refuse_older_collector();
 
 -- One instrument's rows in time order, before a chunk is compressed (compressed chunks are
 -- already segmented by feed and ISIN).

@@ -36,6 +36,17 @@ no stable API: a minor version may change any public item, and the entry says ho
   uploader's PUT may have overtaken it; only the object's age does.
 - When a file that failed to load loads later, its `uploaded_at`, `remote_sha256` and `put_at`
   move with it to `files` or `file_versions`, so a verified upload is not sent again.
+- A collector of an earlier release that is still running after `markets-migrate` has its loads
+  refused with "file … was sent by a collector older than this database's schema" and a hint to
+  restart it on the new release, instead of a not-null error on `files.days_recorded`.
+- Upgrading from schema version 4 or earlier describes the rows held (`file_days`) one UTC day at a
+  time, logging each day and how many are left, and no longer holds loads back while it does.
+  The rebuild of the serving summaries logs how many days are left too.
+- A retention change that fails schedules again the older version's policies it paused, instead of
+  leaving them paused until the next `markets-migrate`.
+- `markets-sizes` reports `file_days`.
+- docs/DESIGN.md records the decision to keep day summaries per kind of row (`quotes_day`,
+  `trades_day`) rather than `feed_day`, `instrument_day`, `venue_day` and `currency_day`.
 
 ## [0.2.1] - 2026-12-19
 

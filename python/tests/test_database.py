@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+import warnings
 from base64 import b64encode
 from collections import defaultdict
 from contextlib import nullcontext
@@ -178,6 +179,21 @@ def test_a_retention_change_that_fails_halfway_changes_nothing(conn, monkeypatch
     assert set(_retention(conn).values()) == {"30 days"} and len(_retention(conn)) == 4
 
 
+def test_a_retention_change_that_fails_schedules_the_old_policies_it_paused_again(conn, monkeypatch):
+    """An older version's policies on the rows are paused before the change; when it fails they
+    run again as before, not only from the next markets-migrate."""
+    for table in ("quotes", "trades"):
+        conn.execute("SELECT add_retention_policy(%s, INTERVAL '30 days')", [table])
+        conn.execute("CALL add_columnstore_policy(%s, after => INTERVAL '1 day')", [table])
+    before = scheduled(conn, "quotes") + scheduled(conn, "trades")
+    assert len(before) == 4 and all(on for _, on in before)
+    monkeypatch.setattr(migrate, "RETAINED", ("quotes", "trades", "no_such_table"))
+    with pytest.raises(psycopg.Error) as failed:
+        migrate.apply_retention(conn, 90)
+    assert not getattr(failed.value, "__notes__", None)
+    assert scheduled(conn, "quotes") + scheduled(conn, "trades") == before
+
+
 def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn, store):
     pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
     assert len(store(conn, pre, PRE_FILE, PRE).rows) == 3
@@ -280,9 +296,21 @@ def test_a_trade_published_after_midnight_is_listed_on_its_own_day(conn, store):
 
 
 def before_file_days(conn) -> None:
-    """Back to a database from before file_days: no entries and no files.days_recorded."""
+    """Back to a database from before file_days: no entries, no files.days_recorded and nothing
+    that refuses an older collector."""
     conn.execute("DELETE FROM file_days")
+    conn.execute("DROP TRIGGER files_refuse_older_collector ON files")
     conn.execute("ALTER TABLE files DROP COLUMN days_recorded")
+
+
+def undescribed(conn) -> list[dict]:
+    """Back to a database part way through the upgrade to file_days: the column is there and
+    nothing is described yet. Returns the entries that were there."""
+    entries = conn.execute("SELECT * FROM file_days ORDER BY feed, name, day").fetchall()
+    conn.execute("DELETE FROM file_days")
+    conn.execute("ALTER TABLE files ALTER COLUMN days_recorded DROP NOT NULL")
+    conn.execute("UPDATE files SET days_recorded = NULL")
+    return entries
 
 
 def legacy_store(conn, feed, name: str, text: str) -> None:
@@ -323,16 +351,18 @@ def test_upgrading_describes_the_rows_already_held(conn, store):
 
 
 def test_a_collector_from_before_file_days_cannot_take_a_file_in_after_the_upgrade(conn, store):
-    """Its file would hold rows the listing never counts. Its load fails whole instead, and a
-    current collector takes the file in."""
+    """Its file would hold rows the listing never counts. Its load fails whole instead, with a
+    message that says what to do, and a current collector takes the file in."""
     pre = BY_ID["lse-pre"]
     store(conn, pre, PRE_FILE, PRE)
     before_file_days(conn)
     migrate.migrate(conn, None)
 
     late = "XLON-pre-2026-01-05T10_05.csv"
-    with pytest.raises(psycopg.errors.NotNullViolation):
+    with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState, match="collector older than") as refused:
         legacy_store(conn, pre, late, PRE.replace("10:00:", "10:05:"))
+    assert late in str(refused.value)
+    assert "Restart the collector" in refused.value.diag.message_hint
     assert count(conn, "SELECT count(*) AS n FROM quotes WHERE file = %s", late) == 0
 
     store(conn, pre, late, PRE.replace("10:00:", "10:05:"))
@@ -1126,7 +1156,7 @@ def oid(conn, name: str) -> int:
 
 def test_sizes_without_data_has_no_daily_average_or_raw_estimate(conn):
     report = sizes.report(conn)
-    for name in ("files", *migrate.RETAINED):
+    for name in ("files", "file_days", *migrate.RETAINED):
         assert report[name]["days_held"] == 0 and report[name]["per_day"] is None
     for name in ("quotes", "trades"):
         assert report[name]["chunks"] == []
@@ -1201,6 +1231,7 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, c
     report = json.loads(capsys.readouterr().out)
     assert set(report) == {
         "files",
+        "file_days",
         "file_versions",
         "unloaded_originals",
         "instruments",
@@ -1221,7 +1252,7 @@ def test_sizes_with_compressed_and_uncompressed_days(conn, store, monkeypatch, c
     for row in [*report.values(), first, last]:
         assert row["total_bytes"] == row["table_bytes"] + row["index_bytes"] + row["toast_bytes"] > 0
         assert row["index_bytes"] > 0 and row["toast_bytes"] >= 0
-    for name in ("files", *migrate.RETAINED):
+    for name in ("files", "file_days", *migrate.RETAINED):
         row = report[name]
         assert row["table_bytes"] > 0
         days = 1 if name.startswith("trades") else 2
@@ -1950,3 +1981,228 @@ def test_retention_keeps_the_summaries_of_rows_a_longer_chunk_still_holds(conn, 
     cut = at.replace(hour=0) + timedelta(days=1)
     assert count(conn, "SELECT count(*) AS n FROM trades WHERE published < %s", cut) >= 1
     assert summaries(conn) == recomputed(conn)
+
+
+def quotes_text(*lines: tuple[str, str, float]) -> str:
+    """A pre-trade file of (time, ISIN, bid) lines, in the layout of PRE."""
+    header = PRE.splitlines()[0]
+    return (
+        header
+        + "\n"
+        + "".join(f"{t};1;5;0;{bid};0;100;0;{bid + 1};0;100;3;{isin}\n" for t, isin, bid in lines)
+    )
+
+
+def test_files_of_one_feed_with_overlapping_minutes_load_at_the_same_time(conn, store):
+    """Pairs of files of one feed whose rows fall in the same minutes, for the same instruments,
+    with ties in time, are released together (each pair of quotes and of trades on its own
+    connection): none fails or waits on the other for good, and the summaries equal a
+    recomputation, the last quote and the close coming from the later file of a tie."""
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    day = date(2026, 1, 5)
+    for round in range(10):
+        m = 2 * round
+        a, b = f"11:{m:02d}", f"11:{m + 1:02d}"
+        loads = [
+            (pre, f"XLON-pre-2026-01-05T11_{m:02d}.csv",
+             quotes_text((f"2026-01-05T{a}:10Z", "ZZ0000000001", 10), (f"2026-01-05T{b}:20Z", "ZZ0000000001", 11),
+                         (f"2026-01-05T{b}:30Z", "ZZ0000000002", 20))),
+            (pre, f"XLON-pre-2026-01-05T11_{m + 1:02d}.csv",
+             quotes_text((f"2026-01-05T{a}:50Z", "ZZ0000000001", 12), (f"2026-01-05T{b}:30Z", "ZZ0000000002", 21),
+                         (f"2026-01-05T{b}:40Z", "ZZ0000000001", 13))),
+            (post, f"XLON-post-2026-01-05T11_{m:02d}.csv",
+             trades_file(f"ZZ0000000001;10;5;GBP;XLON;2026-01-05T{a}:10Z",
+                         f"ZZ0000000001;11;5;GBP;XLON;2026-01-05T{b}:30Z")),
+            (post, f"XLON-post-2026-01-05T11_{m + 1:02d}.csv",
+             trades_file(f"ZZ0000000001;12;5;GBP;XLON;2026-01-05T{a}:50Z",
+                         f"ZZ0000000001;13;5;GBP;XLON;2026-01-05T{b}:30Z")),
+        ]  # fmt: skip
+        errors: list[psycopg.Error] = []
+        run = in_thread(errors)
+        connections = [connect() for _ in loads]
+        try:
+            with connect() as blocker:
+                # Hold the day, as a rebuild would, so that every load queues and all start at once.
+                blocker.execute("BEGIN")
+                blocker.execute(
+                    "SELECT pg_advisory_xact_lock(%s, %s)", [serving.LOCK, (day - serving.EPOCH).days]
+                )
+                threads = [run(store, c, *load) for c, load in zip(connections, loads, strict=True)]
+                for c in connections:
+                    wait_for_lock(conn, c.info.backend_pid, "a load")
+                blocker.execute("COMMIT")
+            for t in threads:
+                t.join(30)
+            assert not any(t.is_alive() for t in threads), "a load did not finish"
+            assert errors == []
+        finally:
+            for c in connections:
+                c.close()
+    assert count(conn, "SELECT count(*) AS n FROM quotes") == 10 * 6
+    assert count(conn, "SELECT count(*) AS n FROM trades") == 10 * 4
+    built = summaries(conn)
+    assert built == recomputed(conn)
+    [last] = [r for r in built["quotes_day"] if r["isin"] == "ZZ0000000002"]
+    assert (last["last_file"], last["bid"]) == ("XLON-pre-2026-01-05T11_19.csv", 21)
+    [traded] = built["trades_day"]
+    assert (traded["close_file"], traded["close"]) == ("XLON-post-2026-01-05T11_19.csv", 13)
+
+
+def test_an_upgrade_describes_a_file_an_older_collector_was_taking_in_as_it_started(conn, store):
+    """A load of an earlier release still in progress when markets-migrate starts: the upgrade
+    waits for it, then describes its rows with the rest."""
+    pre = BY_ID["lse-pre"]
+    store(conn, pre, PRE_FILE, PRE)
+    before_file_days(conn)
+    late = "XLON-pre-2026-01-05T10_05.csv"
+    errors: list[psycopg.Error] = []
+    run = in_thread(errors)
+    with connect() as migrator, connect() as old:
+        old.execute("BEGIN")
+        legacy_store(old, pre, late, PRE.replace("10:00:", "10:05:"))
+        upgrade = run(migrate.migrate, migrator, None)
+        wait_for_lock(conn, migrator.info.backend_pid, "the upgrade")
+        old.execute("COMMIT")
+        upgrade.join(60)
+        assert not upgrade.is_alive() and errors == []
+    days = conn.execute("SELECT name, day, rows FROM file_days ORDER BY name").fetchall()
+    assert [(d["name"], d["day"], d["rows"]) for d in days] == [
+        (PRE_FILE, date(2026, 1, 5), 3),
+        (late, date(2026, 1, 5), 3),
+    ]
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 5), 2, 6)]}
+
+
+def test_loads_go_on_while_an_upgrade_describes_the_rows_held(conn, store, caplog):
+    """The upgrade describes the rows held day by day without holding loads back: a current
+    collector's file of a day being described loads at once, an earlier release's is refused,
+    and when the upgrade ends every file is described, each once. It logs its progress."""
+    caplog.set_level("INFO", logger="markets_core.migrate")
+    pre = BY_ID["lse-pre"]
+    store(conn, pre, PRE_FILE, PRE)
+    store(conn, pre, "XLON-pre-2026-01-06T10_00.csv", pre_on("2026-01-06"))
+    entries = undescribed(conn)
+    assert [e["day"] for e in entries] == [date(2026, 1, 5), date(2026, 1, 6)]
+    errors: list[psycopg.Error] = []
+    run = in_thread(errors)
+    with connect() as describer, connect() as blocker:
+        # The second day's entry, not yet committed: the upgrade describes the first day and waits.
+        blocker.execute("BEGIN")
+        held = entries[1]
+        blocker.execute(
+            "INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)"
+            " VALUES (%(feed)s, %(name)s, %(day)s, %(rows)s, %(first_at)s, %(last_at)s, %(chunk)s)",
+            held,
+        )
+        upgrade = run(migrate.describe_held_days, describer)
+        wait_for_lock(conn, describer.info.backend_pid, "the upgrade")
+
+        current = "XLON-pre-2026-01-06T10_05.csv"
+        with connect() as other:
+            other.execute("SET lock_timeout = '5s'")
+            store(other, pre, current, pre_on("2026-01-06").replace("10:00:", "10:05:"))
+            with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState):
+                legacy_store(other, pre, "XLON-pre-2026-01-06T10_06.csv", pre_on("2026-01-06"))
+        assert upgrade.is_alive()
+        blocker.execute("ROLLBACK")
+        upgrade.join(30)
+        assert not upgrade.is_alive() and errors == []
+
+    after = conn.execute("SELECT * FROM file_days ORDER BY feed, name, day").fetchall()
+    assert [e for e in after if e["name"] != current] == entries
+    assert [(e["day"], e["rows"]) for e in after if e["name"] == current] == [(date(2026, 1, 6), 3)]
+    assert count(conn, "SELECT count(*) AS n FROM files WHERE days_recorded IS NULL") == 0
+    assert conn.execute(
+        "SELECT attnotnull FROM pg_attribute WHERE attrelid = 'files'::regclass AND attname = 'days_recorded'"
+    ).fetchone()["attnotnull"]
+    progress = [r.getMessage() for r in caplog.records if r.name == "markets_core.migrate"]
+    assert any("day 1 of 2" in m for m in progress) and any("day 2 of 2" in m for m in progress), progress
+    assert listed(conn) == {"lse-pre": [(date(2026, 1, 6), 2, 6), (date(2026, 1, 5), 1, 3)]}
+
+
+def test_a_large_database_is_summarised_and_described_in_bounded_time_and_reads_a_day_fast(conn, store):
+    """Fourteen days of a quote feed and a trade feed, a file per minute, as an earlier release
+    left them: no summaries, nothing described. The upgrade's two backfills run within bounds, a
+    file still loads quickly into the large database, and a whole day's reads stay fast. The
+    bounds are generous, for a shared CI runner; the times measured are reported as a warning."""
+    quiet(conn)
+    days, quotes_per_minute, trades_per_minute = 14, 20, 10
+    first = datetime(2026, 1, 1)
+    minutes = (
+        "generate_series(%(first)s::timestamp, %(first)s::timestamp + make_interval(days => %(days)s)"
+        " - INTERVAL '1 minute', INTERVAL '1 minute') m"
+    )
+    name = "format('XLON-%%s-%%s.csv', %(kind)s, to_char(m, 'YYYY-MM-DD\"T\"HH24_MI'))"
+    began = time.monotonic()
+    for feed, kind, n in (("lse-pre", "pre", quotes_per_minute), ("lse-post", "post", trades_per_minute)):
+        params = {"first": first, "days": days, "feed": feed, "kind": kind, "n": n}
+        conn.execute(
+            f"INSERT INTO files (feed, name, day, minute, header, rows, days_recorded)"
+            f" SELECT %(feed)s, {name}, m::date, m::time, ARRAY['header'], %(n)s, true FROM {minutes}",
+            params,
+        )
+    # Every row within its file's minute; 50 instruments, three venues for trades.
+    conn.execute(
+        f"""INSERT INTO quotes (ts, feed, isin, bid, bid_size, offer, offer_size, file, line, raw)
+            SELECT (m + i * INTERVAL '2 seconds') AT TIME ZONE 'UTC', 'lse-pre',
+                   'ZZ' || lpad((i * 7 %% 50)::text, 10, '0'), 100 + i, 10, 101 + i, 10, {name}, i, 'raw'
+            FROM {minutes}, generate_series(1, %(n)s) i""",
+        {"first": first, "days": days, "kind": "pre", "n": quotes_per_minute},
+    )
+    conn.execute(
+        f"""INSERT INTO trades (published, ts, feed, isin, price, qty, notional, currency, venue, file, line, raw)
+            SELECT (m + i * INTERVAL '3 seconds') AT TIME ZONE 'UTC', (m AT TIME ZONE 'UTC'), 'lse-post',
+                   'ZZ' || lpad((i * 3 %% 50)::text, 10, '0'), 10 + i, 5, 50 + 5 * i, 'GBP',
+                   (ARRAY['XLON', 'XOFF', 'AQXE'])[1 + i %% 3], {name}, i, 'raw'
+            FROM {minutes}, generate_series(1, %(n)s) i""",
+        {"first": first, "days": days, "kind": "post", "n": trades_per_minute},
+    )
+    filled = time.monotonic() - began
+    files = 2 * days * 24 * 60
+    quotes, trades = files // 2 * quotes_per_minute, files // 2 * trades_per_minute
+    assert count(conn, "SELECT count(*) AS n FROM quotes") == quotes
+    assert count(conn, "SELECT count(*) AS n FROM trades") == trades
+    undescribed(conn)
+    conn.execute("ANALYZE files, quotes, trades")
+
+    began = time.monotonic()
+    migrate.describe_held_days(conn)
+    described = time.monotonic() - began
+    assert count(conn, "SELECT count(*) AS n FROM file_days") == files
+    assert count(conn, "SELECT sum(rows) AS n FROM file_days") == quotes + trades
+
+    began = time.monotonic()
+    serving.rebuild_all(conn)
+    summarised = time.monotonic() - began
+    assert count(conn, "SELECT sum(updates) AS n FROM serving.quotes_day") == quotes
+    assert count(conn, "SELECT sum(trades) AS n FROM serving.trades_day") == trades
+    assert count(conn, "SELECT count(*) AS n FROM serving.feed_minute") == files
+
+    pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
+    began = time.monotonic()
+    store(conn, pre, "XOFF-pre-2026-01-08T10_00.csv", pre_on("2026-01-08"))
+    loaded = time.monotonic() - began
+
+    day = date(2026, 1, 8)
+    whole = queries.window(day, None, None)
+    reads = {}
+    for feed in (pre, post):
+        for what, read in (
+            ("day", lambda f: queries.day(conn, f, day, 100)),
+            ("summary", lambda f: queries.summary(conn, f, *whole)),
+            ("instruments", lambda f: queries.instruments(conn, f, *whole, "", "", True, 100, 0)),
+            ("coverage", lambda f: queries.coverage(conn, f, day)),
+        ):
+            began = time.monotonic()
+            read(feed)
+            reads[f"{feed.kind} {what}"] = time.monotonic() - began
+    measured = (
+        f"{quotes:,} quotes and {trades:,} trades in {files:,} files over {days} days (filled in {filled:.1f} s):"
+        f" described in {described:.1f} s, summarised in {summarised:.1f} s, a file loaded in {loaded:.2f} s;"
+        f" whole-day reads {', '.join(f'{k} {v * 1000:.0f} ms' for k, v in reads.items())}"
+    )
+    warnings.warn(measured, stacklevel=1)
+    assert described < 120 and summarised < 120, measured
+    assert loaded < 5, measured
+    assert max(reads.values()) < 1, measured
+    assert queries.summary(conn, pre, *whole)["rows"] == 24 * 60 * quotes_per_minute + 3

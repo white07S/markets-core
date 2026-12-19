@@ -294,23 +294,36 @@ def rebuild(conn: psycopg.Connection, day: date) -> None:
         conn.execute("CALL serving.rebuild_day(%s)", [day])
 
 
+_CHUNK_DAYS = """SELECT d::date FROM timescaledb_information.chunks c,
+    generate_series((c.range_start AT TIME ZONE 'UTC')::date::timestamp,
+                    ((c.range_end - INTERVAL '1 microsecond') AT TIME ZONE 'UTC')::date::timestamp,
+                    INTERVAL '1 day') d
+    WHERE c.hypertable_schema = current_schema() AND c.hypertable_name IN ('quotes', 'trades')"""
+
+
+def chunk_days(conn: psycopg.Connection) -> list[date]:
+    """Every UTC day a chunk of quotes or trades spans, in order: the days that can hold rows."""
+    days = conn.cursor(row_factory=tuple_row).execute(
+        f"SELECT DISTINCT d FROM ({_CHUNK_DAYS}) AS days (d) ORDER BY 1"
+    )
+    return [d for (d,) in days]
+
+
 def rebuild_all(conn: psycopg.Connection) -> None:
     """Rebuilds every day held: each day with files, and each day a chunk of quotes or trades
     spans. One transaction per day."""
-    days = conn.cursor(row_factory=tuple_row).execute(
-        """SELECT day FROM files
-           UNION
-           SELECT d::date FROM timescaledb_information.chunks c,
-               generate_series((c.range_start AT TIME ZONE 'UTC')::date::timestamp,
-                               ((c.range_end - INTERVAL '1 microsecond') AT TIME ZONE 'UTC')::date::timestamp,
-                               INTERVAL '1 day') d
-           WHERE c.hypertable_schema = current_schema() AND c.hypertable_name IN ('quotes', 'trades')
-           ORDER BY 1"""
-    )
-    for (d,) in days.fetchall():
-        began = monotonic()
+    days = conn.cursor(row_factory=tuple_row).execute(f"SELECT day FROM files UNION {_CHUNK_DAYS} ORDER BY 1")
+    days = [d for (d,) in days]
+    began = monotonic()
+    for i, d in enumerate(days, start=1):
         rebuild(conn, d)
-        log.info("serving summaries of %s rebuilt in %.1f s", d, monotonic() - began)
+        log.info(
+            "serving summaries of %s rebuilt: day %d of %d, %.1f s so far",
+            d,
+            i,
+            len(days),
+            monotonic() - began,
+        )
 
 
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:

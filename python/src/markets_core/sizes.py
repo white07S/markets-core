@@ -17,13 +17,14 @@ WITH ordinary AS (
     SELECT relname AS name, pg_table_size(oid) AS data_bytes, pg_indexes_size(oid) AS index_bytes,
            coalesce(pg_total_relation_size(nullif(reltoastrelid, 0::oid)), 0) AS toast_bytes
     FROM pg_class
-    WHERE oid IN ('files'::regclass, 'file_versions'::regclass, 'unloaded_originals'::regclass,
+    WHERE oid IN ('files'::regclass, 'file_days'::regclass, 'file_versions'::regclass,
+                  'unloaded_originals'::regclass,
                   'instruments'::regclass,
                   'schema_version'::regclass, 'aggregate_definitions'::regclass)
 )
 SELECT name, data_bytes + index_bytes AS total_bytes, data_bytes - toast_bytes AS table_bytes,
        index_bytes, toast_bytes,
-       CASE WHEN name = 'files' THEN (SELECT count(DISTINCT day) FROM files) END AS days_held
+       CASE WHEN name IN ('files', 'file_days') THEN (SELECT count(DISTINCT day) FROM files) END AS days_held
 FROM ordinary
 ORDER BY name
 """

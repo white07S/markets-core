@@ -95,7 +95,8 @@ Run `uv run markets-sizes` in `python/` (add `--json` for scripts; in Compose,
 `docker compose exec api markets-sizes`) for table and aggregate bytes,
 daily chunks and compression. Before and after totals cover compressed chunks only. Daily
 averages use retained UTC days in the source hypertable, even if an aggregate refresh lags.
-`files` uses distinct file dates. Each event chunk must span one UTC day.
+`files` and `file_days` (where each file's rows are held) use distinct file dates. Each event chunk
+must span one UTC day.
 
 The command scans **all retained quotes and trades**, including compressed rows, so it can be
 expensive on large databases. For each UTC day and the whole hypertable, it divides the sum of
@@ -112,7 +113,12 @@ A rebuild stops and names dependent objects so you can review them before retryi
 and refreshes the replacement over all retained rows under a temporary name, then swaps it in
 and records its hash in one transaction. A failure leaves the old aggregate available. Allow
 time and disk space for both copies during the rebuild. Each rebuild is logged. Upgrading from schema version 3 or
-earlier also builds the serving summaries of every day held, one day at a time.
+earlier also builds the serving summaries of every day held, one day at a time. Upgrading from
+version 4 or earlier records where the rows of every file held are (`file_days`), reading every
+row once, one day at a time. Both log each day with how many are left, and a collector of the
+new release can take files in meanwhile (a file of a day being summarised waits for it). A collector of an earlier release still running after the upgrade
+cannot take a file in: each of its loads is refused, whole, with the message "… was sent by a
+collector older than this database's schema" and a hint to restart it on the new release.
 
 The Rust workspace builds and tests on its own:
 

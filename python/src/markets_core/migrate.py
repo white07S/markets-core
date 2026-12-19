@@ -4,21 +4,27 @@ start; `markets-migrate` runs it.
 1. **Version.** The database's schema version (table `schema_version`) must not be newer than
    SCHEMA_VERSION: a database written by a newer markets-core is refused, not altered.
 2. **Tables** (sql/schema.sql): every statement can run again without harm.
-3. **Continuous aggregates** (sql/aggregates/<name>.sql, one each): each is built from its file.
+3. **Held days of a database from before version 5**, whose files have no entries in `file_days`:
+   the rows they hold are described day by day, each day in a transaction of its own and logged
+   with its progress, then `files.days_recorded` is required. Loads go on meanwhile: from step 2
+   on, a collector of an earlier release, which does not describe its files, is refused (the
+   trigger files_refuse_older_collector), so the files to describe are fixed. Run again after a
+   failure, it reads every day again and adds what is missing.
+4. **Continuous aggregates** (sql/aggregates/<name>.sql, one each): each is built from its file.
    The SHA-256 of the definition it was built from is kept in `aggregate_definitions`; when the file
    says something else (or the aggregate predates that record, as one made by the prototype's
    schema does), a replacement is built and refreshed before it takes the original name.
    That can take a while on a large database, and is logged as it happens. The old aggregate's
    TimescaleDB jobs are paused just before it is dropped (a refresh still running would fail the
    drop), and scheduled again if the rebuild fails.
-4. **Serving summaries** (markets_core.serving): their procedures are created or replaced.
-5. **Retention:** with retention.days set, rows (with their serving summaries) and per-minute
+5. **Serving summaries** (markets_core.serving): their procedures are created or replaced.
+6. **Retention:** with retention.days set, rows (with their serving summaries) and per-minute
    aggregates older than that many days are dropped by TimescaleDB jobs; unset, any such job is
    removed. An older version's retention and columnstore policies on the rows are stopped first:
    they take none of serving's locks, and TimescaleDB starts a new job at once.
-6. **Compression:** serving's job that moves old chunks of rows to the columnstore is scheduled,
+7. **Compression:** serving's job that moves old chunks of rows to the columnstore is scheduled,
    in place of those columnstore policies (they deadlock with retention).
-7. **Summaries of a database from before version 4**, which has rows but no summaries of them:
+8. **Summaries of a database from before version 4**, which has rows but no summaries of them:
    every day held is rebuilt from its rows, one transaction per day, logged. After retention, so
    no old policy drops rows already summed.
 """
@@ -26,6 +32,7 @@ start; `markets-migrate` runs it.
 import hashlib
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -68,6 +75,7 @@ def migrate(conn: psycopg.Connection, retention_days: int | None, sql: Path = SQ
             f"the database's schema is version {found}; this code knows up to {SCHEMA_VERSION}"
         )
     apply_schema(conn, (sql / "schema.sql").read_text(encoding="utf-8"))
+    describe_held_days(conn)
     for name in AGGREGATES:
         apply_aggregate(conn, name, (sql / "aggregates" / f"{name}.sql").read_text(encoding="utf-8"))
     serving.install(conn)
@@ -95,6 +103,57 @@ def apply_schema(conn: psycopg.Connection, sql: str) -> None:
     create a continuous aggregate inside one."""
     for statement in _statements(sql):
         conn.execute(statement)
+
+
+# Per UTC day, the rows of files not yet described (files.days_recorded unset), as the collector
+# describes a file's rows (ingest._record_days): per file and day, the count, first and last time,
+# and the chunk that holds the day.
+_DESCRIBE_DAY = """
+INSERT INTO file_days (feed, name, day, rows, first_at, last_at, chunk)
+SELECT r.feed, r.file, %(day)s, r.n, r.first_at, r.last_at, format('%%I.%%I', c.chunk_schema, c.chunk_name)
+FROM (
+    SELECT 'quotes' AS tbl, feed, file, count(*) AS n, min(ts) AS first_at, max(ts) AS last_at
+    FROM quotes WHERE ts >= %(start)s AND ts < %(end)s GROUP BY 1, 2, 3
+    UNION ALL
+    SELECT 'trades', feed, file, count(*), min(published), max(published)
+    FROM trades WHERE published >= %(start)s AND published < %(end)s GROUP BY 1, 2, 3
+) r
+JOIN files f ON f.feed = r.feed AND f.name = r.file AND f.days_recorded IS NULL
+JOIN timescaledb_information.chunks c
+    ON format('%%I.%%I', c.hypertable_schema, c.hypertable_name)::regclass = r.tbl::regclass
+   AND c.range_start <= %(start)s AND c.range_end > %(start)s
+ON CONFLICT DO NOTHING
+"""
+
+
+def describe_held_days(conn: psycopg.Connection) -> None:
+    """Step 3: describes the rows of files taken in before `file_days`, then requires
+    files.days_recorded. Does nothing once it is required."""
+    required = (
+        "SELECT attnotnull FROM pg_attribute WHERE attrelid = 'files'::regclass AND attname = 'days_recorded'"
+    )
+    if _one(conn, required):
+        return
+    began = time.monotonic()
+    if _one(conn, "SELECT EXISTS (SELECT FROM files WHERE days_recorded IS NULL)"):
+        days = serving.chunk_days(conn)
+        log.warning("describing where the rows of earlier files are held: %d days to read", len(days))
+        for i, day in enumerate(days, start=1):
+            start = datetime.combine(day, datetime.min.time(), UTC)
+            with conn.transaction():
+                # As a file does (serving.LOCK): the retention job drops no chunk while this reads it.
+                conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", [serving.LOCK])
+                added = conn.execute(
+                    _DESCRIBE_DAY, {"day": day, "start": start, "end": start + timedelta(days=1)}
+                )
+            log.info(
+                "held rows of %s described: %d entries; day %d of %d, %.1f s so far",
+                day, added.rowcount, i, len(days), time.monotonic() - began,
+            )  # fmt: skip
+    with conn.transaction():
+        conn.execute("UPDATE files SET days_recorded = true WHERE days_recorded IS NULL")
+        conn.execute("ALTER TABLE files ALTER COLUMN days_recorded SET NOT NULL")
+    log.info("files.days_recorded required, %.1f s", time.monotonic() - began)
 
 
 def definition_hash(sql: str) -> str:
@@ -235,7 +294,8 @@ def _jobs_on(conn: psycopg.Connection, name: str) -> list[int]:
 
 def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
     """Replaces every retention job of RETAINED with one for `days`, or with none, in one
-    transaction: a failure part way leaves the jobs as they were. The aggregates have TimescaleDB's
+    transaction: a failure part way leaves the jobs as they were, an older version's policies
+    paused below scheduled again. The aggregates have TimescaleDB's
     retention policies; the rows are dropped with their summaries by serving's own job."""
     # An older version's retention and columnstore policies on the rows: stopped before serving's
     # job, which TimescaleDB may start at once, is scheduled. Neither takes serving.LOCK, so
@@ -249,18 +309,26 @@ def apply_retention(conn: psycopg.Connection, days: int | None) -> None:
         )
         .fetchall()
     )
-    pause_jobs(conn, [job for job, _ in old])
-    with conn.transaction():
-        # Retention policies go below; columnstore policies have serving's job instead.
-        for job, proc in old:
-            if proc == "policy_compression":
-                conn.execute("SELECT delete_job(%s)", [job])
-        for name in RETAINED:
-            conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])
-            # The rows go with their serving summaries, in one job of their own (serving).
-            if days is not None and name in AGGREGATES:
-                conn.execute("SELECT add_retention_policy(%s, make_interval(days => %s))", [name, days])
-        serving.apply_retention(conn, days)
+    paused = pause_jobs(conn, [job for job, _ in old])
+    try:
+        with conn.transaction():
+            # Retention policies go below; columnstore policies have serving's job instead.
+            for job, proc in old:
+                if proc == "policy_compression":
+                    conn.execute("SELECT delete_job(%s)", [job])
+            for name in RETAINED:
+                conn.execute("SELECT remove_retention_policy(%s, if_exists => true)", [name])
+                # The rows go with their serving summaries, in one job of their own (serving).
+                if days is not None and name in AGGREGATES:
+                    conn.execute("SELECT add_retention_policy(%s, make_interval(days => %s))", [name, days])
+            serving.apply_retention(conn, days)
+    except psycopg.Error as exc:
+        for job in paused:
+            try:
+                conn.execute("SELECT alter_job(%s, scheduled => true)", [job])
+            except psycopg.Error as resume:
+                exc.add_note(f"failed to schedule job {job} again: {resume}")
+        raise
 
 
 def _one(conn: psycopg.Connection, sql: str, *params):
