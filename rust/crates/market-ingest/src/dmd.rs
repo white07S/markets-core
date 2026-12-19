@@ -6,8 +6,11 @@
 //! port ([`HttpGet`]), so this module holds the source's rules and no network client.
 
 use std::fmt;
+use std::time::Duration;
 
-use market_core::{FeedId, FileName, FileVersionId, IdError, SeriesKeyRule, UtcNanos};
+use market_core::{
+    AvailableAt, DmdMinute, FeedId, FileName, FileVersionId, IdError, ReceivedAt, SeriesKeyRule, UtcNanos,
+};
 use serde::Deserialize;
 
 use crate::adapter::{FeedAdapter, Listing};
@@ -106,6 +109,25 @@ pub const FEEDS: [DmdFeed; 8] = [
 #[must_use]
 pub fn dmd_feed(id: &str) -> Option<DmdFeed> {
     FEEDS.into_iter().find(|feed| feed.id == id)
+}
+
+/// How long after a minute DMD publishes its file: "about 15 minutes" (`docs/DESIGN.md`,
+/// section 2), the delay of the rule `dmd-minute-plus-delay` v1.
+pub const DMD_DELAY: Duration = Duration::from_secs(15 * 60);
+
+/// When the rows of the DMD file `name` became available (`docs/DESIGN.md`, section 3, Clocks):
+/// observed at `listed`, the time of a catalogue response that listed it, when one was seen;
+/// otherwise estimated from its minute by `dmd-minute-plus-delay` v1. A file that is neither (not
+/// a minute file, and not seen listed) is given `received`, observed: its bytes were held then,
+/// so it was listed by then.
+#[must_use]
+pub fn dmd_availability(name: &FileName, listed: Option<UtcNanos>, received: ReceivedAt) -> AvailableAt {
+    if let Some(listed) = listed {
+        return AvailableAt::observed(listed);
+    }
+    MinuteFile::parse(name.as_str())
+        .and_then(|file| DmdMinute::new(file.start, DMD_DELAY).ok())
+        .map_or_else(|| AvailableAt::observed(received.utc()), DmdMinute::estimate)
 }
 
 /// A DMD minute file's name, `<MIC>-<pre|post>-<YYYY-MM-DD>T<HH>_<MM>.csv`, read: which kind of

@@ -18,7 +18,7 @@ use std::sync::{Condvar, Mutex};
 use market_core::{FeedId, FileName, FileVersionId, FileVersionKey, ReceivedAt, UtcNanos};
 use market_ingest::{
     Clock, Commit, FeedAdapter, FileDate, FileError, Landing, Ledger, Limits, Listing, Opened, Outcome,
-    ParsedFile, Report, Scheduler, Source, Stage, dmd_feed, parse,
+    ParsedFile, Report, Scheduler, Source, Stage, Version, dmd_feed, parse,
 };
 
 const NOW: i64 = 1_767_608_000_000_000_000;
@@ -128,6 +128,8 @@ struct Records {
     versions: BTreeMap<FileVersionKey, (FileVersionId, ReceivedAt)>,
     /// Applied commits per version; more than one would be a duplicate.
     applied: BTreeMap<FileVersionId, (usize, usize)>,
+    /// The listing time each applied commit was given, in commit order.
+    listed: Vec<Option<UtcNanos>>,
     commits_in_progress: usize,
 }
 
@@ -185,6 +187,10 @@ impl FakeLedger {
             .collect()
     }
 
+    fn listed(&self) -> Vec<Option<UtcNanos>> {
+        self.records.lock().unwrap().listed.clone()
+    }
+
     fn received(&self) -> Vec<ReceivedAt> {
         self.records
             .lock()
@@ -213,7 +219,18 @@ impl Ledger for FakeLedger {
         })
     }
 
-    fn commit(&self, version: FileVersionId, outcome: Outcome<'_>) -> Result<Commit, Unreachable> {
+    fn commit(&self, version: &Version<'_>, outcome: Outcome<'_>) -> Result<Commit, Unreachable> {
+        assert_eq!(
+            Some(version.id),
+            self.records
+                .lock()
+                .unwrap()
+                .versions
+                .get(version.key)
+                .map(|(id, _)| *id),
+            "commits the version it opened"
+        );
+        assert!(!version.bytes.is_empty(), "with the bytes it parsed");
         assert!(
             *self.fault.lock().unwrap() != Fault::Panics,
             "the ledger panicked"
@@ -234,9 +251,10 @@ impl Ledger for FakeLedger {
             Outcome::Parsed(file) => file.events.len(),
             Outcome::Refused(_) => 0,
         };
-        let applied = records.applied.entry(version).or_insert((events, 0));
+        let applied = records.applied.entry(version.id).or_insert((events, 0));
         applied.1 += 1;
         let result = if applied.1 == 1 {
+            records.listed.push(version.listed);
             Commit::Applied
         } else {
             Commit::AlreadyCommitted
@@ -306,6 +324,8 @@ fn every_listed_file_is_landed_parsed_and_committed_once_at_the_clocks_time() {
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_each_committed_once(&ledger, 0..6);
     assert!(ledger.received().iter().all(|r| r.utc().nanos() == NOW));
+    // Each was listed in the catalogue response read at the clock's time.
+    assert_eq!(ledger.listed(), vec![Some(UtcNanos::from_nanos(NOW)); 6]);
 
     // The next run finds everything kept and committed: no download, no second commit.
     let fetches = feed.fetches();
@@ -336,8 +356,10 @@ fn a_crash_between_landing_and_parsing_loses_nothing_after_the_feed_forgot_the_f
     assert_eq!((report.recovered, report.committed), (6, 6));
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_each_committed_once(&ledger, 0..6);
-    // A recovered file's received time is when it was kept, not the restart's clock.
+    // A recovered file's received time is when it was kept, not the restart's clock, and this run
+    // saw no listing of it.
     assert!(ledger.received().iter().all(|r| r.utc().nanos() != NOW));
+    assert_eq!(ledger.listed(), vec![None; 6]);
 }
 
 #[test]

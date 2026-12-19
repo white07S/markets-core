@@ -20,7 +20,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use market_core::{FeedId, FileName, Sha256};
+use market_core::{FeedId, FileName, Sha256, UtcNanos};
 use sha2::Digest;
 
 /// Why a file could not be kept, found or read back.
@@ -88,6 +88,15 @@ impl FileDate {
             .filter(|date| date.to_string() == text);
         date.map(Self)
             .ok_or_else(|| LandingError::Unsafe(format!("date {text:?} is not YYYY-MM-DD")))
+    }
+}
+
+impl FileDate {
+    /// The UTC day of `at`.
+    #[must_use]
+    pub fn utc(at: UtcNanos) -> Self {
+        let at = jiff::Timestamp::from_nanosecond(i128::from(at.nanos())).unwrap_or(jiff::Timestamp::MAX);
+        Self(jiff::tz::Offset::UTC.to_datetime(at).date())
     }
 }
 

@@ -183,9 +183,7 @@ impl ParsedFile {
 /// without the columns the feed needs. A row that cannot be read is a [`Rejection`], not an
 /// error.
 pub fn parse(feed: &Feed, version: FileVersionId, bytes: &[u8]) -> Result<ParsedFile, FileError> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| FileError::NotUtf8)?;
-    let lines = text::lines(text);
+    let lines = lines(bytes)?;
     let mut reader = text::FieldReader::new();
     let mut rows = lines.iter();
     let header = match rows.next() {
@@ -222,6 +220,17 @@ pub fn parse(feed: &Feed, version: FileVersionId, bytes: &[u8]) -> Result<Parsed
         }
     }
     Ok(parsed)
+}
+
+/// The lines of a file as [`parse`] numbers them: the header is line 0, and an event's
+/// [`LineNumber`] is its index here. Each line is as delivered, without its line break.
+///
+/// # Errors
+/// [`FileError::NotUtf8`] when the bytes are not UTF-8 (a leading byte-order mark is allowed).
+pub fn lines(bytes: &[u8]) -> Result<Vec<&str>, FileError> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).map_err(|_| FileError::NotUtf8)?;
+    Ok(text::lines(text))
 }
 
 /// The line digest of a stored post-trade line, read with its file's header, exactly as

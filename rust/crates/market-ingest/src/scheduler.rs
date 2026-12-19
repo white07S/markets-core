@@ -78,6 +78,23 @@ pub enum Commit {
     AlreadyCommitted,
 }
 
+/// A version on its way to the ledger: what the ledger records besides the outcome of parsing.
+#[derive(Debug, Clone, Copy)]
+pub struct Version<'a> {
+    /// The id [`Ledger::open`] gave it.
+    pub id: FileVersionId,
+    /// What identifies it.
+    pub key: &'a FileVersionKey,
+    /// When this system first held its bytes.
+    pub received: ReceivedAt,
+    /// When a catalogue response that listed the file was read, if this run read one before
+    /// taking the file on: an upper bound on the moment it was listed. `None` for a file taken
+    /// from the landing area at start, whose listing this run did not see.
+    pub listed: Option<UtcNanos>,
+    /// The bytes as kept, which the outcome was parsed from.
+    pub bytes: &'a [u8],
+}
+
 /// Where parsed files go: the batch ledger and the store behind it.
 ///
 /// The contract every implementation keeps:
@@ -102,7 +119,7 @@ pub trait Ledger: Sync {
     ///
     /// # Errors
     /// The ledger could not be reached or refused the request; the commit may have been applied.
-    fn commit(&self, version: FileVersionId, outcome: Outcome<'_>) -> Result<Commit, Self::Error>;
+    fn commit(&self, version: &Version<'_>, outcome: Outcome<'_>) -> Result<Commit, Self::Error>;
 }
 
 /// The scheduler's limits.
@@ -215,6 +232,7 @@ struct Item {
     date: FileDate,
     path: std::path::PathBuf,
     received: ReceivedAt,
+    listed: Option<UtcNanos>,
     bytes: Vec<u8>,
 }
 
@@ -223,6 +241,7 @@ struct Again {
     source: usize,
     found: Found,
     received: Option<ReceivedAt>,
+    listed: Option<UtcNanos>,
 }
 
 /// Runs discovery, downloads, parsing and commits for a set of feeds.
@@ -412,6 +431,7 @@ where
                     source: index,
                     found,
                     received: None,
+                    listed: None,
                 };
                 if self.requeue(again, queue, report, retry) {
                     let mut report = lock(report);
@@ -477,6 +497,7 @@ where
             date: found.date,
             path: found.path.clone(),
             received,
+            listed: again.listed,
             bytes,
         })
     }
@@ -494,7 +515,7 @@ where
         for item in retry {
             self.requeue(item, queue, report, again);
         }
-        let mut work: Vec<(usize, Listing)> = Vec::new();
+        let mut work: Vec<(usize, Listing, UtcNanos)> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
             let listings = match source.adapter.discover() {
                 Ok(listings) => listings,
@@ -518,23 +539,26 @@ where
                     .first_version(&source.feed, listing.date, &listing.name)
                 {
                     Ok(Some(found)) => {
+                        // Kept already (by another collector sharing the landing area, say), and
+                        // listed in this response.
                         let again_item = Again {
                             source: index,
                             found,
                             received: None,
+                            listed: Some(discovered_at),
                         };
                         // Taken on by this run from here: queued now, or retried each round.
                         lock(queued).insert(key);
                         self.requeue(again_item, queue, report, again);
                     }
-                    Ok(None) => work.push((index, listing)),
+                    Ok(None) => work.push((index, listing, discovered_at)),
                     Err(error) => Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error),
                 }
             }
         }
         // Newest first: a feed's catalogue keeps a file for a limited time, and the oldest have
         // usually been taken in by earlier rounds.
-        work.sort_by(|(_, a), (_, b)| (b.date, &b.name).cmp(&(a.date, &a.name)));
+        work.sort_by(|(_, a, _), (_, b, _)| (b.date, &b.name).cmp(&(a.date, &a.name)));
         let downloaders = self.limits.downloads.get().min(work.len());
         let work = Mutex::new(work.into_iter());
         thread::scope(|scope| {
@@ -542,8 +566,10 @@ where
                 scope.spawn(|| {
                     loop {
                         let next = lock(&work).next();
-                        let Some((index, listing)) = next else { break };
-                        if self.download(index, &listing, queue, report) {
+                        let Some((index, listing, listed)) = next else {
+                            break;
+                        };
+                        if self.download(index, &listing, listed, queue, report) {
                             lock(queued).insert((index, listing.date, listing.name.clone()));
                         }
                     }
@@ -557,6 +583,7 @@ where
         &self,
         index: usize,
         listing: &Listing,
+        listed: UtcNanos,
         queue: &ByteQueue<Item>,
         report: &Mutex<Report>,
     ) -> bool {
@@ -593,6 +620,7 @@ where
             date: listing.date,
             path: kept.path,
             received,
+            listed: Some(listed),
             bytes,
         };
         let length = size(&item.bytes);
@@ -629,6 +657,7 @@ where
                             expected: Some(item.key.sha256),
                         },
                         received: Some(item.received),
+                        listed: item.listed,
                     });
                 }
             }
@@ -649,7 +678,14 @@ where
             Ok(file) => (Outcome::Parsed(file), Done::Committed),
             Err(error) => (Outcome::Refused(error), Done::Quarantined),
         };
-        Ok(match self.ledger.commit(id, outcome)? {
+        let version = Version {
+            id,
+            key: &item.key,
+            received: item.received,
+            listed: item.listed,
+            bytes: &item.bytes,
+        };
+        Ok(match self.ledger.commit(&version, outcome)? {
             Commit::Applied => done,
             Commit::AlreadyCommitted => Done::AlreadyCommitted,
         })
