@@ -8,6 +8,7 @@ their own in CI's `sql` job.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -398,6 +399,83 @@ def test_writers_checked_at_commit_take_their_locks_in_one_order(loaded):
         h.close()
         a.close()
         b.close()
+
+
+def test_a_link_written_before_its_instrument_still_locks_the_convention_it_needs(loaded):
+    """A links an off-venue PERC series to instrument 9750 before writing the instrument, forces
+    another check to run early, then writes the instrument (a share class, so the link needs the
+    feed's notation convention) and its ISIN. B withdraws that convention and holds its
+    transaction open. A's commit must take the convention's lock, wait for B, and then refuse the
+    link: had the early run counted the link's locks as taken while its instrument was missing,
+    A would commit at once against the convention B is withdrawing."""
+    with connect() as setup:
+        isin = setup.execute(
+            "SELECT 'QZ000000975' || d FROM generate_series(0, 9) d WHERE ref.isin_is_valid('QZ000000975' || d)"
+        ).fetchone()[0]
+        conv, _ = decide(setup, 1068, [])
+        setup.execute(
+            "INSERT INTO ref.feed_convention (feed, field, reported, means, resolution_id)"
+            " VALUES ('late-instrument', 'notation', 'PERC', 'share_class', %s)",
+            [conv],
+        )
+        setup.commit()
+    a = connect()
+    b = connect()
+    outcome: dict = {}
+
+    def commit_a() -> None:
+        try:
+            a.commit()  # the deferred checks run here
+            outcome["committed"] = True
+        except psycopg.Error as e:
+            outcome["sqlstate"] = e.sqlstate
+            a.rollback()
+
+    try:
+        sid = a.execute(
+            "INSERT INTO ref.series (feed, isin, mic, currency, notation)"
+            " VALUES ('late-instrument', %s, 'XOFF', 'EUR', 'PERC') RETURNING series_id",
+            [isin],
+        ).fetchone()[0]
+        d, _ = decide(a, 1083, [conv])
+        a.execute(
+            "INSERT INTO ref.series_link (series_id, instrument_id, resolution_id) VALUES (%s, 9750, %s)",
+            [sid, d],
+        )
+        a.execute("SET CONSTRAINTS ref.g90_fact_time IMMEDIATE")
+        a.execute("SET CONSTRAINTS ALL DEFERRED")
+        a.execute("INSERT INTO ref.instrument (instrument_id, class) VALUES (9750, 'share_class')")
+        a.execute(
+            "INSERT INTO ref.identifier (scheme, value, instrument_id, resolution_id) VALUES ('isin', %s, 9750, %s)",
+            [isin, d],
+        )
+        b.execute("SET CONSTRAINTS ALL IMMEDIATE")  # B's checks, and its locks, at each statement
+        _, t = decide(b, 1068, [], supersedes=conv)
+        b.execute(
+            "UPDATE ref.feed_convention SET known = tstzrange(lower(known), %s) WHERE resolution_id = %s",
+            [t, conv],
+        )
+        writer = threading.Thread(target=commit_a)
+        writer.start()
+        time.sleep(2)
+        assert writer.is_alive(), f"A did not wait for B: {outcome}"
+        b.commit()
+        writer.join(timeout=30)
+        assert not writer.is_alive()
+        assert outcome == {"sqlstate": "RD005"}, outcome
+    finally:
+        a.close()
+        b.close()
+
+
+def test_every_function_of_the_reference_schema_is_defined_once():
+    """A second definition later in the file silently replaces the first when it is applied."""
+    names = re.findall(
+        r"CREATE OR REPLACE FUNCTION (ref\.\w+)\(",
+        (migrate.SQL / "reference_data.sql").read_text(encoding="utf-8"),
+    )
+    twice = sorted({n for n in names if names.count(n) > 1})
+    assert not twice, f"defined more than once: {twice}"
 
 
 def test_rows_come_in_any_order_after_their_decision(loaded):

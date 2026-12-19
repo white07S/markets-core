@@ -1407,6 +1407,21 @@ BEGIN
     SET CONSTRAINTS ALL IMMEDIATE;
 END $$;
 
+DO $$
+DECLARE d bigint;
+BEGIN
+    -- A decision checked early by name passes when it is complete, whatever a link written after
+    -- it still waits for: here its series, written later.
+    SET CONSTRAINTS ALL DEFERRED;
+    d := pg_temp.decide('rule');
+    INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (d, 31);
+    INSERT INTO ref.series_link (series_id, instrument_id, valid, resolution_id) VALUES (9821, 201, '(,)', d);
+    SET CONSTRAINTS ref.g90_check_resolution IMMEDIATE;
+    INSERT INTO ref.series (series_id, feed, isin, mic, currency, notation)
+    VALUES (9821, 'test-feed-series-late', 'QZ4417020139', 'XOFF', 'EUR', 'MONE');
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
 -- A row written and closed in one transaction is checked as it was left ------------------------------
 
 DO $$
@@ -1470,6 +1485,15 @@ BEGIN
     ASSERT ref.writer_role_unsafe() IS NULL;
 END $$;
 
+-- The commit check's trigger functions run as the schema's owner, on ref's own tables only.
+DO $$
+BEGIN
+    CREATE TEMP TABLE owner_scratch (resolution_id bigint);
+    CREATE TRIGGER q AFTER INSERT ON owner_scratch FOR EACH ROW EXECUTE FUNCTION ref.queue_check('decision');
+    ASSERT pg_temp.fails_with('INSERT INTO owner_scratch VALUES (1)', '42501');
+    DROP TABLE owner_scratch;
+END $$;
+
 SET LOCAL ROLE ref_writer;
 DO $$
 DECLARE d bigint;
@@ -1505,6 +1529,12 @@ BEGIN
     ASSERT pg_temp.fails_with('DELETE FROM ref.pending_check', '42501');
     ASSERT pg_temp.fails_with('UPDATE ref.pending_check SET locked = true', '42501');
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.pending_check (xact, kind, key) VALUES (pg_current_xact_id(), 'decision', '{}')$q$, '42501');
+    -- Nor run the check's functions, which act as the owner, on a table of its own.
+    ASSERT pg_temp.fails_with(ARRAY['CREATE TEMP TABLE writer_scratch (resolution_id bigint)',
+        $q$CREATE TRIGGER q AFTER INSERT ON writer_scratch FOR EACH ROW EXECUTE FUNCTION ref.queue_check('decision')$q$], '42501');
+    ASSERT pg_temp.fails_with(ARRAY['CREATE TEMP TABLE writer_scratch (resolution_id bigint)',
+        $q$CREATE CONSTRAINT TRIGGER r AFTER INSERT ON writer_scratch DEFERRABLE INITIALLY DEFERRED
+           FOR EACH ROW EXECUTE FUNCTION ref.run_checks('decision')$q$], '42501');
 END $$;
 RESET ROLE;
 
