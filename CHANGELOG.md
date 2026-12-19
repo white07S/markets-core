@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 - `markets-engine` names instruments, so a deployment no longer needs `markets-collect` for
   names. Every ISIN it takes in is queued (`ingestion.name_queue`) and asked of OpenFIGI's
   mapping API, many per request at OpenFIGI's pace, with the key `names.openfigi_key_env`
