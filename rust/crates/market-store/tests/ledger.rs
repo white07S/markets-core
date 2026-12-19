@@ -168,6 +168,7 @@ fn trade_fields(feed: &FeedId, id: FileVersionId, line: u32, start: i64) -> Trad
         execution_venue: Some(Mic::parse("XOFF").unwrap()),
         transaction_id: Some(TransactionId::parse(&format!("T{line}")).unwrap()),
         flags: TradeFlags::default(),
+        line_digest: Some(Sha256::from_bytes([u8::try_from(line % 256).unwrap(); 32])),
     }
 }
 

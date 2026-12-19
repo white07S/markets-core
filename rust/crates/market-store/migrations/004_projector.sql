@@ -1,3 +1,11 @@
+-- A trade report keeps the digest of its whole line, as the adapter computed it,
+-- apart from its publication and distribution times and its lifecycle flags: a
+-- cancellation is accepted only when it repeats the line, columns the event
+-- type does not hold included. Reports committed before have none.
+CREATE DOMAIN market.sha256 AS bytea CHECK (octet_length(VALUE) = 32);
+ALTER TABLE market.trade_reports ADD COLUMN line_digest market.sha256;
+ALTER TABLE market.late_events ADD COLUMN line_digest market.sha256;
+
 -- The projector applies committed batches to the serving tables and advances the
 -- projection head Q. Its own record of every trade report's place in its chain:
 -- the status the lifecycle rule gave it, the batch that last changed it, and the

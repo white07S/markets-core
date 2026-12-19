@@ -82,6 +82,20 @@ struct Report {
     quantity: &'static str,
 }
 
+/// What a parser's digest covers here: everything but the times of publication and the
+/// lifecycle mark, so a cancellation repeating its original has the original's digest.
+fn line_digest(report: &Report) -> Sha256 {
+    let mut digest = [0_u8; 32];
+    let text = format!(
+        "{:?}|{}|{}|{}",
+        report.transaction, report.executed, report.price, report.quantity
+    );
+    for (index, byte) in text.bytes().enumerate() {
+        digest[index % 32] = digest[index % 32].wrapping_mul(31).wrapping_add(byte);
+    }
+    Sha256::from_bytes(digest)
+}
+
 fn trade(id: FileVersionId, report: &Report) -> Event {
     let key = KeyFields {
         source_venue: "",
@@ -120,6 +134,7 @@ fn trade(id: FileVersionId, report: &Report) -> Event {
             execution_venue: Some(Mic::parse("ZXAA").unwrap()),
             transaction_id: report.transaction.map(|id| TransactionId::parse(id).unwrap()),
             flags: TradeFlags::new(flags),
+            line_digest: Some(line_digest(report)),
         })
         .unwrap(),
     )

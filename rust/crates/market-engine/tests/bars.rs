@@ -83,6 +83,7 @@ fn trade(
         execution_venue: None,
         transaction_id: None,
         flags: TradeFlags::default(),
+        line_digest: None,
     })
     .unwrap()
 }

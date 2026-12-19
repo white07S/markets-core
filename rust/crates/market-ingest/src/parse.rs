@@ -18,9 +18,10 @@ use market_core::{
     BookLevel, CodeError, Currency, Decimal, DecimalError, DistributedAt, Event, EventError, EventTime,
     FeedId, FileVersionId, FlagCode, IdScheme, InstrumentCode, KeyFields, Lifecycle, LineNumber, Mic,
     MissingPrice, MissingPriceReason, Notation, Notional, Price, PriceError, PriceUnit, PublishedAt,
-    Quantity, QuoteEvent, QuoteFields, SeriesKey, SeriesKeyError, SeriesKeyRule, SourceRow, TradeEvent,
-    TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
+    Quantity, QuoteEvent, QuoteFields, SeriesKey, SeriesKeyError, SeriesKeyRule, Sha256, SourceRow,
+    TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
+use sha2::Digest;
 
 use crate::layout::{Column, Columns, HeaderError, Kind};
 use crate::text;
@@ -315,6 +316,43 @@ impl Row<'_> {
             .map_err(|error| RowError::Code(column, error))
     }
 
+    /// The digest of the whole line for telling whether one report repeats another: every field
+    /// as delivered, in its place, except the publication and distribution times (empty) and the
+    /// lifecycle flags `CANC` and `AMND` (blanked in the flags field). Each field is
+    /// length-prefixed, so field boundaries count, and trailing empty fields are dropped, so a
+    /// short row and the same row padded agree.
+    fn line_digest(&self) -> Sha256 {
+        let times = [Column::Published, Column::Distributed].map(|column| self.columns.index(column));
+        let flags = self.columns.index(Column::Flags);
+        let mut fields: Vec<String> = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                if times.contains(&Some(index)) {
+                    String::new()
+                } else if flags == Some(index) {
+                    field
+                        .split(',')
+                        .map(|flag| if matches!(flag, "CANC" | "AMND") { "" } else { flag })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    field.clone()
+                }
+            })
+            .collect();
+        while fields.last().is_some_and(String::is_empty) {
+            fields.pop();
+        }
+        let mut hasher = sha2::Sha256::new();
+        for field in &fields {
+            hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hasher.update(field.as_bytes());
+        }
+        Sha256::from_bytes(hasher.finalize().into())
+    }
+
     fn quote(&self) -> Result<QuoteEvent, RowError> {
         let distributed = self
             .time(Column::Distributed)?
@@ -406,6 +444,7 @@ impl Row<'_> {
             execution_venue: self.code(Column::Venue, Mic::parse)?,
             transaction_id: self.code(Column::TransactionId, TransactionId::parse)?,
             flags,
+            line_digest: Some(self.line_digest()),
         };
         TradeEvent::new(fields).map_err(RowError::Event)
     }

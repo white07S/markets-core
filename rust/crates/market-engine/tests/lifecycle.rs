@@ -12,8 +12,8 @@
 
 use market_core::{
     Currency, EventTime, FeedId, FileVersionId, FlagCode, IdScheme, KeyFields, Lifecycle, LineNumber, Mic,
-    Price, PriceUnit, PublishedAt, Quantity, SeriesKeyRule, SourceRow, TradeEvent, TradeFields, TradeFlags,
-    TradePrice, TransactionId, UtcNanos,
+    Price, PriceUnit, PublishedAt, Quantity, SeriesKeyRule, Sha256, SourceRow, TradeEvent, TradeFields,
+    TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
 use market_engine::lifecycle::{TradeStatus, resolve, same_line};
 use proptest::prelude::*;
@@ -31,6 +31,7 @@ fn report(lifecycle: Lifecycle, published: u32, price: &str, flags: &[&str]) -> 
         mic: "ZXAA",
         currency: "EUR",
     };
+    let quantity = (!flags.contains(&"VOLO")).then_some("10");
     let mut flags: Vec<&str> = flags.to_vec();
     match lifecycle {
         Lifecycle::Cancel => flags.push("CANC"),
@@ -54,13 +55,29 @@ fn report(lifecycle: Lifecycle, published: u32, price: &str, flags: &[&str]) -> 
             notation: None,
             unit: PriceUnit::Currency(Currency::parse("EUR").unwrap()),
         }),
-        quantity: (!flags.contains(&"VOLO")).then(|| Quantity::new("10".parse().unwrap()).unwrap()),
+        quantity: quantity.map(|q| Quantity::new(q.parse().unwrap()).unwrap()),
         notional: None,
         execution_venue: Some(Mic::parse("ZXAA").unwrap()),
         transaction_id: Some(TransactionId::parse("T1").unwrap()),
         flags: TradeFlags::new(flags.iter().map(|flag| FlagCode::parse(flag).unwrap())),
+        line_digest: Some(digest(price, quantity, &flags)),
     })
     .unwrap()
+}
+
+/// What a parser's line digest covers here: the price, the quantity and the flags other than the
+/// lifecycle marks.
+fn digest(price: &str, quantity: Option<&str>, flags: &[&str]) -> Sha256 {
+    let mut bytes = [0_u8; 32];
+    let marks = flags.iter().filter(|flag| !matches!(**flag, "CANC" | "AMND"));
+    let text = format!(
+        "{price}|{quantity:?}|{}",
+        marks.copied().collect::<Vec<_>>().join(",")
+    );
+    for (index, byte) in text.bytes().enumerate() {
+        bytes[index % 32] = bytes[index % 32].wrapping_mul(31).wrapping_add(byte);
+    }
+    Sha256::from_bytes(bytes)
 }
 
 fn new(at: u32) -> TradeEvent {
@@ -77,6 +94,18 @@ fn amend(at: u32, price: &str) -> TradeEvent {
 
 fn statuses(chain: &[TradeEvent]) -> Vec<TradeStatus> {
     resolve(&chain.iter().collect::<Vec<_>>())
+}
+
+/// The line digest decides what the fields cannot see; without one, nothing repeats the line.
+#[test]
+fn a_cancellation_needs_an_equal_line_digest() {
+    let other = report(Lifecycle::Cancel, 2, "1.5", &[]).into_fields();
+    let mut differing = other.clone();
+    differing.line_digest = Some(Sha256::from_bytes([7; 32]));
+    assert!(!same_line(new(1).fields(), &differing));
+    let mut unread = other;
+    unread.line_digest = None;
+    assert!(!same_line(new(1).fields(), &unread));
 }
 
 #[test]
@@ -163,6 +192,7 @@ fn a_volo_report_with_a_quantity_is_not_supplemented() {
 fn with_quantity(event: TradeEvent, quantity: Option<&str>) -> TradeEvent {
     let mut fields = event.into_fields();
     fields.quantity = quantity.map(|q| Quantity::new(q.parse().unwrap()).unwrap());
+    fields.line_digest = Some(digest("1.5", quantity, &[]));
     TradeEvent::new(fields).unwrap()
 }
 

@@ -391,6 +391,7 @@ const STAGING: &str = "CREATE TEMP TABLE IF NOT EXISTS ledger_staging (
     price numeric, price_unit text, notation text, missing_price text,
     quantity numeric,
     notional numeric, notional_currency text,
+    line_digest bytea,
     late boolean NOT NULL DEFAULT false
 ) ON COMMIT DELETE ROWS";
 
@@ -398,10 +399,10 @@ const COPY: &str = "COPY pg_temp.ledger_staging (line, raw_line, stream, series_
     source_sequence, scheme, instrument, distributed_ns,
     bid, bid_unit, bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size,
     published_ns, executed_ns, execution_mic, lifecycle, transaction_id, flags,
-    price, price_unit, notation, missing_price, quantity, notional, notional_currency)
+    price, price_unit, notation, missing_price, quantity, notional, notional_currency, line_digest)
     FROM STDIN (FORMAT binary)";
 
-const COLUMNS: [Type; 30] = [
+const COLUMNS: [Type; 31] = [
     Type::INT8,
     Type::TEXT,
     Type::TEXT,
@@ -432,6 +433,7 @@ const COLUMNS: [Type; 30] = [
     Type::NUMERIC,
     Type::NUMERIC,
     Type::TEXT,
+    Type::BYTEA,
 ];
 
 pub(crate) fn unit(unit: &PriceUnit) -> &str {
@@ -486,6 +488,7 @@ pub(crate) struct Trade<'a> {
     pub(crate) quantity: Option<Numeric>,
     pub(crate) notional: Option<Numeric>,
     pub(crate) notional_currency: Option<&'a str>,
+    pub(crate) line_digest: Option<&'a [u8]>,
 }
 
 pub(crate) fn trade(fields: &TradeFields) -> Trade<'_> {
@@ -522,6 +525,10 @@ pub(crate) fn trade(fields: &TradeFields) -> Trade<'_> {
             .as_ref()
             .and_then(|notional| notional.currency.as_ref())
             .map(|currency| currency.as_str()),
+        line_digest: fields
+            .line_digest
+            .as_ref()
+            .map(|digest| digest.as_bytes().as_slice()),
     }
 }
 
@@ -601,6 +608,7 @@ fn stage(
             &report.quantity,
             &report.notional,
             &report.notional_currency,
+            &report.line_digest,
         ])?;
     }
     writer.finish()?;
@@ -681,13 +689,13 @@ fn write_batch(
                  offer, offer_unit, offer_notation::market.notation, offer_size";
     let trade = "published_ns, executed_ns, execution_mic, lifecycle::market.lifecycle, transaction_id,
                  flags, price, price_unit, notation::market.notation,
-                 missing_price::market.missing_price, quantity, notional, notional_currency";
+                 missing_price::market.missing_price, quantity, notional, notional_currency, line_digest";
     let event_columns = "chunk_time, batch_id, feed_id, series_id, file_version_id, line, raw_line,
                          source_sequence, scheme, instrument, received_ns, distributed_ns";
     let quote_columns =
         "bid, bid_unit, bid_notation, bid_size, offer, offer_unit, offer_notation, offer_size";
     let trade_columns = "published_ns, executed_ns, execution_mic, lifecycle, transaction_id, flags,
-                         price, price_unit, notation, missing_price, quantity, notional, notional_currency";
+                         price, price_unit, notation, missing_price, quantity, notional, notional_currency, line_digest";
     tx.execute(
         &format!(
             "INSERT INTO market.quote_events ({event_columns}, {quote_columns})

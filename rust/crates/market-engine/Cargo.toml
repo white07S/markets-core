@@ -16,3 +16,4 @@ workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+market-ingest.workspace = true

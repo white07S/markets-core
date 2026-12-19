@@ -207,7 +207,8 @@ impl Columns {
         Ok(columns)
     }
 
-    fn index(&self, column: Column) -> Option<usize> {
+    /// Where `column` is in a row, if the file has it.
+    pub(crate) fn index(&self, column: Column) -> Option<usize> {
         self.0.iter().find(|(c, _)| *c == column).map(|&(_, index)| index)
     }
 

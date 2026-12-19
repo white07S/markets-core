@@ -6,7 +6,7 @@ use std::fmt;
 use crate::codes::{FlagCode, InstrumentCode, Mic, TransactionId};
 use crate::price::{Notional, Price, PriceUnit, Quantity, TradePrice};
 use crate::series::{KeyPart, SeriesKey};
-use crate::source::{LineNumber, SourceRow, SourceSequence};
+use crate::source::{LineNumber, Sha256, SourceRow, SourceSequence};
 use crate::time::{DistributedAt, EventTime, PublishedAt, UtcNanos};
 
 /// Why an event was refused.
@@ -249,6 +249,13 @@ pub struct TradeFields {
     pub transaction_id: Option<TransactionId>,
     /// The flags, deferral flags included.
     pub flags: TradeFlags,
+    /// The SHA-256 of the report's whole line as the source delivered it, apart from what a
+    /// correction may change without being another report: the publication and distribution
+    /// times, and the lifecycle flags (`CANC`, `AMND`), blanked. It covers fields this type does
+    /// not hold, so two reports repeat each other's line only if their digests agree. The
+    /// adapter that reads the line computes it; `None` when it has none, and then no line can be
+    /// shown to repeat this one.
+    pub line_digest: Option<Sha256>,
 }
 
 /// A published trade report. Built only by [`TradeEvent::new`], so every report has a time to be

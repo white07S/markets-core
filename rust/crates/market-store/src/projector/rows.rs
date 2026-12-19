@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use market_core::{
     BookLevel, Currency, Decimal, DistributedAt, EventTime, FeedId, FileVersionId, FlagCode, IdScheme,
     InstrumentCode, Lifecycle, LineNumber, Mic, MissingPrice, MissingPriceReason, Notation, Notional, Price,
-    PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, SeriesId, SeriesKey, SourceRow,
+    PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, SeriesId, SeriesKey, Sha256, SourceRow,
     SourceSequence, SourceVenue, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
     VenueBookId,
 };
@@ -146,7 +146,7 @@ pub(super) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, 
     t.source_sequence::text, t.scheme::text, t.instrument::text, t.distributed_ns, t.published_ns,
     t.executed_ns, t.execution_mic::text, t.lifecycle::text, t.transaction_id::text, t.flags,
     t.price::text, t.price_unit::text, t.notation::text, t.missing_price::text, t.quantity::text,
-    t.notional::text, t.notional_currency::text";
+    t.notional::text, t.notional_currency::text, t.line_digest";
 
 /// A stored trade report with what the projector needs beside it.
 #[derive(Debug)]
@@ -216,16 +216,21 @@ pub(super) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, Project
         execution_venue: parsed(text(row, 10)?, Mic::parse, "execution MIC")?,
         transaction_id: parsed(text(row, 12)?, TransactionId::parse, "transaction id")?,
         flags: TradeFlags::new(flags),
+        line_digest: row
+            .try_get::<_, Option<Vec<u8>>>(21)?
+            .map(|bytes| <[u8; 32]>::try_from(bytes).map(Sha256::from_bytes))
+            .transpose()
+            .map_err(|_| stored("line digest"))?,
     })
     .map_err(|_| stored("trade report"))?;
     Ok(StoredTrade {
         event,
         series: SeriesId::new(series)?,
         received: row.try_get(3)?,
-        late: row.try_get(21)?,
-        available: UtcNanos::from_nanos(row.try_get(22)?),
+        late: row.try_get(22)?,
+        available: UtcNanos::from_nanos(row.try_get(23)?),
         status: parsed(
-            text(row, 23)?,
+            text(row, 24)?,
             |code| TradeStatus::from_code(code).ok_or(()),
             "trade status",
         )?,

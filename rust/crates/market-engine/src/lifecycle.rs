@@ -13,7 +13,8 @@
 //!   number of times.
 //! - **A cancellation** is accepted only when it repeats the live version on the whole line,
 //!   apart from its publication and distribution times, its sequence and the lifecycle mark
-//!   (`CANC` on the cancellation, `AMND` on an amended version) ([`same_line`]). The version becomes [`TradeStatus::Cancelled`], the cancellation
+//!   (`CANC` on the cancellation, `AMND` on an amended version) ([`same_line`]), the columns
+//!   the event type does not hold included, through the line digest the parser computes. The version becomes [`TradeStatus::Cancelled`], the cancellation
 //!   [`TradeStatus::Cancellation`].
 //! - **An amendment** is a full new version and is accepted only after a cancellation (cancel
 //!   and replace). It may move the trade to another time or series.
@@ -149,6 +150,9 @@ fn set(statuses: &mut [TradeStatus], index: usize, status: TradeStatus) {
 /// Whether `cancel` repeats `version` on the whole line, apart from the publication and
 /// distribution times, the source's sequence, the row itself and the lifecycle marks: `CANC`, and
 /// `AMND` when the version withdrawn is an amendment (a report cannot carry both).
+///
+/// The fields held are compared, and so is each report's line digest, which covers the columns
+/// they do not hold; a report without a digest repeats nothing.
 #[must_use]
 pub fn same_line(version: &TradeFields, cancel: &TradeFields) -> bool {
     let without_cancel = |fields: &TradeFields| {
@@ -159,7 +163,9 @@ pub fn same_line(version: &TradeFields, cancel: &TradeFields) -> bool {
             .cloned()
             .collect::<Vec<_>>()
     };
-    version.series == cancel.series
+    version.line_digest.is_some()
+        && version.line_digest == cancel.line_digest
+        && version.series == cancel.series
         && version.instrument == cancel.instrument
         && version.executed == cancel.executed
         && version.price == cancel.price

@@ -61,6 +61,7 @@ fn trade(lifecycle: Lifecycle) -> TradeFields {
         execution_venue: None,
         transaction_id: None,
         flags: TradeFlags::default(),
+        line_digest: None,
     }
 }
 
