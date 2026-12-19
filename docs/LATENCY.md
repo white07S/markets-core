@@ -131,9 +131,10 @@ meanwhile is only read if it was listed then.
 
 The `bench` job of `.github/workflows/ci.yml` generates 5 days of two feeds, 120 minutes and
 300 instruments into its own TimescaleDB container, starts the API, and runs 30 rounds with
-`--fail-over 3`: it fails when a call fails or when a p95 is more than three times its target.
-Shared runners vary too much to hold calls to the targets themselves; the gate is there to catch
-a gross regression, such as a query that stopped using its index. A second run of 10 rounds
+`--fail-over 2`: it fails when a call fails or when a p95 is more than twice its target. Shared
+runners vary too much to hold calls to the targets themselves; on them every call's p95 has
+been well under its target, so twice the target is a slowdown of several times, such as a
+query that stopped using its index. A second run of 10 rounds
 takes in a further day meanwhile and fails only on a failed call. Both tables are in the job's
 summary.
 

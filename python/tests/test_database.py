@@ -574,7 +574,7 @@ def test_the_benchmark_generates_days_and_replays_every_call_of_the_explorer(con
     # Refreshed over the generated days: what the per-minute aggregates hold is materialised.
     for view, n in (("quotes_1m", "updates"), ("trades_1m", "trades")):
         table = conn.execute(
-            "SELECT format('%I.%I', materialization_hypertable_schema, materialization_hypertable_name) AS t"
+            "SELECT format('%%I.%%I', materialization_hypertable_schema, materialization_hypertable_name) AS t"
             " FROM timescaledb_information.continuous_aggregates WHERE view_name = %s",
             [view],
         ).fetchone()["t"]
