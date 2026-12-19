@@ -194,8 +194,15 @@ Migration 6 indexes `market.trade_lifecycle` by series and execution time for ev
 as of an earlier batch or a cutoff, a report may be effective that is no longer. It also
 numbers reviews: inserting into `ingestion.replacements` takes the `ingestion.heads` row,
 increments `reviewed` and gives the review that `sequence` (existing reviews are numbered in
-order of effective batch). A revision (batch, reviews) therefore names one state for good, even
-when a later review counts from the same batch.
+order along their chains). A revision (batch, reviews) therefore names one state for good,
+even when a later review counts from the same batch.
+
+Reviews form one chain per logical file, from its first version with a batch: the trigger
+refuses (`check_violation`) a review whose previous version is neither that first version nor
+the replacement of an earlier review, and one whose replacement is already in the chain. A
+review of a held version recorded before the review that releases it would let two versions
+of the file count. Migration 6 refuses to run on existing reviews that break this, so they can
+be corrected first.
 
 ## Tests
 

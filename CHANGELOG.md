@@ -46,8 +46,10 @@ no stable API: a minor version may change any public item, and the entry says ho
   quotes; trade bars come from the serving tables when they hold exactly the answer. A
   `Source` trait leaves room for the archive. The rules are in `market_engine::knowledge`, the
   reads in `market_store::recent`. Store migration 6 indexes `market.trade_lifecycle` by series
-  and execution time, and numbers reviews (`ingestion.replacements.sequence`, counted in
-  `ingestion.heads.reviewed`).
+  and execution time, numbers reviews (`ingestion.replacements.sequence`, counted in
+  `ingestion.heads.reviewed`), and keeps reviews to one chain per logical file from its first
+  version: a review out of that order is refused, and the migration refuses existing reviews
+  that break it.
 
 - `markets-bench`: `generate` fills a database of its own with synthetic days (N days of M
   instruments, through the collector's path; it refuses a database holding other files), and

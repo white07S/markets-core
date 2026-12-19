@@ -163,13 +163,14 @@ impl std::error::Error for MissingVersion {}
 /// their availability.
 ///
 /// The reviews that count at `revision` link the versions of a logical file into chains, each
-/// starting at a version no counted review replaces. A chain counts one version at most: its
-/// last version that is eligible and was available, where every version after the start is
-/// eligible (a reviewed replacement) and the start is eligible when it is the first of its file
-/// (a later version is held until a review names it). Before a replacement was available, the
-/// version it replaces is what could be used; and a version left out (an estimate excluded)
-/// never lets two versions of one file count. With [`Knowledge::Latest`] each chain counts its
-/// last eligible version, which is the projector's rule.
+/// starting at a version no counted review replaces. Only a chain that starts at the first
+/// version of its file counts, and it counts one version at most: its last that was available.
+/// A chain starting anywhere else holds versions not yet reviewed into the file's chain, so
+/// none of them counts, and two versions of one file never count at once, whatever order the
+/// reviews were recorded in. Before a replacement was available, the version it replaces is
+/// what could be used; and a version left out (an estimate excluded) is passed over. The store
+/// keeps one chain per logical file from its first version (store migration 6), so with
+/// [`Knowledge::Latest`] this is the projector's rule.
 ///
 /// `versions` must hold every version of the chains of the ones asked about.
 ///
@@ -185,7 +186,7 @@ pub fn counted(
     let counts = |review: &Option<Review>| review.filter(|review| review.counts_at(revision));
     let mut counted = BTreeMap::new();
     for start in versions {
-        if counts(&start.replaces).is_some() {
+        if !start.first_of_file || counts(&start.replaces).is_some() {
             continue;
         }
         let mut chosen = None;
@@ -195,8 +196,7 @@ pub fn counted(
             if !visited.insert(version.id) {
                 break;
             }
-            let eligible = version.id != start.id || start.first_of_file;
-            if eligible && knowledge.admits(version.available) {
+            if knowledge.admits(version.available) {
                 chosen = Some(version);
             }
             current = match counts(&version.replaced_by) {

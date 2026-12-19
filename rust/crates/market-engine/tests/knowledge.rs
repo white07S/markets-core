@@ -168,6 +168,30 @@ fn a_refused_replacement_withdraws_from_its_availability() {
     assert_eq!(ids(&pair, revision(1, 1), Knowledge::Latest), [2]);
 }
 
+/// A → B → C with B → C recorded before A → B: while only B → C counts, B is held, so C is held
+/// with it and A alone counts; once A → B counts too, C alone.
+#[test]
+fn reviews_recorded_out_of_order_never_count_two_versions() {
+    let mut chain = vec![
+        version(1, observed(100), true),
+        version(2, observed(200), false),
+        version(3, observed(300), false),
+    ];
+    link(&mut chain, None, 1);
+    // Renumber: B → C first, A → B second.
+    let renumber = |review: &mut Option<Review>, sequence| {
+        if let Some(review) = review.as_mut() {
+            review.sequence = sequence;
+        }
+    };
+    renumber(&mut chain[0].replaced_by, 2);
+    renumber(&mut chain[1].replaces, 2);
+    renumber(&mut chain[1].replaced_by, 1);
+    renumber(&mut chain[2].replaces, 1);
+    assert_eq!(ids(&chain, revision(9, 1), Knowledge::Latest), [1]);
+    assert_eq!(ids(&chain, revision(9, 2), Knowledge::Latest), [3]);
+}
+
 #[test]
 fn a_held_version_without_a_review_never_counts() {
     let held = [version(3, observed(10), false)];

@@ -512,6 +512,53 @@ fn one_version_of_a_file_counts_through_its_review() -> Result {
     replay_matches(&mut admin, &mut writer, 2)
 }
 
+/// Whether `review` was refused as breaking the file's one chain of reviews: by the review
+/// trigger, or by the key that lets a version be replaced once.
+fn breaks_the_chain(review: Result) -> bool {
+    use postgres::error::SqlState;
+    review.is_err_and(|error| {
+        error.downcast_ref::<postgres::Error>().is_some_and(|error| {
+            error.code() == Some(&SqlState::CHECK_VIOLATION)
+                || error.code() == Some(&SqlState::UNIQUE_VIOLATION)
+        })
+    })
+}
+
+/// Reviews form one chain per logical file from its first version: a review of a version that
+/// does not count yet (B → C before A → B) is refused, as is naming the first version a
+/// replacement, so two versions of a file never count at once. In order, the chain is accepted
+/// and its last version counts.
+#[test]
+fn reviews_extend_one_chain_per_file() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let a = replaced_file(&mut writer, 1, "100", "11")?;
+    let b = replaced_file(&mut writer, 2, "150", "11.25")?;
+    let c = replaced_file(&mut writer, 3, "175", "11.5")?;
+    projector::project_pending(&mut writer)?;
+    assert!(breaks_the_chain(review(&mut writer, &b, &c)));
+    assert!(breaks_the_chain(review(&mut writer, &b, &a)));
+    check(
+        &mut admin,
+        "SELECT (SELECT count(*) = 0 FROM ingestion.replacements)
+            AND (SELECT reviewed = 0 FROM ingestion.heads)",
+    )?;
+    review(&mut writer, &a, &b)?;
+    assert!(breaks_the_chain(review(&mut writer, &a, &c)));
+    assert!(breaks_the_chain(review(&mut writer, &c, &a)));
+    review(&mut writer, &b, &c)?;
+    check(
+        &mut admin,
+        "SELECT (SELECT array_agg(sequence ORDER BY sequence) = '{1,2}' FROM ingestion.replacements)
+            AND (SELECT reviewed = 2 FROM ingestion.heads)",
+    )?;
+    projector::project_pending(&mut writer)?;
+    counted(&mut admin, 175, "11.5")
+}
+
 /// A review of one feed's files is applied under that feed, also when the next batch is
 /// another feed's.
 #[test]

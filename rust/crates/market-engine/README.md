@@ -62,9 +62,10 @@ availability, `Estimates::Exclude` admits only observed ones.
 
 `knowledge::counted(&versions, revision, &knowledge)` gives the versions whose rows count. A
 review counts at a revision when it was recorded by then and counts from a batch it includes;
-the reviews that count link the versions of a logical file into chains. Each chain counts at
-most one version: its last that was available, where the start of a chain is eligible only as
-the first version of its file (a later one is held until reviewed). Before a replacement was
+the reviews that count link the versions of a logical file into chains. Only a chain that
+starts at the first version of its file counts, and it counts one version at most: its last
+that was available. Versions in a chain that starts elsewhere are held, so two versions of one
+file never count at once, whatever order the reviews were recorded in. Before a replacement was
 available, the version it replaces is what could be used; a version left out never lets two of
 one file count. With `Latest` this is the projector's rule. The caller gives every version of
 the chains concerned; one missing is an error.
