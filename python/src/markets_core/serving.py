@@ -310,9 +310,17 @@ def chunk_days(conn: psycopg.Connection) -> list[date]:
 
 
 def rebuild_all(conn: psycopg.Connection) -> None:
-    """Rebuilds every day held: each day with files, and each day a chunk of quotes or trades
-    spans. One transaction per day."""
-    days = conn.cursor(row_factory=tuple_row).execute(f"SELECT day FROM files UNION {_CHUNK_DAYS} ORDER BY 1")
+    """Rebuilds every day held: each day with files, each day a chunk of quotes or trades spans,
+    and each day that has summaries. One transaction per day. The last is for summaries whose rows
+    are gone: during an upgrade from before version 4 an older version's retention policy, still
+    running, can drop the chunk of a day a file added summaries to (a trade published past the
+    midnight after its file's day), leaving that day with neither files nor a chunk."""
+    days = conn.cursor(row_factory=tuple_row).execute(
+        f"""SELECT day FROM files UNION {_CHUNK_DAYS}
+            UNION SELECT day FROM serving.quotes_day UNION SELECT day FROM serving.trades_day
+            UNION SELECT DISTINCT (minute AT TIME ZONE 'UTC')::date FROM serving.feed_minute
+            ORDER BY 1"""
+    )
     days = [d for (d,) in days]
     began = monotonic()
     for i, d in enumerate(days, start=1):

@@ -208,8 +208,7 @@ def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
         conn.execute(Statement("CALL refresh_continuous_aggregate({}, NULL, NULL)").format(Literal(stage)))
 
         # The drop below takes the old aggregate's jobs with it, but fails under one still running.
-        paused = _jobs_on(conn, name) if exists else []
-        pause_jobs(conn, paused)
+        paused = pause_jobs(conn, _jobs_on(conn, name) if exists else [])
         with conn.transaction():
             # A scheduled refresh must not race the initial refresh or a failed build's cleanup.
             for policy in policies:
@@ -246,15 +245,20 @@ def apply_aggregate(conn: psycopg.Connection, name: str, sql: str) -> bool:
 
 def pause_jobs(conn: psycopg.Connection, job_ids: list[int], timeout: float = 30.0) -> list[int]:
     """Unschedules the TimescaleDB jobs `job_ids`, so the scheduler starts none of them again, then
-    ends any still running and waits for it. Returns `job_ids`. Dropping a table or an aggregate
-    while one of its jobs runs fails with "tuple concurrently deleted" (or updated)."""
+    ends any still running and waits for it. Returns the ids of those that were scheduled: the
+    ones to schedule again to undo this. A job someone had already unscheduled (a retention
+    policy held back to keep old rows, say) must stay so. Dropping a table or an aggregate while
+    one of its jobs runs fails with "tuple concurrently deleted" (or updated)."""
     cur = conn.cursor(row_factory=tuple_row)
-    names = []
+    names, paused = [], []
     for job in job_ids:
-        names.append(
-            _one(conn, "SELECT application_name FROM timescaledb_information.jobs WHERE job_id = %s", job)
-        )
-        cur.execute("SELECT alter_job(%s, scheduled => false)", [job])
+        name, on = cur.execute(
+            "SELECT application_name, scheduled FROM timescaledb_information.jobs WHERE job_id = %s", [job]
+        ).fetchone()
+        names.append(name)
+        if on:
+            paused.append(job)
+            cur.execute("SELECT alter_job(%s, scheduled => false)", [job])
     # A job's worker reports the job's application name ("<policy> [<job id>]") until it ends.
     # Job ids are per database, so another database's worker may carry the same name.
     deadline = time.monotonic() + timeout
@@ -267,12 +271,13 @@ def pause_jobs(conn: psycopg.Connection, job_ids: list[int], timeout: float = 30
         for pid in pids:
             cur.execute("SELECT pg_terminate_backend(%s)", [pid])
         time.sleep(0.05)
-    return job_ids
+    return paused
 
 
 def stop_jobs(conn: psycopg.Connection, job_ids: list[int], timeout: float = 30.0) -> None:
     """Pauses the TimescaleDB jobs `job_ids` (`pause_jobs`) and deletes them."""
-    for job in pause_jobs(conn, job_ids, timeout):
+    pause_jobs(conn, job_ids, timeout)
+    for job in job_ids:
         conn.execute("SELECT delete_job(%s)", [job])
 
 
