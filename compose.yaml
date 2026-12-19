@@ -77,8 +77,8 @@ services:
   # The Rust engine (`markets-engine`): collects, commits and projects into its own schemas
   # (ingestion, market, serving_v2) beside the Python collector, sharing its landing area; only
   # with `--profile engine` until it replaces the collector. `engine-migrate` brings those
-  # schemas forward first, then exits. Health and metrics on port 8100 inside the network
-  # (engine.port), published nowhere.
+  # schemas forward first, then exits. Health and metrics on engine.port (default 8100) inside
+  # the network, published nowhere.
   engine-migrate:
     <<: *markets
     profiles: [engine]
@@ -96,7 +96,8 @@ services:
     # again at the next start.
     stop_grace_period: 2m
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/readyz', timeout=3)"]
+      # Asks /readyz where markets.toml says the engine listens (engine.host, engine.port).
+      test: ["CMD", "markets-engine", "ready"]
       interval: 10s
       timeout: 5s
       retries: 3

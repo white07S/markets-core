@@ -315,15 +315,20 @@ jobs:
       - name: The engine is ready, commits the feed's files and projects them
         if: contains(matrix.profiles, 'engine')
         run: |
-          ready='
-          import urllib.request
-          print(urllib.request.urlopen("http://127.0.0.1:8100/readyz", timeout=3).read().decode().strip())
-          '
+          # `markets-engine ready` asks where markets.toml says the engine listens (port 9100 in
+          # the bundled run, the default 8100 in the external one), as the health check does.
           for _ in $(seq 120); do
-            if docker compose exec -T engine python -c "$ready" 2>/dev/null; then break; fi
+            if docker compose exec -T engine markets-engine ready 2>/dev/null; then break; fi
             sleep 1
           done
-          docker compose exec -T engine python -c "$ready" || { echo "::error::the engine was not ready within 120 seconds"; exit 1; }
+          docker compose exec -T engine markets-engine ready || { echo "::error::the engine was not ready within 120 seconds"; exit 1; }
+          for _ in $(seq 60); do
+            health=$(docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps --quiet engine)")
+            [ "$health" = healthy ] && break
+            sleep 2
+          done
+          echo "engine health: $health"
+          [ "$health" = healthy ] || { echo "::error::Compose's health check never found the engine healthy"; exit 1; }
           heads='
           from markets_core import db, settings
           with db.connect(settings.load().database_url) as conn:
@@ -338,8 +343,10 @@ jobs:
             if [ "${quotes:-0}" -gt 0 ] && [ "${trades:-0}" -gt 0 ] && [ "${ingested:-0}" -ge 2 ] && [ "${projected:-0}" = "${ingested:-0}" ]; then
               echo "ENGINE_SECONDS=$(( $(date +%s) - UP_START ))" >> "$GITHUB_ENV"
               metrics='
-          import urllib.request
-          print(urllib.request.urlopen("http://127.0.0.1:8100/metrics", timeout=10).read().decode())
+          import os, tomllib, urllib.request
+          with open(os.environ["MARKETS_CONFIG"], "rb") as f:
+              port = tomllib.load(f).get("engine", {}).get("port", 8100)
+          print(urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode())
           '
               docker compose exec -T engine python -c "$metrics" | tee /dev/stderr | grep -q 'markets_projection_lag_batches{feed="lse-pre"} 0'
               exit 0

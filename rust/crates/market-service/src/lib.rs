@@ -21,6 +21,7 @@ mod settings;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -72,6 +73,24 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// An error with every cause under it, `outer: inner: innermost`. The PostgreSQL client's own
+/// text stops at its kind ("db error", "invalid configuration"), which says too little to act on;
+/// none of its causes holds the password.
+#[must_use]
+pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        let more = inner.to_string();
+        if !text.ends_with(&more) {
+            text.push_str(": ");
+            text.push_str(&more);
+        }
+        cause = inner.source();
+    }
+    text
+}
+
 /// Brings the store's schema forward (`market_store::migrate`), as the database's owner.
 ///
 /// # Errors
@@ -81,6 +100,48 @@ pub fn migrate(settings: &Settings) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = database.connect()?;
     market_store::migrate(&mut client)?;
     Ok(())
+}
+
+/// Asks the engine `settings` describe whether it is ready (`GET /readyz`), where those settings
+/// say it listens: `markets-engine ready`, the probe of a container's health check, so the probe
+/// follows `engine.host` and `engine.port` instead of repeating them.
+///
+/// # Errors
+/// Not ready (`/readyz: 503 starting`, say), or no answer within three seconds.
+pub fn probe_ready(settings: &Settings) -> Result<(), String> {
+    let address = probe_address(settings.listen);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .into();
+    let mut response = agent
+        .get(format!("http://{address}/readyz"))
+        .call()
+        .map_err(|error| format!("/readyz on {address}: {error}"))?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(1024)
+        .read_to_string()
+        .unwrap_or_default();
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(format!("/readyz: {status} {}", body.trim()))
+    }
+}
+
+/// Where a probe on the same host reaches a listener bound to `listen`: the loopback address of
+/// its family when it listens on every interface, otherwise the address itself.
+#[must_use]
+pub fn probe_address(listen: SocketAddr) -> SocketAddr {
+    match listen.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::from((Ipv4Addr::LOCALHOST, listen.port())),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::from((Ipv6Addr::LOCALHOST, listen.port())),
+        IpAddr::V4(_) | IpAddr::V6(_) => listen,
+    }
 }
 
 /// Runs the engine until SIGTERM or SIGINT, or until a worker fails: [`run_until`] with a stop
@@ -148,7 +209,10 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
                 let workers = [
                     scope.spawn(|| {
                         let _guard = StopOnExit::new("collector", &health, stop, &committed);
-                        let report = collector.run(&scheduler, stop, log_round);
+                        let report = collector.run(&scheduler, stop, |report| {
+                            log_round(report);
+                            health.set_recovered();
+                        });
                         tracing::info!(
                             committed = report.committed,
                             landed = report.landed,
@@ -229,10 +293,10 @@ fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<b
                     health.set_database(true);
                     return Ok(true);
                 }
-                Err(MigrationError::Database(error)) => error.to_string(),
+                Err(MigrationError::Database(error)) => describe(&error),
                 Err(refused) => return Err(refused),
             },
-            Err(error) => error.to_string(),
+            Err(error) => describe(&error),
         };
         tracing::warn!(error = %problem, retry_in_seconds = backoff.as_secs(), "waiting for the database");
         if stop.wait(backoff) {
@@ -251,14 +315,9 @@ fn scrape(
     if health.phase() == Phase::Starting {
         return Err("starting".to_owned());
     }
-    // The endpoints answer one request at a time: while the projector cannot reach the store, a
-    // scrape answers at once rather than wait out a connection attempt and hold up /livez.
-    if !health.ready().ok && health.phase() == Phase::Running {
-        return Err("database unavailable".to_owned());
-    }
     let now = SystemClock.now();
     let day = FileDate::utc(now);
-    let database_error = |error: postgres::Error| format!("reading the store: {error}");
+    let database_error = |error: postgres::Error| format!("reading the store: {}", describe(&error));
     let mut client = database.connect().map_err(database_error)?;
     let mut tx = client
         .build_transaction()
@@ -301,4 +360,42 @@ fn log_round(report: &Report) {
         already_committed = report.already_committed,
         "round"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::probe_address;
+
+    /// An error shows its causes, as PostgreSQL's errors keep theirs out of their own text.
+    #[test]
+    fn an_error_is_described_with_its_causes() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("invalid configuration")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error = Outer(std::io::Error::other("invalid number of ports"));
+        assert_eq!(
+            super::describe(&error),
+            "invalid configuration: invalid number of ports"
+        );
+    }
+
+    #[test]
+    fn a_probe_reaches_every_interface_on_the_loopback_of_its_family() {
+        let probe = |listen: &str| probe_address(listen.parse::<SocketAddr>().unwrap()).to_string();
+        assert_eq!(probe("0.0.0.0:9100"), "127.0.0.1:9100");
+        assert_eq!(probe("[::]:9100"), "[::1]:9100");
+        assert_eq!(probe("10.0.0.5:8100"), "10.0.0.5:8100");
+        assert_eq!(probe("[::1]:8100"), "[::1]:8100");
+    }
 }

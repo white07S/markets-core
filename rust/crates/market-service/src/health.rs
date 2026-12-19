@@ -3,9 +3,12 @@
 //!
 //! - **Live** while no worker has failed: a failed worker stops the engine, so a supervisor that
 //!   sees it not live should restart it.
-//! - **Ready** while running and the database answers: the schema was checked, the workers run,
-//!   and the projector's last query succeeded. Not ready while starting (waiting for the
-//!   database), while stopping, or while the database is unreachable.
+//! - **Ready** once the start is complete and while the database answers: the schema was
+//!   checked, the collector has recovered the landing area and finished its first round, the
+//!   projector has projected the backlog it found (Q reached I once), and its last query
+//!   succeeded. Not ready while starting, recovering or projecting that backlog, while stopping,
+//!   or while the database is unreachable. A later lag is reported by the metrics (I − Q), not by
+//!   readiness, so a busy engine is not taken out of service.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -28,6 +31,8 @@ pub enum Phase {
 pub struct Health {
     phase: AtomicU8,
     database: AtomicBool,
+    recovered: AtomicBool,
+    caught_up: AtomicBool,
 }
 
 /// One answer of a health endpoint.
@@ -65,6 +70,16 @@ impl Health {
         self.database.store(answered, Ordering::SeqCst);
     }
 
+    /// Records that the collector recovered the landing area and finished its first round.
+    pub fn set_recovered(&self) {
+        self.recovered.store(true, Ordering::SeqCst);
+    }
+
+    /// Records that the projector reached I once since the start.
+    pub fn set_caught_up(&self) {
+        self.caught_up.store(true, Ordering::SeqCst);
+    }
+
     /// The liveness answer.
     #[must_use]
     pub fn live(&self) -> Answer {
@@ -89,6 +104,8 @@ impl Health {
             Phase::Stopping => not("stopping"),
             Phase::Failed => not("failed"),
             Phase::Running if !self.database.load(Ordering::SeqCst) => not("database unavailable"),
+            Phase::Running if !self.recovered.load(Ordering::SeqCst) => not("recovering"),
+            Phase::Running if !self.caught_up.load(Ordering::SeqCst) => not("projecting the backlog"),
             Phase::Running => Answer {
                 ok: true,
                 reason: "ready",
@@ -109,10 +126,27 @@ mod tests {
         health.set_phase(Phase::Running);
         assert_eq!(health.ready().reason, "database unavailable");
         health.set_database(true);
+        health.set_recovered();
+        health.set_caught_up();
         assert!(health.ready().ok);
         health.set_phase(Phase::Stopping);
         assert_eq!(health.ready().reason, "stopping");
         assert!(health.live().ok);
+    }
+
+    #[test]
+    fn not_ready_until_recovered_and_the_backlog_is_projected() {
+        let health = Health::default();
+        health.set_phase(Phase::Running);
+        health.set_database(true);
+        assert_eq!(health.ready().reason, "recovering");
+        health.set_recovered();
+        assert_eq!(health.ready().reason, "projecting the backlog");
+        health.set_caught_up();
+        assert!(health.ready().ok);
+        // Both are once per start: a later lag is the metrics' business, not readiness's.
+        health.set_database(false);
+        assert_eq!(health.ready().reason, "database unavailable");
     }
 
     #[test]

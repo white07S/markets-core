@@ -95,7 +95,8 @@ fn without_a_database_it_is_live_not_ready_and_stops_when_asked() {
         .user("markets")
         .dbname("markets")
         .connect_timeout(Duration::from_secs(1));
-    let settings = settings("http://127.0.0.1:9/api/web", originals.path(), port, database);
+    let mut settings = settings("http://127.0.0.1:9/api/web", originals.path(), port, database);
+    settings.listen = std::net::SocketAddr::from(([0, 0, 0, 0], port));
     let stop = Stop::default();
     thread::scope(|scope| {
         let engine = scope.spawn(|| run_until(&settings, &stop));
@@ -104,11 +105,19 @@ fn without_a_database_it_is_live_not_ready_and_stops_when_asked() {
         assert_eq!(get(port, "/readyz").unwrap(), (503, "starting\n".to_owned()));
         assert_eq!(get(port, "/metrics").unwrap(), (503, "starting\n".to_owned()));
         assert_eq!(get(port, "/nothing").unwrap().0, 404);
+        // `markets-engine ready`, Compose's probe, asks where the configuration says it listens
+        // (here every interface, on a port of its own) and reports why it is not ready.
+        let probed = market_service::probe_ready(&settings).unwrap_err();
+        assert_eq!(probed, "/readyz: 503 starting");
         stop.stop();
         let result = engine.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
     });
     assert!(get(port, "/livez").is_none(), "the endpoints are closed");
+    let probed = market_service::probe_ready(&settings).unwrap_err();
+    // Listening on every interface, it was asked on the loopback interface, at its own port.
+    let expected = format!("/readyz on 127.0.0.1:{port}: ");
+    assert!(probed.starts_with(&expected), "{probed}");
 }
 
 #[test]
@@ -173,6 +182,8 @@ struct Scratch {
 }
 
 const SCRATCH: &str = "markets_engine_test";
+/// The engine's login: it holds `markets_ingest` and nothing else, as the store's README says.
+const LOGIN: &str = "markets_engine_test_login";
 
 impl Scratch {
     fn create() -> Option<Self> {
@@ -211,7 +222,7 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         for cleanup in [
             format!("DROP DATABASE IF EXISTS {SCRATCH} WITH (FORCE)"),
-            format!("DROP ROLE IF EXISTS {}", ROLES.join(", ")),
+            format!("DROP ROLE IF EXISTS {LOGIN}, {}", ROLES.join(", ")),
         ] {
             if let Err(error) = self.server.batch_execute(&cleanup) {
                 eprintln!("could not clean up: {cleanup}: {error}");
@@ -239,6 +250,17 @@ fn a_feed_is_taken_in_committed_and_projected() {
     market_service::migrate(&settings).unwrap();
     market_service::migrate(&settings).unwrap();
     let mut client = scratch.config.connect(NoTls).unwrap();
+    client
+        .batch_execute(&format!(
+            "CREATE ROLE {LOGIN} LOGIN PASSWORD 'example-password' IN ROLE markets_ingest"
+        ))
+        .unwrap();
+    let mut settings = settings;
+    settings
+        .database
+        .user(LOGIN)
+        .password("example-password")
+        .ssl_mode(postgres::config::SslMode::Disable);
     let stop = Stop::default();
     let feed_stop = Stop::default();
     thread::scope(|scope| {

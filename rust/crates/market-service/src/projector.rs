@@ -34,7 +34,7 @@ pub(crate) fn run(database: &Database, health: &Health, committed: &Committed, s
                 Ok(session) => client.insert(session),
                 Err(error) => {
                     health.set_database(false);
-                    tracing::warn!(error = %error, retry_in_seconds = backoff.as_secs(), "projector: connecting");
+                    tracing::warn!(error = %crate::describe(&error), retry_in_seconds = backoff.as_secs(), "projector: connecting");
                     if stop.wait(backoff) {
                         break;
                     }
@@ -51,6 +51,7 @@ pub(crate) fn run(database: &Database, health: &Health, committed: &Committed, s
             }
             Ok(Step::UpToDate(_)) => {
                 health.set_database(true);
+                health.set_caught_up();
                 backoff = FIRST_BACKOFF;
                 committed.wait(POLL);
             }
@@ -59,7 +60,7 @@ pub(crate) fn run(database: &Database, health: &Health, committed: &Committed, s
                     health.set_database(false);
                     client = None;
                 }
-                tracing::error!(error = %error, retry_in_seconds = backoff.as_secs(), "projector: batch not applied");
+                tracing::error!(error = %crate::describe(&error), retry_in_seconds = backoff.as_secs(), "projector: batch not applied");
                 if stop.wait(backoff) {
                     break;
                 }

@@ -36,8 +36,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Connect(error) => write!(f, "connecting to the database: {error}"),
-            Self::Ledger(error) => error.fmt(f),
+            Self::Connect(error) => write!(f, "connecting to the database: {}", crate::describe(error)),
+            Self::Ledger(error) => f.write_str(&crate::describe(error)),
             Self::NotText(error) => write!(f, "reading the raw lines: {error}"),
             Self::NoLine(line) => write!(f, "no raw line {} for an event", line.get()),
         }

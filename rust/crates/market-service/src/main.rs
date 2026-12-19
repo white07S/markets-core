@@ -3,6 +3,7 @@
 //! ```text
 //! markets-engine            run until SIGTERM or SIGINT
 //! markets-engine migrate    bring the store's schema forward, then exit
+//! markets-engine ready      exit 0 if the running engine is ready (a health check's probe)
 //! ```
 //!
 //! The configuration is `markets.toml` in the working directory, or the file `MARKETS_CONFIG`
@@ -15,10 +16,18 @@ use std::process::ExitCode;
 
 use market_service::Settings;
 
-const USAGE: &str = "usage: markets-engine [migrate]\n\
+const USAGE: &str = "usage: markets-engine [migrate | ready]\n\
     Runs the engine (landing, scheduler, batch ledger and projector) until SIGTERM or SIGINT;\n\
-    `migrate` brings the store's schema forward and exits. The configuration is markets.toml,\n\
-    or the file MARKETS_CONFIG names.";
+    `migrate` brings the store's schema forward and exits; `ready` asks the running engine's\n\
+    /readyz, where engine.host and engine.port say it listens, and exits 0 if it is ready.\n\
+    The configuration is markets.toml, or the file MARKETS_CONFIG names.";
+
+/// What the command line asks for.
+enum Command {
+    Run,
+    Migrate,
+    Ready,
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -33,9 +42,10 @@ fn main() -> ExitCode {
     }));
 
     let args: Vec<String> = env::args().skip(1).collect();
-    let migrate = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] | ["run"] => false,
-        ["migrate"] => true,
+    let command = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["run"] => Command::Run,
+        ["migrate"] => Command::Migrate,
+        ["ready"] => Command::Ready,
         ["--help" | "-h"] => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -54,17 +64,27 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let result = if migrate {
-        market_service::migrate(&settings).map(|()| tracing::info!("the store's schema is current"))
-    } else {
-        market_service::run(&settings)
+    let result = match command {
+        Command::Migrate => {
+            market_service::migrate(&settings).map(|()| tracing::info!("the store's schema is current"))
+        }
+        Command::Ready => {
+            return match market_service::probe_ready(&settings) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("not ready: {why}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Command::Run => market_service::run(&settings)
             .map(|()| tracing::info!("stopped"))
-            .map_err(Into::into)
+            .map_err(Into::into),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(error = %error, "failed");
+            tracing::error!(error = %market_service::describe(error.as_ref()), "failed");
             ExitCode::FAILURE
         }
     }

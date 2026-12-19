@@ -407,8 +407,8 @@ schemas (`ingestion`, `market`, `serving_v2`), commits each file once and projec
 serving tables, beside the Python collector and sharing its landing area; the explorer does not
 read those tables yet. `engine-migrate` brings them forward first (`markets-engine migrate`), and
 the engine refuses to start on a schema that is not its own. Its health (`/livez`, `/readyz`)
-and Prometheus metrics (`/metrics`) are on port 8100 inside the Compose network (`engine.host`,
-`engine.port`), published nowhere; logs are JSON lines. On `docker compose stop` it finishes its
+and Prometheus metrics (`/metrics`) are on `engine.port` (default 8100) inside the Compose
+network, published nowhere, and its health check (`markets-engine ready`) follows that option; logs are JSON lines. On `docker compose stop` it finishes its
 round and its batch (up to two minutes); a harder stop loses nothing. Its use of `database.url`
 and the details are in [`rust/crates/market-service`](rust/crates/market-service/README.md).
 

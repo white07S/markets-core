@@ -24,6 +24,12 @@ no stable API: a minor version may change any public item, and the entry says ho
   `FileDate::utc`, `DMD_DELAY`, and `market_store::verify`, which checks the schema without
   changing it.
 - The Compose smoke test's stand-in feed uses made-up ISINs with valid check digits.
+- Store migration 5 lets the group roles (`markets_ingest`, `markets_read`, `markets_publish`,
+  `markets_evict`) read `ingestion.schema_version`, so a program logged in with one of them can
+  check the schema at start.
+- The Rust readers of `markets.toml` name the key in every refusal and never quote a value;
+  messages change from serde's (`unknown field ...`, `invalid type ...`) to the Python programs'
+  form (`collector.concurency: unknown option`, `collector.concurrency: must be an integer`).
 
 - `markets-bench`: `generate` fills a database of its own with synthetic days (N days of M
   instruments, through the collector's path; it refuses a database holding other files), and

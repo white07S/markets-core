@@ -28,27 +28,39 @@ http: /livez /readyz /metrics
 ```sh
 markets-engine            # until SIGTERM or SIGINT
 markets-engine migrate    # bring the store's schema forward, then exit
+markets-engine ready      # exit 0 if the running engine is ready: a health check's probe
 ```
+
+`ready` asks `/readyz` where `engine.host` and `engine.port` say the engine listens (the
+loopback address of its family when it listens on every interface), so a container's health
+check follows the configuration instead of repeating the port. `compose.yaml` uses it.
 
 The configuration is `markets.toml` in the working directory, or the file `MARKETS_CONFIG`
 names: `[database]`, `[collector]`, `[originals]` and `[engine]` of the README's Configuration
 table, checked as the Python programs check them; anything refused stops it with exit status 2
-and a message naming the key.
+and a message naming the key, never quoting a value (a value can be a secret pasted in the wrong
+place).
 
 - `database.url` is read by the Rust PostgreSQL client, which takes libpq URLs and `key=value`
-  strings with the options it knows; one it does not know is refused at start. The password
+  strings with the options it knows; one it does not know is refused at start, and so is an
+  address the client would refuse only when it connects (more than one port but not one per
+  host, a different number of hosts and `hostaddr`s). The password
   comes from `database.password_env`, or else from `PGPASSWORD`; `~/.pgpass` is not read. With
   `sslmode=prefer` (the default) or `require`, the server's certificate is verified against the
   Mozilla roots and its host name, which is stricter than libpq: a server with a self-signed
   certificate needs `sslmode=disable` on a network you trust.
-- The login needs the rights of `markets_ingest` (or to own the store); `migrate` needs the
-  owner's, as `market_store::migrate` says.
+- Run it under a login granted `markets_ingest` and nothing else (`CREATE ROLE example_engine
+  LOGIN PASSWORD '…' IN ROLE markets_ingest`); `migrate` needs the owner's rights, as
+  `market_store::migrate` says. Errors are logged with their causes.
 
 **Start.** It listens on `engine.host:engine.port` at once, then waits for the database (not
 ready meanwhile, retrying with a pause up to 30 s) and checks the store's schema
 (`market_store::verify`): a schema not migrated, newer than this build or changed stops it with
 exit status 1, naming `markets-engine migrate`. Then the collector, after recovering the landing
-area, and the projector start.
+area, and the projector start. It is ready once the collector has finished its first round
+(recovery included) and the projector has projected the backlog it found (Q reached I once);
+later lag shows in the metrics as I − Q, not as readiness, so a busy engine is not taken out of
+service.
 
 **Stop.** On SIGTERM or SIGINT it is no longer ready; the collector finishes its round (the files
 it kept are committed) and the projector its batch; then the endpoints close and it exits 0. A
@@ -60,10 +72,14 @@ start takes it up. A worker that panics stops the others and the engine exits 1.
 | Path | Answer |
 |---|---|
 | `GET /livez` | `200 live`; `503 failed` once a worker failed |
-| `GET /readyz` | `200 ready` while running and the projector's last query succeeded; otherwise `503` and `starting`, `stopping`, `failed` or `database unavailable` |
-| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections and queue bytes per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason when the store cannot be read, at once while the projector cannot reach it (the endpoints answer one request at a time) |
+| `GET /readyz` | `200 ready` once started (above) and while the projector's last query succeeded; otherwise `503` and `starting`, `recovering`, `projecting the backlog`, `stopping`, `failed` or `database unavailable` |
+| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections and queue bytes per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason when the store cannot be read, or when another scrape is running |
 
-They carry no secret and change nothing; publish them only where the monitoring needs them.
+Health is answered from memory, at once, on the endpoints' own thread; a scrape reads the store
+on a thread of its own, one at a time, and one that comes while another runs is turned away. So
+a store that stops answering, even during a connection attempt, never holds up a health probe.
+The endpoints carry no secret and change nothing; publish them only where the monitoring needs
+them.
 
 ## Logs
 
@@ -74,14 +90,19 @@ every retry with its error. Errors from PostgreSQL never hold the password.
 
 ## Tests
 
-- Unit tests: each refusal of `Settings` names its option, and no secret is shown; readiness and
-  liveness by phase.
+- Unit tests: each refusal of `Settings` names its option and quotes no value (a secret in a
+  wrong-type value included), addresses the client would refuse are refused, the password is
+  not in the debug text; readiness waits for recovery and the backlog; a hanging scrape holds up
+  neither health endpoint and a second scrape is turned away; the probe's address; an error is
+  described with its causes.
 - `tests/examples.rs`: the repository's example and smoke-test configurations load, and the
   Compose smoke test's stand-in feed parses without a refused row.
 - `tests/engine.rs`: without a database, the engine is live and not ready, `/metrics` answers
-  `503`, a stop ends it, and a port in use is refused naming the options. With
+  `503`, `probe_ready` asks the loopback address for an engine on every interface, a stop ends
+  it, and a port in use is refused naming the options. With
   `MARKETS_TEST_DATABASE_URL` (it creates and drops the database `markets_engine_test` and the
   `markets_*` roles, and refuses a cluster where they exist): an unmigrated store is refused,
-  then a stand-in feed on the loopback interface is taken in end to end until Q = I = 2, with
+  then, run under a login that holds only `markets_ingest`, a stand-in feed on the loopback
+  interface is taken in end to end until Q = I = 2, with
   rows in the event and serving tables, both versions' availability observed, the originals
   kept, and the metrics read back.
