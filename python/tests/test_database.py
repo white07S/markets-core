@@ -194,6 +194,21 @@ def test_a_retention_change_that_fails_schedules_the_old_policies_it_paused_agai
     assert scheduled(conn, "quotes") + scheduled(conn, "trades") == before
 
 
+def test_a_retention_change_that_fails_leaves_a_policy_someone_unscheduled_unscheduled(conn, monkeypatch):
+    """A retention policy an operator unscheduled, to keep old rows, is not scheduled again by a
+    failed change, which would let it drop them; the policies that were running run again."""
+    for table in ("quotes", "trades"):
+        conn.execute("SELECT add_retention_policy(%s, INTERVAL '30 days')", [table])
+    [(held, _)] = scheduled(conn, "quotes")
+    conn.execute("SELECT alter_job(%s, scheduled => false)", [held])
+    before = scheduled(conn, "quotes") + scheduled(conn, "trades")
+    assert [on for _, on in before] == [False, True]
+    monkeypatch.setattr(migrate, "RETAINED", ("quotes", "trades", "no_such_table"))
+    with pytest.raises(psycopg.Error):
+        migrate.apply_retention(conn, 90)
+    assert scheduled(conn, "quotes") + scheduled(conn, "trades") == before
+
+
 def test_a_file_is_taken_in_once_and_read_back_through_the_aggregates(conn, store):
     pre, post = BY_ID["lse-pre"], BY_ID["lse-post"]
     assert len(store(conn, pre, PRE_FILE, PRE).rows) == 3
@@ -1014,6 +1029,18 @@ def test_failed_rebuild_keeps_the_original_and_its_hash(conn, store, failure):
     conn.execute("SELECT high FROM trades_1m")
     assert not migrate.apply_aggregate(conn, "trades_1m", sql)
     assert count(conn, "SELECT count(*) AS n FROM timescaledb_information.continuous_aggregates") == 2
+
+
+def test_a_failed_rebuild_leaves_a_job_someone_unscheduled_unscheduled(conn):
+    """Only the aggregate's jobs that were scheduled are scheduled again after a failed rebuild."""
+    jobs = scheduled(conn, "trades_1m")
+    conn.execute("SELECT alter_job(%s, scheduled => false)", [jobs[0][0]])
+    before = scheduled(conn, "trades_1m")
+    conn.execute("ALTER TABLE aggregate_definitions ADD CHECK (name <> 'trades_1m') NOT VALID")
+    sql = (migrate.SQL / "aggregates" / "trades_1m.sql").read_text()
+    with pytest.raises(migrate.AggregateError, match="trades_1m"):
+        migrate.apply_aggregate(conn, "trades_1m", sql.replace("AS high", "AS peak"))
+    assert scheduled(conn, "trades_1m") == before
 
 
 def test_a_day_counts_its_files_the_aggregates_cover_only_once_they_are_refreshed(conn, store):
@@ -2207,3 +2234,22 @@ def test_a_large_database_is_summarised_and_described_in_bounded_time_and_reads_
     assert loaded < 5, measured
     assert max(reads.values()) < 1, measured
     assert queries.summary(conn, pre, *whole)["rows"] == 24 * 60 * quotes_per_minute + 3
+
+
+def test_an_upgrade_from_before_summaries_empties_a_day_whose_rows_an_old_policy_dropped(conn, store):
+    """During an upgrade from before version 4, a current collector's file adds summaries of the
+    day after its own (a trade published past midnight), and an older version's retention policy,
+    still running, drops that day's chunk without them. That day has neither files nor a chunk;
+    the upgrade's rebuild still empties its summaries."""
+    post = BY_ID["lse-post"]
+    header, first = POST_UK.splitlines()[:2]
+    late = first.replace("2026-01-05T10:01:00", "2026-01-06T00:00:01")
+    store(conn, post, "XLON-post-2026-01-05T23_59.csv", f"{header}\n{first}\n{late}\n")
+    assert [r["day"] for r in summaries(conn)["trades_day"]] == [date(2026, 1, 5), date(2026, 1, 6)]
+    # What the old policy did: drop the chunk, leave the summaries.
+    conn.execute("SELECT drop_chunks('trades', newer_than => '2026-01-06T00:00:00Z'::timestamptz)")
+    conn.execute("UPDATE schema_version SET version = %s", [migrate.SERVING_SINCE - 1])
+    migrate.migrate(conn, None)
+    built = summaries(conn)
+    assert [r["day"] for r in built["trades_day"]] == [date(2026, 1, 5)]
+    assert built == recomputed(conn)
