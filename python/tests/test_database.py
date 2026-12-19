@@ -1298,6 +1298,26 @@ def test_sizes_measures_each_chunk_as_stored(conn):
     assert quotes["raw_share"] == pytest.approx(quotes["raw_bytes"] / quotes["row_bytes"])
 
 
+def test_sizes_measures_a_late_row_after_compression_without_decompressing(conn):
+    old, _ = fill_quotes(conn)
+    conn.execute(
+        """INSERT INTO quotes (ts, feed, isin, file, line, raw)
+           VALUES ('2026-01-05 12:00Z', 'example', 'A', 'late.csv', 1, repeat('y', 50))"""
+    )
+    status = conn.execute("SELECT status FROM _timescaledb_catalog.chunk WHERE relid = %s::regclass", [old])
+    assert status.fetchone()["status"] & 8  # partially compressed
+    first = sizes.report(conn)["quotes"]["chunks"][0]
+    batches = stored_share(conn, compressed_relation(conn, old), "sum(_ts_meta_count)")
+    late = stored_share(conn, f"ONLY {old}")
+    assert late["rows"] == 1
+    assert first["measured"] == "compressed"
+    assert first["rows_measured"] == batches["rows"] + 1 == 2001
+    for key in ("raw_bytes", "row_bytes"):
+        assert first[key] == batches[key] + late[key]
+    # Read through TimescaleDB, the day would be decompressed and larger.
+    assert first["row_bytes"] < stored_share(conn, old)["row_bytes"]
+
+
 def test_sizes_for_one_day_or_from_a_day(conn):
     fill_quotes(conn)
     whole = sizes.report(conn)["quotes"]
