@@ -731,7 +731,7 @@ fn restore(tx: &mut Transaction<'_>, one_quote: &[(String, i64)]) -> Result {
             "a row staged for market.quote_events is not of UTC day -1 up to batch 1",
         ),
         (
-            &format!("{QUOTE_COLUMNS} FROM kept UNION ALL SELECT {QUOTE_COLUMNS} FROM kept"),
+            &format!("{QUOTE_COLUMNS} FROM kept UNION ALL SELECT 'quote_events', {QUOTE_COLUMNS} FROM kept"),
             "holds 1 rows, 2 are staged",
         ),
     ] {
