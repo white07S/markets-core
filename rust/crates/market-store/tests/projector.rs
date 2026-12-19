@@ -571,6 +571,61 @@ fn one_version_of_a_file_counts_through_its_review() -> Result {
     replay_matches(&mut admin, &mut writer, 2)
 }
 
+/// A version of logical file `name`: a quote at 10:05 and, with `quantity`, a report of it.
+fn version_with(
+    writer: &mut Client,
+    name: &str,
+    salt: u8,
+    quantity: Option<&'static str>,
+) -> Result<FileVersion> {
+    let version = version_of(writer, name, salt)?;
+    let mut events = vec![quote(version.id, 1, 300, "11", Some("11.5"))];
+    if let Some(quantity) = quantity {
+        events.push(trade(
+            version.id,
+            &report(2, None, Lifecycle::New, (300, 300), "12", quantity),
+        ));
+    }
+    commit(writer, &version, &events)?;
+    Ok(version)
+}
+
+fn review_of(writer: &mut Client, name: &str, previous: &FileVersion, replacement: &FileVersion) -> Result {
+    writer.execute(
+        "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)
+         VALUES ('example', $1, $2, $3, 0)",
+        &[&name, &previous.id.get(), &replacement.id.get()],
+    )?;
+    Ok(())
+}
+
+/// Two reviews that count from the same batch, recorded in the opposite order of their version
+/// ids and projected one at a time, replay in the order they were recorded: the order decides
+/// the scale a day's sum keeps (3.50 − 1.50 is 2.00, while 1.50 taken out first leaves nothing,
+/// and 2 added then is 2).
+#[test]
+fn reviews_replay_in_the_order_they_were_recorded() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let a1 = version_with(&mut writer, "file-a", 1, Some("1.50"))?;
+    let b1 = version_with(&mut writer, "file-b", 1, None)?;
+    let a2 = version_with(&mut writer, "file-a", 2, None)?;
+    let b2 = version_with(&mut writer, "file-b", 2, Some("2"))?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(4)?));
+    review_of(&mut writer, "file-b", &b1, &b2)?;
+    projector::project_pending(&mut writer)?;
+    review_of(&mut writer, "file-a", &a1, &a2)?;
+    projector::project_pending(&mut writer)?;
+    check(
+        &mut admin,
+        "SELECT count(*) = 1 AND bool_and(quantity::text = '2.00') FROM serving_v2.venue_day",
+    )?;
+    replay_matches(&mut admin, &mut writer, 4)
+}
+
 /// Whether `review` was refused as breaking the file's one chain of reviews: by the review
 /// trigger, or by the key that lets a version be replaced once.
 fn breaks_the_chain(review: Result) -> bool {
@@ -933,9 +988,29 @@ mod synthetic {
             .collect()
     }
 
-    /// One report of instrument `n` executed and published at `at`: new, or with `amend`, an
-    /// amendment of the report of the same transaction id.
-    fn report(version: &FileVersion, line: u32, n: u32, tid: &str, at: i64, amend: bool) -> Event {
+    /// What a synthetic report is in its chain.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        New,
+        /// Repeats the original whole line, with `CANC`.
+        Cancel,
+        /// The new version after a cancellation, with `AMND` and another price.
+        Amend,
+    }
+
+    /// Report `line` of a file, for transaction `tid` of instrument `n`, executed at `executed`
+    /// and published at `published`. Its price and quantity follow `original`, the line of the
+    /// transaction's first report, so a cancellation repeats them.
+    #[allow(clippy::too_many_arguments, reason = "one synthetic report, field by field")]
+    fn report(
+        version: &FileVersion,
+        line: u32,
+        original: u32,
+        n: u32,
+        tid: &str,
+        (executed, published): (i64, i64),
+        kind: Kind,
+    ) -> Event {
         let feed = &version.key.feed;
         let instrument = format!("QZ{n:010}");
         let venue = VENUES[n as usize % VENUES.len()];
@@ -947,80 +1022,102 @@ mod synthetic {
             mic: venue,
             currency: "EUR",
         };
+        // A cancellation repeats its original's line, so its digest; an amendment is a new line.
         let digest = {
             let mut digest = [0_u8; 32];
-            for (index, byte) in format!("{tid}|{line}").bytes().enumerate() {
+            let text = format!("{tid}|{}", kind == Kind::Amend);
+            for (index, byte) in text.bytes().enumerate() {
                 digest[index % 32] ^= byte;
             }
             Sha256::from_bytes(digest)
+        };
+        let (lifecycle, flag) = match kind {
+            Kind::New => (Lifecycle::New, None),
+            Kind::Cancel => (Lifecycle::Cancel, Some("CANC")),
+            Kind::Amend => (Lifecycle::Amend, Some("AMND")),
         };
         Event::Trade(
             TradeEvent::new(TradeFields {
                 source: source(version.id, line),
                 series: SeriesKeyRule::InstrumentMicCurrency.key(feed, &key).unwrap(),
                 instrument: None,
-                lifecycle: if amend { Lifecycle::Amend } else { Lifecycle::New },
-                executed: Some(EventTime::new(UtcNanos::from_nanos(at))),
-                published: Some(PublishedAt::new(UtcNanos::from_nanos(at + SECOND))),
+                lifecycle,
+                executed: Some(EventTime::new(UtcNanos::from_nanos(executed))),
+                published: Some(PublishedAt::new(UtcNanos::from_nanos(published))),
                 distributed: None,
                 sequence: None,
                 price: TradePrice::Reported(Price {
-                    value: price(2_000 + i64::from(line % 113) + i64::from(amend)),
+                    value: price(2_000 + i64::from(original % 113) + i64::from(kind == Kind::Amend)),
                     notation: Some(Notation::Monetary),
                     unit: PriceUnit::Currency(Currency::parse("EUR").unwrap()),
                 }),
                 quantity: Some(
-                    Quantity::new(Decimal::from_parts(i128::from(10 + line % 50), 0).unwrap()).unwrap(),
+                    Quantity::new(Decimal::from_parts(i128::from(10 + original % 50), 0).unwrap()).unwrap(),
                 ),
                 notional: None,
                 execution_venue: Some(Mic::parse(venue).unwrap()),
                 transaction_id: Some(TransactionId::parse(tid).unwrap()),
-                flags: TradeFlags::new(if amend {
-                    vec![FlagCode::parse("AMND").unwrap()]
-                } else {
-                    Vec::new()
-                }),
+                flags: TradeFlags::new(
+                    flag.map(|flag| FlagCode::parse(flag).unwrap())
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                ),
                 line_digest: Some(digest),
             })
             .unwrap(),
         )
     }
 
-    /// `rows` reports of minute `minute` (from `at`) over `instruments` instruments, and one
-    /// amendment in twenty of a report of the minute before.
+    /// The corrections in each file after the first: one in every `CORRECTED` reports of the
+    /// file before is cancelled and amended.
+    pub(super) const CORRECTED: u32 = 20;
+
+    /// `rows` new reports of file `file`, executed from `at` over a minute across `instruments`
+    /// instruments; and when `previous` gives the start of the file before, a cancellation and
+    /// an amendment of every `CORRECTED`-th report it holds, which move effective trades out of
+    /// that file's minute and back in at another price.
     pub(super) fn trades(
         version: &FileVersion,
-        minute: u32,
+        file: u32,
         at: i64,
+        previous: Option<i64>,
         rows: u32,
         instruments: u32,
     ) -> Vec<Event> {
         let step = MINUTE / i64::from(rows + 1);
+        let executed = |start: i64, line: u32| start + i64::from(line) * step;
         let mut events: Vec<Event> = (1..=rows)
             .map(|line| {
-                let tid = format!("P{minute}-{line}");
+                let tid = format!("P{file}-{line}");
+                let at = executed(at, line);
                 report(
                     version,
                     line,
+                    line,
                     line % instruments,
                     &tid,
-                    at + i64::from(line) * step,
-                    false,
+                    (at, at + SECOND),
+                    Kind::New,
                 )
             })
             .collect();
-        if minute > 0 {
-            for (offset, line) in (1..=rows).step_by(20).enumerate() {
-                let tid = format!("P{}-{line}", minute - 1);
-                let amended = rows + 1 + u32::try_from(offset).unwrap();
-                events.push(report(
-                    version,
-                    amended,
-                    line % instruments,
-                    &tid,
-                    at - MINUTE + i64::from(line) * step,
-                    true,
-                ));
+        if let (Some(start), Some(before)) = (previous, file.checked_sub(1)) {
+            let mut line = rows;
+            for (offset, original) in (1..=rows).step_by(CORRECTED as usize).enumerate() {
+                let tid = format!("P{before}-{original}");
+                let published = at + 2 * SECOND + i64::try_from(offset).unwrap() * 1_000;
+                for (kind, delay) in [(Kind::Cancel, 0), (Kind::Amend, 1)] {
+                    line += 1;
+                    events.push(report(
+                        version,
+                        line,
+                        original,
+                        original % instruments,
+                        &tid,
+                        (executed(start, original), published + delay),
+                        kind,
+                    ));
+                }
             }
         }
         events
@@ -1067,7 +1164,8 @@ fn throughput() -> Result {
         )?;
         kinds.push("quotes");
         let version = synthetic::version(&mut writer, synthetic::POST, &format!("post-{minute}"), at)?;
-        let events = synthetic::trades(&version, minute, at, REPORTS, INSTRUMENTS);
+        let previous = minute.checked_sub(1).map(|_| at - synthetic::MINUTE);
+        let events = synthetic::trades(&version, minute, at, previous, REPORTS, INSTRUMENTS);
         commit(&mut writer, &version, &events)?;
         kinds.push("trades");
     }
@@ -1109,6 +1207,7 @@ fn throughput() -> Result {
     }
     let mut admin = scratch.admin()?;
     days_match_their_minutes(&mut admin)?;
+    corrections_resolved(&mut admin, (minutes - 1) * REPORTS.div_ceil(synthetic::CORRECTED))?;
     let rate = all.len() as f64 * 60.0 / elapsed.as_secs_f64();
     if let Ok(floor) = std::env::var("MARKETS_BENCH_MIN_RATE") {
         let floor: f64 = floor.parse()?;
@@ -1117,6 +1216,22 @@ fn throughput() -> Result {
         }
     }
     Ok(())
+}
+
+/// Every synthetic correction resolved as cancel and replace: `pairs` originals cancelled by a
+/// later batch (so the minute bars of their file changed after it), as many cancellations, and
+/// no report left unresolved or orphan.
+fn corrections_resolved(admin: &mut Client, pairs: u32) -> Result {
+    check(
+        admin,
+        &format!(
+            "SELECT count(*) FILTER (WHERE status = 'cancelled' AND changed_batch > batch_id) = {pairs}
+                AND count(*) FILTER (WHERE status = 'cancelled') = {pairs}
+                AND count(*) FILTER (WHERE status = 'cancellation') = {pairs}
+                AND count(*) FILTER (WHERE status IN ('unresolved', 'orphan')) = 0
+               FROM market.trade_lifecycle"
+        ),
+    )
 }
 
 /// The ledger commits files of new days (each opens new chunks) while the projector applies
@@ -1150,7 +1265,12 @@ fn ingest_and_projection_run_concurrently() -> Result {
                 let pre = synthetic::version(&mut ingest, synthetic::PRE, &format!("day-{day}-pre"), at)?;
                 commit(&mut ingest, &pre, &synthetic::quotes(&pre, at, 400, 50))?;
                 let post = synthetic::version(&mut ingest, synthetic::POST, &format!("day-{day}-post"), at)?;
-                commit(&mut ingest, &post, &synthetic::trades(&post, day, at, 200, 40))?;
+                let previous = day.checked_sub(1).map(|_| at - 86_400 * SECOND);
+                commit(
+                    &mut ingest,
+                    &post,
+                    &synthetic::trades(&post, day, at, previous, 200, 40),
+                )?;
             }
             Ok(())
         })();
@@ -1162,5 +1282,6 @@ fn ingest_and_projection_run_concurrently() -> Result {
     assert!(failures.is_empty(), "{failures:#?}");
     let head = i64::from(DAYS) * 2;
     assert_eq!(heads(&mut admin)?, (Some(head), Some(head)));
+    corrections_resolved(&mut admin, (DAYS - 1) * 200_u32.div_ceil(synthetic::CORRECTED))?;
     replay_matches(&mut admin, &mut project, head)
 }

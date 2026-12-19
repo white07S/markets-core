@@ -631,6 +631,58 @@ fn concurrent_writers(scratch: &Scratch, admin: &mut Client) -> Result {
     Ok(())
 }
 
+/// Writers committing files of new days at once: each commit opens a chunk of the event tables,
+/// which locks the tables its keys reference (`ref.event_series` among them). A writer waiting
+/// for the heads row must hold no lock that conflicts, or the two deadlock.
+#[test]
+fn concurrent_writers_of_new_days_do_not_deadlock() -> Result {
+    const WRITERS: usize = 3;
+    const FILES: usize = 8;
+    const DAY: i64 = 86_400_000_000_000;
+    let _serial = SERIAL.lock().unwrap();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let mut admin = scratch.admin()?;
+    let clients = (0..WRITERS)
+        .map(|_| scratch.writer())
+        .collect::<Result<Vec<_>>>()?;
+    let failures = thread::scope(|scope| {
+        let writers: Vec<_> = clients
+            .into_iter()
+            .enumerate()
+            .map(|(w, mut client)| {
+                scope.spawn(move || -> Vec<String> {
+                    let mut failures = Vec::new();
+                    for n in 0..FILES {
+                        let day = i64::try_from(w * FILES + n).unwrap();
+                        let key = key("example-pre", &format!("day-{w}-{n}.csv"));
+                        let file =
+                            match Fixture::reserved(&mut client, key, Stream::Quotes, 200, T0 + day * DAY) {
+                                Ok(file) => file,
+                                Err(error) => {
+                                    failures.push(error.to_string());
+                                    continue;
+                                }
+                            };
+                        if let Err(error) = file.commit(&mut client) {
+                            failures.push(error.to_string());
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(head(&mut admin)?, i64::try_from(WRITERS * FILES)?);
+    Ok(())
+}
+
 fn refusals(admin: &mut Client, writer: &mut Client) -> Result {
     let before = head(admin)?;
     // The head cannot be moved back, whoever writes it.

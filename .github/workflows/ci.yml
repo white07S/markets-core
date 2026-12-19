@@ -62,14 +62,19 @@ jobs:
         env:
           MARKETS_BENCH_MIN_RATE: "40"
         run: |
+          # `run` is `bash -e` without pipefail: without it, a failed benchmark piped into tee
+          # would pass. Its status is kept, the summary written, then the step fails with it.
+          set -o pipefail
+          status=0
           cargo test --release --locked -p market-store --test projector -- --ignored --nocapture throughput \
-            | tee "$RUNNER_TEMP/projector.txt"
+            | tee "$RUNNER_TEMP/projector.txt" || status=$?
           {
             echo "### Projector throughput, CI runner"
             echo '```text'
-            grep -E '^(committed|projector|  )' "$RUNNER_TEMP/projector.txt"
+            grep -E '^(committed|projector|  )' "$RUNNER_TEMP/projector.txt" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
   # The failure drills (docs/DRILLS.md), one job each: the engine against TimescaleDB and a
   # stand-in feed, with one thing broken, and the outcome docs/DESIGN.md (section 12) promises
