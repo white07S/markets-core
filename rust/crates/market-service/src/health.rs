@@ -100,6 +100,14 @@ impl Health {
         }
     }
 
+    /// Whether the start is complete: the landing area recovered and the backlog it left
+    /// projected. Until then the store's coverage and heads are those of before the restart, so
+    /// freshness is not reported.
+    #[must_use]
+    pub fn started(&self) -> bool {
+        self.caught_up.load(Ordering::SeqCst)
+    }
+
     /// The liveness answer.
     #[must_use]
     pub fn live(&self) -> Answer {
@@ -165,8 +173,10 @@ mod tests {
         assert_eq!(health.ready().reason, "recovering");
         health.round_done(&Report::default());
         assert_eq!(health.ready().reason, "projecting the backlog");
+        assert!(!health.started());
         health.up_to_date(health.recovered());
         assert!(health.ready().ok);
+        assert!(health.started());
         // Both are once per start: a later lag is the metrics' business, not readiness's.
         health.set_database(false);
         assert_eq!(health.ready().reason, "database unavailable");

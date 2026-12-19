@@ -79,7 +79,7 @@ and the engine exits 1.
 |---|---|
 | `GET /livez` | `200 live`; `503 failed` once a worker failed |
 | `GET /readyz` | `200 ready` once started (above) and while the projector's last query succeeded; otherwise `503` and `starting`, `recovering`, `projecting the backlog`, `stopping`, `failed` or `database unavailable` |
-| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections and queue bytes per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason when the store cannot be read, or when another scrape is running |
+| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections and queue bytes per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason until the start is complete (`starting`, `recovering`: freshness is reported only once the committed state is recovered), when the store cannot be read, or when another scrape is running |
 
 Health is answered from memory, at once, on the endpoints' own thread; a scrape reads the store
 on a thread of its own, one at a time, and one that comes while another runs is turned away. So
@@ -113,3 +113,5 @@ every retry with its error. Errors from PostgreSQL never hold the password.
   interface is taken in end to end until Q = I = 2, with
   rows in the event and serving tables, both versions' availability observed, the originals
   kept, and the metrics read back.
+- `tests/drills.rs`: the failure drills of [docs/DRILLS.md](../../../docs/DRILLS.md), ignored by
+  default and run by name, one CI job each.

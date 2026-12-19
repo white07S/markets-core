@@ -57,10 +57,17 @@ discover ─▶ download ×downloads ─▶ keep bytes ─▶ queue (files, byte
   downloads wait, and a round ends only when its downloads have queued their files: a slow
   database slows downloading instead of filling memory. A single file larger than the byte bound
   passes alone.
+- **Waiting for the ledger.** While the ledger is unreachable, kept files wait in the landing
+  area. Once the files this run holds uncommitted (queued, or waiting after a failed commit)
+  reach `waiting_bytes` (default 4 GiB), no new file is downloaded; the feed's catalogue keeps
+  it until commits make room. The landing area so grows by at most `waiting_bytes` plus one
+  file per download while the database is away.
 - **Retries.** A failed discovery or download is tried again at the next round (the file is not
   kept yet). A kept file this run has taken on (by recovery, by discovery, or after a ledger
   failure) whose read-back or commit fails is read again from the landing area at the start of
-  each next round until it is queued. Every failure is in the `Report`.
+  each next round until it is queued. A kept file whose bytes do not match its digest is the
+  exception: it is refused (stage `Corrupt`), left where it is for review, and not offered again
+  in this run. Every failure is in the `Report`.
 - **Memory.** At most `queue_bytes` (counting files being parsed) plus one file per download.
 - **Threads.** Downloads and parse workers are scoped threads, joined before `run` returns; there
   is no async runtime. A parse worker that panics closes the queue, so no download waits for the

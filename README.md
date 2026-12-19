@@ -402,6 +402,7 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `collector.parse_workers` | integer, 1 to 16 | `2` | files parsed and committed at the same time by the Rust collector | `1` |
 | `collector.queue_files` | integer, 1 to 10000 | `64` | files the Rust collector holds between download and commit, at most; when full, downloads wait | `32` |
 | `collector.queue_mib` | integer, 1 to 65536 | `256` | MiB of file bytes the Rust collector holds between download and commit, at most (one larger file passes alone); when full, downloads wait | `128` |
+| `collector.waiting_mib` | integer, 1 to 1048576 | `4096` | MiB of kept files the Rust collector lets wait to be committed (while the database is unavailable, say) before it stops downloading new ones; they stay in the feed's catalogue until commits make room | `1024` |
 | `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
 | `collector.dmd_url` | string | `"https://dmd.lseg.com/api/web"` | the DMD site's API, where the collector asks for the catalogue (`/files`) and each file's download link (`/download`); change it only for a mirror or a test feed | `"http://feed.example.com:8080/api/web"` |
 | `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |

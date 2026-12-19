@@ -191,6 +191,15 @@ class Collector(_Section):
         "most (one larger file passes alone); when full, downloads wait",
         examples=[128],
     )
+    waiting_mib: int = Field(
+        default=4096,
+        ge=1,
+        le=1048576,
+        description="MiB of kept files the Rust collector lets wait to be committed (while the "
+        "database is unavailable, say) before it stops downloading new ones; they stay in the "
+        "feed's catalogue until commits make room",
+        examples=[1024],
+    )
     user_agent: HeaderValue | None = Field(
         default=None,
         description="the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; "

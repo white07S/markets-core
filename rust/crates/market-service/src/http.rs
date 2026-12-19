@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `GET /livez` | `200 live`, or `503 failed` once a worker failed |
 //! | `GET /readyz` | `200 ready`, or `503` with why not: `starting`, `recovering`, `projecting the backlog`, `stopping`, `failed`, `database unavailable` |
-//! | `GET /metrics` | the Prometheus text of `market_engine::metrics`, or `503` when it cannot be read or another scrape is running |
+//! | `GET /metrics` | the Prometheus text of `market_engine::metrics`, or `503` while starting or recovering, when it cannot be read, or when another scrape is running |
 //!
 //! Anything else is `404`, and a method other than `GET` or `HEAD` is `405`. The endpoints carry
 //! no secret and change nothing; publish them only where the monitoring needs them.

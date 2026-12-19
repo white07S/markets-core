@@ -89,6 +89,7 @@ impl Settings {
             "parse_workers",
             "queue_files",
             "queue_mib",
+            "waiting_mib",
             "user_agent",
             "dmd_url",
         ])?;
@@ -117,6 +118,17 @@ impl Settings {
                 let mib = bounded("collector.queue_mib", c.integer("queue_mib")?, 256, 1, 65_536)?;
                 NonZeroU64::new(mib << 20)
                     .ok_or_else(|| SettingsError("collector.queue_mib: out of range".to_owned()))?
+            },
+            waiting_bytes: {
+                let mib = bounded(
+                    "collector.waiting_mib",
+                    c.integer("waiting_mib")?,
+                    4096,
+                    1,
+                    1_048_576,
+                )?;
+                NonZeroU64::new(mib << 20)
+                    .ok_or_else(|| SettingsError("collector.waiting_mib: out of range".to_owned()))?
             },
         };
         Ok(Self {
@@ -342,6 +354,10 @@ mod tests {
             (
                 "[collector]\nqueue_mib = 0\n",
                 "collector.queue_mib: must be 1 to 65536",
+            ),
+            (
+                "[collector]\nwaiting_mib = 1048577\n",
+                "collector.waiting_mib: must be 1 to 1048576",
             ),
             (
                 "[collector]\nround_seconds = 3601\n",

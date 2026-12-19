@@ -26,6 +26,9 @@ parse_workers = 1
 # when either is reached, downloads wait.
 queue_files = 32
 queue_mib = 128
+# MiB of kept files (1 to 1048576) the Rust collector lets wait to be committed, while the
+# database is unavailable, before it stops downloading new ones.
+waiting_mib = 1024
 # Sent to the feed and to OpenFIGI: name yourself and a way to reach you (one line).
 user_agent = "example-collector/1.0 (+https://example.com/contact)"
 # The DMD site's API, asked for the catalogue and the download links: a mirror or a test feed.

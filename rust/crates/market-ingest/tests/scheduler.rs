@@ -294,6 +294,7 @@ fn limits(downloads: usize, workers: usize, files: usize, bytes: u64) -> Limits 
         parse_workers: NonZeroUsize::new(workers).unwrap(),
         queue_files: NonZeroUsize::new(files).unwrap(),
         queue_bytes: NonZeroU64::new(bytes).unwrap(),
+        waiting_bytes: Limits::default().waiting_bytes,
     }
 }
 
@@ -694,4 +695,87 @@ fn a_scheduler_whose_worker_panicked_runs_again() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the second run did not end");
     assert_eq!(committed, 4);
+}
+
+#[test]
+fn while_the_ledger_is_down_downloads_stop_once_the_waiting_files_reach_the_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..10);
+    let size = file(0).1.len() as u64;
+    let ledger = FakeLedger::new(Fault::Down);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let limits = Limits {
+        waiting_bytes: NonZeroU64::new(3 * size).unwrap(),
+        ..limits(1, 1, 64, 1 << 20)
+    };
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits);
+    let mut held_back = 0;
+    let report = scheduler.run(|report| {
+        held_back += report
+            .failures
+            .iter()
+            .filter(|f| f.stage == Stage::Download && f.message.contains("left in the catalogue"))
+            .count();
+        report.rounds < 6
+    });
+    // Three files wait, kept; the other seven stay in the catalogue.
+    assert_eq!((report.landed, report.committed), (3, 0), "{report:?}");
+    assert_eq!(feed.fetches(), 3);
+    assert!(held_back > 0, "the rounds that held downloads back said so");
+    let kept = landing.scan(&feed.feed.id).unwrap().found;
+    assert_eq!(kept.len(), 3);
+
+    // The database is back: the waiting files commit, then the rest is downloaded.
+    ledger.set_fault(Fault::None);
+    let report =
+        scheduler.run(|report| report.committed + report.already_committed < 10 && report.rounds < 20);
+    assert_eq!((report.recovered, report.landed), (3, 7), "{report:?}");
+    assert_each_committed_once(&ledger, 0..10);
+}
+
+#[test]
+fn a_kept_file_whose_bytes_do_not_match_its_digest_is_refused_once_and_left_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let ledger = FakeLedger::new(Fault::None);
+    run(&feed, &landing, &ledger, 1);
+    // Beside the committed file, a second version whose name gives a digest its bytes do not
+    // have: damaged on disk after it was kept.
+    let (listing, _) = file(0);
+    let day = root.path().join("lse-pre/2026-01-05");
+    let claimed = market_core::Sha256::from_bytes([7; 32]);
+    let damaged = day.join(format!("{}.{claimed}", listing.name));
+    fs::write(&damaged, b"not what was kept").unwrap();
+
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    let mut corrupt = Vec::new();
+    let report = scheduler.run(|report| {
+        corrupt.extend(
+            report
+                .failures
+                .iter()
+                .filter(|f| f.stage == Stage::Corrupt)
+                .map(|f| f.message.clone()),
+        );
+        report.rounds < 3
+    });
+    assert_eq!(corrupt.len(), 1, "refused once, not offered again: {corrupt:?}");
+    assert!(corrupt[0].contains("left in place for review"), "{corrupt:?}");
+    assert_eq!(
+        (report.recovered, report.already_committed, report.committed),
+        (1, 1, 0)
+    );
+    assert_eq!(fs::read(&damaged).unwrap(), b"not what was kept");
+    assert_each_committed_once(&ledger, 0..1);
 }

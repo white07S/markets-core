@@ -24,6 +24,7 @@ fn the_full_example_sets_the_collectors_options() {
     assert_eq!(settings.limits.parse_workers.get(), 1);
     assert_eq!(settings.limits.queue_files.get(), 32);
     assert_eq!(settings.limits.queue_bytes.get(), 128 << 20);
+    assert_eq!(settings.limits.waiting_bytes.get(), 1024 << 20);
     assert_eq!(
         settings.user_agent,
         "example-collector/1.0 (+https://example.com/contact)"

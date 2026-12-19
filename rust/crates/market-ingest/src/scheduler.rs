@@ -23,9 +23,17 @@
 //! queued its file: a slow ledger slows downloading instead of filling memory. Downloads and
 //! parse workers are threads owned by [`Scheduler::run`] and joined before it returns.
 //!
+//! **Waiting for the ledger.** While the ledger is unreachable, kept files wait in the landing
+//! area and are offered again each round. Once the files this run holds uncommitted (queued, or
+//! waiting after a failed commit) reach `waiting_bytes`, no new file is downloaded: the feed's
+//! catalogue keeps it, and a later round takes it once commits have made room. The landing area
+//! so grows by at most `waiting_bytes` plus one file per download while the database is away.
+//!
 //! **Failures.** A failed discovery or download is retried at the next round, since the file is
 //! not kept yet. A ledger failure leaves the file kept and queues it again, from the landing
-//! area, at the start of the next round. Every failure is in the [`Report`].
+//! area, at the start of the next round. A kept file whose bytes no longer match its digest is
+//! refused: reported ([`Stage::Corrupt`]), left where it is for review, and not offered again in
+//! this run. Every failure is in the [`Report`].
 //!
 //! Time comes from a [`Clock`]; this module reads no clock and starts no runtime.
 
@@ -133,16 +141,20 @@ pub struct Limits {
     pub queue_files: NonZeroUsize,
     /// Bytes queued or being parsed, at most (one larger file passes alone).
     pub queue_bytes: NonZeroU64,
+    /// Bytes of kept files this run holds uncommitted (queued, or waiting for the ledger after a
+    /// failed commit) at which it stops downloading new files.
+    pub waiting_bytes: NonZeroU64,
 }
 
 impl Default for Limits {
-    /// Four downloads, two parse workers, 64 files and 256 MiB.
+    /// Four downloads, two parse workers, 64 files and 256 MiB in the queue, 4 GiB waiting.
     fn default() -> Self {
         Self {
             downloads: NonZeroUsize::MIN.saturating_add(3),
             parse_workers: NonZeroUsize::MIN.saturating_add(1),
             queue_files: NonZeroUsize::MIN.saturating_add(63),
             queue_bytes: NonZeroU64::MIN.saturating_add((256 << 20) - 1),
+            waiting_bytes: NonZeroU64::MIN.saturating_add((4 << 30) - 1),
         }
     }
 }
@@ -169,6 +181,9 @@ pub enum Stage {
     Recover,
     /// Opening or committing a version in the ledger.
     Ledger,
+    /// A kept file's bytes do not match its digest (or it is not a regular file): refused, left
+    /// in place for review, and not offered again in this run.
+    Corrupt,
 }
 
 /// One failure, described.
@@ -242,6 +257,8 @@ struct Again {
     found: Found,
     received: Option<ReceivedAt>,
     listed: Option<UtcNanos>,
+    /// Its size, counted against `waiting_bytes` while it waits.
+    bytes: u64,
 }
 
 /// Runs discovery, downloads, parsing and commits for a set of feeds.
@@ -439,6 +456,7 @@ where
                 lock(queued).insert((index, found.date, found.name.clone()));
                 let again = Again {
                     source: index,
+                    bytes: kept_size(&found),
                     found,
                     received: None,
                     listed: None,
@@ -481,6 +499,10 @@ where
             }
             Err((stage, message)) => {
                 Self::fail(report, &source.feed, Some(&again.found.name), stage, message);
+                if stage == Stage::Corrupt {
+                    // Offering it again cannot change its bytes; it waits for someone to look.
+                    return false;
+                }
             }
         }
         lock(retry).push(again);
@@ -490,7 +512,13 @@ where
     /// The queue item for a kept file, read back from the landing area.
     fn read_back(&self, again: &Again, feed: &FeedId) -> Result<Item, (Stage, String)> {
         let found = &again.found;
-        let (bytes, sha256) = Landing::read(found).map_err(|error| (Stage::Land, error.to_string()))?;
+        let (bytes, sha256) = Landing::read(found).map_err(|error| match error {
+            LandingError::Mismatch(_) => (
+                Stage::Corrupt,
+                format!("{error}; refused, and left in place for review"),
+            ),
+            LandingError::Unsafe(_) | LandingError::Io { .. } => (Stage::Land, error.to_string()),
+        })?;
         // A recovered file was received when it was kept: its modification time. If the ledger
         // registered it before the crash, it keeps the time it was given then.
         let received = match again.received {
@@ -555,6 +583,7 @@ where
                         // listed in this response.
                         let again_item = Again {
                             source: index,
+                            bytes: kept_size(&found),
                             found,
                             received: None,
                             listed: Some(self.first_listed(&key, discovered_at)),
@@ -580,6 +609,10 @@ where
             for _ in 0..downloaders {
                 scope.spawn(|| {
                     loop {
+                        if self.waiting(queue, again) >= self.limits.waiting_bytes.get() {
+                            self.hold_back(&work, report);
+                            break;
+                        }
                         let next = lock(&work).next();
                         let Some((index, listing, listed)) = next else {
                             break;
@@ -591,6 +624,40 @@ where
                 });
             }
         });
+    }
+
+    /// Bytes of kept files this run holds uncommitted: queued or being handled, and waiting for
+    /// the next round after a failed read or commit. A file being moved from one to the other
+    /// may be counted twice, never missed.
+    fn waiting(&self, queue: &ByteQueue<Item>, again: &Mutex<Vec<Again>>) -> u64 {
+        let retrying = lock(again)
+            .iter()
+            .fold(0_u64, |sum, again| sum.saturating_add(again.bytes));
+        queue.usage().bytes.saturating_add(retrying)
+    }
+
+    /// Leaves the round's remaining downloads to the feed's catalogue, reporting each feed once.
+    fn hold_back(
+        &self,
+        work: &Mutex<std::vec::IntoIter<(usize, Listing, UtcNanos)>>,
+        report: &Mutex<Report>,
+    ) {
+        let held: Vec<(usize, Listing, UtcNanos)> = lock(work).by_ref().collect();
+        let mut feeds: BTreeMap<usize, usize> = BTreeMap::new();
+        for (index, _, _) in &held {
+            let count = feeds.entry(*index).or_default();
+            *count = count.saturating_add(1);
+        }
+        for (index, count) in feeds {
+            if let Some(source) = self.sources.get(index) {
+                let message = format!(
+                    "{count} new files left in the catalogue: the kept files waiting to be committed \
+                     reached {} bytes",
+                    self.limits.waiting_bytes
+                );
+                Self::fail(report, &source.feed, None, Stage::Download, message);
+            }
+        }
     }
 
     /// The time this run first saw `key` listed, `now` if this is the first time.
@@ -678,6 +745,7 @@ where
                         },
                         received: Some(item.received),
                         listed: item.listed,
+                        bytes: length,
                     });
                 }
             }
@@ -721,6 +789,12 @@ enum Done {
 fn with_usage(mut report: Report, queue: &ByteQueue<Item>) -> Report {
     report.queue = queue.usage();
     report
+}
+
+/// The size of a kept file, for the waiting bytes; 0 if it cannot be read (the read-back that
+/// follows reports why).
+fn kept_size(found: &Found) -> u64 {
+    fs::symlink_metadata(&found.path).map_or(0, |meta| meta.len())
 }
 
 /// When a kept file was written, from the file system (not a clock read).
