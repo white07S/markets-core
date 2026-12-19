@@ -2,6 +2,8 @@
 API, and the report and its gate. tests/test_database.py generates into a real database and
 replays against the real API."""
 
+import argparse
+import time
 from datetime import date
 
 import httpx
@@ -243,3 +245,67 @@ def test_a_load_over_every_measured_round_passes():
     api = FakeApi()
     samples = bench.replay(fake_client(api), rounds=3, warmup=1, load=FakeLoad(api, calls=10_000))
     assert samples.rounds_under_load == 3 and bench.report(samples, fail_over=None)["ok"]
+
+
+class FakeConn:
+    def close(self) -> None:
+        pass
+
+
+def loader_with(monkeypatch, write) -> bench.Loader:
+    """A Loader whose generate is `write(stop, loaded)`: no database."""
+    monkeypatch.setattr(bench, "check_target", lambda conn, feeds, days: None)
+    monkeypatch.setattr(
+        bench, "generate", lambda conn, feeds, days, inst, minutes, seed, stop, loaded: write(stop, loaded)
+    )
+    args = argparse.Namespace(instruments=1, minutes=1, seed=0)
+    return bench.Loader(FakeConn(), [PRE], [date(2026, 1, 5)], args)
+
+
+def test_a_load_counts_only_once_it_has_taken_a_file_in(monkeypatch):
+    def write(stop, loaded):
+        time.sleep(0.2)  # the writer's own checks, before its first file
+        loaded.add(rows=5)
+        stop.wait(10)
+
+    loader = loader_with(monkeypatch, write)
+    assert not loader.active()
+    loader.start()  # returns once the first file is in
+    assert loader.active() and loader.loaded.files == 1
+    assert loader.finish().rows == 5
+
+
+def test_a_load_that_takes_nothing_in_spans_no_round(monkeypatch):
+    # Alive for a while, but it never takes a file in: no round was measured under load.
+    loader = loader_with(monkeypatch, lambda stop, loaded: time.sleep(0.3))
+    samples = bench.replay(fake_client(FakeApi()), rounds=1, warmup=0, load=loader)
+    assert loader.finish().files == 0
+    assert samples.rounds_under_load == 0 and not bench.report(samples, fail_over=None)["ok"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://user:secret-pw@127.0.0.1:8000", "http://127.0.0.1:8000/?token=secret-pw", "ftp://127.0.0.1"],
+)
+def test_an_api_url_with_credentials_or_not_http_is_refused_without_echoing_it(url, capsys):
+    with pytest.raises(SystemExit) as exit:
+        bench.main(["run", "--url", url])
+    assert exit.value.code == 2
+    err = capsys.readouterr().err
+    assert "--url" in err and "secret-pw" not in err
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--warmup", "-2"),
+        ("--fail-over", "nan"),
+        ("--fail-over", "inf"),
+        ("--fail-over", "0"),
+        ("--fail-over", "-1"),
+    ],
+)
+def test_a_negative_warmup_or_a_gate_that_cannot_fail_is_refused(option, value, capsys):
+    with pytest.raises(SystemExit) as exit:
+        bench.main(["run", option, value])
+    assert exit.value.code == 2 and option in capsys.readouterr().err

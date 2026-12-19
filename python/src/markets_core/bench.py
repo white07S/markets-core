@@ -112,8 +112,16 @@ def day_files(feed: Feed, day: date, instruments: int, minutes: int, seed: int) 
 
 @dataclass
 class Loaded:
+    """What a generator took in so far; `first` is set once a file is in."""
+
     files: int = 0
     rows: int = 0
+    first: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+
+    def add(self, rows: int) -> None:
+        self.files += 1
+        self.rows += rows
+        self.first.set()
 
 
 class NotSynthetic(RuntimeError):
@@ -166,8 +174,7 @@ def generate(
         ref = dmd.FileRef(name, name, d.isoformat(), f"{m[3]}:{m[4]}")
         original = ingest.Original(feed, ref, content, hashlib.sha256(content).hexdigest(), datetime.now(UTC))
         parsed = ingest.store(conn, original)
-        loaded.files += 1
-        loaded.rows += len(parsed.rows) if parsed else 0
+        loaded.add(len(parsed.rows) if parsed else 0)
     log.info("synthetic days taken in: %d files, %d rows", loaded.files, loaded.rows)
     if days:
         # The aggregates' own policy refreshes only recent days; generated history is refreshed here.
@@ -429,6 +436,38 @@ def _minutes(value: str) -> int:
     return n
 
 
+def _non_negative(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
+def _factor(value: str) -> float:
+    """A gate's factor: a finite number above 0, so the gate can fail (nan never compares)."""
+    try:
+        f = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number above 0") from None
+    if not (math.isfinite(f) and f > 0):
+        raise argparse.ArgumentTypeError("must be a finite number above 0")
+    return f
+
+
+def _api_url(value: str) -> str:
+    """The API's base URL. Never echoed in an error, and refused when it holds a user, password,
+    query or fragment: the URL is logged with each request, so a credential would be shown."""
+    try:
+        url = httpx.URL(value)
+    except httpx.InvalidURL:
+        raise argparse.ArgumentTypeError("not a URL") from None
+    if url.scheme not in ("http", "https") or not url.host:
+        raise argparse.ArgumentTypeError("must be an http:// or https:// URL with a host")
+    if url.userinfo or url.query or url.fragment:
+        raise argparse.ArgumentTypeError("must not hold a user, a password, a query or a fragment")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     shape = argparse.ArgumentParser(add_help=False)
     shape.add_argument(
@@ -473,13 +512,18 @@ def _parser() -> argparse.ArgumentParser:
         description="Replay the explorer's calls against a running API and report p50 and p95 per call. "
         "Exits 1 when a call fails, or (--fail-over) when a p95 is too far over its target.",
     )
-    run.add_argument("--url", default="http://127.0.0.1:8000", help="the API (default http://127.0.0.1:8000)")
+    run.add_argument(
+        "--url",
+        type=_api_url,
+        default="http://127.0.0.1:8000",
+        help="the API (default http://127.0.0.1:8000)",
+    )
     run.add_argument("--rounds", type=_positive, default=20, help="measured rounds (default 20)")
-    run.add_argument("--warmup", type=int, default=1, help="unmeasured rounds first (default 1)")
+    run.add_argument("--warmup", type=_non_negative, default=1, help="unmeasured rounds first (default 1)")
     run.add_argument("--json", type=Path, metavar="PATH", help="also write the report as JSON here")
     run.add_argument(
         "--fail-over",
-        type=float,
+        type=_factor,
         metavar="FACTOR",
         help="exit 1 when a call's p95 exceeds FACTOR times its target (1 = the target itself)",
     )
@@ -521,10 +565,15 @@ class Loader:
         self._thread = threading.Thread(target=work, name="markets-bench-load", daemon=True)
 
     def start(self) -> None:
+        """Starts the thread and returns once its first file is in, or once it has ended without
+        one, so that measuring begins while files are actually being taken in."""
         self._thread.start()
+        while not self.loaded.first.wait(0.05) and self._thread.is_alive():
+            pass
 
     def active(self) -> bool:
-        return self._thread.is_alive()
+        """Taking files in: at least one is in, and the thread has not ended."""
+        return self.loaded.first.is_set() and self._thread.is_alive()
 
     def finish(self) -> Loaded:
         self._stop.set()
@@ -538,6 +587,8 @@ class Loader:
 def _loader(args: argparse.Namespace) -> Loader:
     settings = load_or_exit()
     logs.setup(settings.secrets())
+    # httpx logs every request's URL at INFO: noise between the tables, and no place for a URL.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     feeds = _feeds(args.feeds, settings.feeds)
     conn = db.connect(settings.database_url)
     try:

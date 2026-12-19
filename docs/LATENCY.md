@@ -83,11 +83,11 @@ uv run markets-bench run --url http://127.0.0.1:8000 --rounds 50 --json bench.js
 
 | Option | Meaning | Default |
 |---|---|---|
-| `--url URL` | the API | `http://127.0.0.1:8000` |
+| `--url URL` | the API, `http://` or `https://`; a URL with a user, password, query or fragment is refused, since request URLs may be logged | `http://127.0.0.1:8000` |
 | `--rounds N` | measured rounds | 20 |
-| `--warmup N` | unmeasured rounds before them | 1 |
+| `--warmup N` | unmeasured rounds before them, 0 or more | 1 |
 | `--json PATH` | also write the report as JSON | |
-| `--fail-over FACTOR` | exit 1 when a call's p95 exceeds FACTOR times its target; `1` holds every call to its target | none |
+| `--fail-over FACTOR` | exit 1 when a call's p95 exceeds FACTOR times its target; `1` holds every call to its target. A finite number above 0 | none |
 | `--require-every-call` | exit 1 when a call was never measured | off |
 | `--load-days N` | take in N further synthetic days meanwhile (below) | none |
 | `--timeout S` | seconds one call may take before it counts as failed | 30 |
@@ -128,9 +128,10 @@ measuring on its own. Two ways:
 
 - `markets-bench run --load-days N` takes in N synthetic days after the newest one held (with
   the generator's `--instruments`, `--minutes` and `--feeds`) in a thread. The thread starts
-  with the first measured round, after the warm-up, and is stopped between two files when the
-  last one ends. A measured round counts as under load when the thread was still writing both
-  before its first call and after its last; unless every measured round was, the run exits 1,
+  after the warm-up, and the first measured round waits until its first file is in; it is
+  stopped between two files when the last round ends. A measured round counts as under load
+  when, both before its first call and after its last, a file had been taken in and the thread
+  was still running; unless every measured round was, the run exits 1,
   since its numbers would mix loaded and unloaded requests. Give it enough days to outlast the
   rounds. It writes to the database `markets.toml` names, with the same refusals as `generate`.
 - Run `markets-bench run` against an API whose collector is running. Nothing is written.
