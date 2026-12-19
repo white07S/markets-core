@@ -42,6 +42,7 @@ ORDER = (
     "008_projector_increments.sql",
     "009_eviction.sql",
     "010_eviction_preconditions.sql",
+    "011_projector_revision.sql",
 )
 BUCKET = "example-archive"
 SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
