@@ -10,11 +10,13 @@ The financial rules, in one place, used alike by live projection and historical 
   times of the first and last priced row, counts, quantity, priced quantity, Σ price × quantity,
   cash turnover), `TradeBar::merge` to roll minutes up into any longer bar, and day breakdowns
   per venue and per currency.
+- **Point-in-time knowledge** (`knowledge`): which file versions count as of a batch and a
+  knowledge cutoff, and the statuses trade chains resolve to over the reports that count. See
+  below.
 - **Coverage** and **metrics**, below.
 
-Still to come: seeding a quote window from the last valid quote where the session allows, day
-summaries per instrument once series are linked to instruments, and a knowledge cutoff for the
-effective view.
+Still to come: seeding a quote window from the last valid quote where the session allows, and
+day summaries per instrument once series are linked to instruments.
 
 ## Trade lifecycles: `echo-tid-chain` v1
 
@@ -48,6 +50,24 @@ below bid), each held until the series' next quote or the end of the minute.
 
 - Pure functions over `market-core` types: no I/O, time as an argument.
 - One owner per metric: a value computed here is never recomputed elsewhere.
+
+## Point-in-time knowledge
+
+An answer is as of a batch `upto` (the system's knowledge) and under a `Knowledge`: `Latest`,
+or a `Cutoff { at, estimates }` (the market's). A cutoff admits a row when its file version's
+`available_at` is not after `at`. An availability estimated by `dmd-minute-plus-delay` may be
+early, since a later listing cannot be excluded: `Estimates::Admit` takes the estimate as the
+availability, `Estimates::Exclude` admits only observed ones.
+
+`VersionRecord::counts(upto, &knowledge)` decides whether a version's rows count. One version
+of a logical file counts at a time, as the projector keeps it: the first committed, until a
+review that counts by `upto` names its replacement. Under a cutoff, a review is in force only
+once its replacement was available; before that the version it replaces is what could be used.
+With `Latest` this is the projector's rule.
+
+`knowledge::statuses(&reports)` resolves every chain (feed and transaction id) among the
+reports given with `echo-tid-chain` v1. Given only the reports that count, a correction
+published after the cutoff withdraws nothing before it.
 
 ## Coverage and freshness
 
