@@ -169,11 +169,13 @@ fn feeds(ids: Option<Vec<&str>>) -> Result<Vec<DmdFeed>, SettingsError> {
         ));
     }
     let mut feeds: Vec<DmdFeed> = Vec::with_capacity(ids.len());
-    for id in &ids {
+    for (index, id) in ids.iter().enumerate() {
+        // The item by its place, never its text: a secret pasted here would be shown.
         let feed = dmd_feed(id).ok_or_else(|| {
             let known: Vec<&str> = FEEDS.iter().map(|f| f.id).collect();
             SettingsError(format!(
-                "collector.feeds: unknown feed {id}; known: {}",
+                "collector.feeds: item {} is not a known feed; known: {}",
+                index.saturating_add(1),
                 known.join(", ")
             ))
         })?;
@@ -285,6 +287,11 @@ mod tests {
             "[database]\nurl = \"postgresql:///m\"\n[collector]\nfeeds = \"hunter2\"\n",
             "[database]\nurl = \"postgresql:///m\"\n[api]\nhost = [\"hunter2\"]\n[collector]\nfeeds = [1]\n",
             "[database]\nurl = \"postgresql:///m\"\n[originals]\ndir = { hunter2 = 1 }\n",
+            // A value of the right type, but not one the option takes.
+            "[database]\nurl = \"postgresql:///m\"\n[collector]\nfeeds = [\"lse-pre\", \"postgresql://u:hunter2@h/m\"]\n",
+            "[database]\nurl = \"postgresql:///m\"\n[collector]\ndmd_url = \"https://u:hunter2@example.com\"\n",
+            "[database]\nurl = \"postgresql:///m\"\n[collector]\nuser_agent = \" hunter2\"\n",
+            "[database]\nurl = \"postgresql:///m\"\n[originals]\ndir = \"~hunter2/o\"\n",
         ] {
             let error = Settings::parse(text, Path::new("/srv"), None).unwrap_err().0;
             assert!(!error.contains("hunter2"), "{text}: {error}");
@@ -342,7 +349,7 @@ mod tests {
             ),
             (
                 "[collector]\nfeeds = [\"nope\"]\n",
-                "collector.feeds: unknown feed nope",
+                "collector.feeds: item 1 is not a known feed; known: trq-uk-pre",
             ),
             ("[collector]\nfeeds = [\"lse-pre\", \"lse-pre\"]\n", "named twice"),
             ("[collector]\nfeeds = []\n", "collector.feeds: name at least one"),
