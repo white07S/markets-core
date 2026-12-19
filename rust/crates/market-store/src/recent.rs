@@ -21,7 +21,7 @@ use market_core::{
     TradeEvent, TransactionId, UtcNanos,
 };
 use market_engine::bars::{TradeBar, TradeBarKey};
-use market_engine::knowledge::{Recorded, Review, VersionRecord};
+use market_engine::knowledge::{Recorded, Review, Revision, VersionRecord};
 use postgres::{Client, IsolationLevel, Row, Transaction};
 
 use crate::projector::ProjectError;
@@ -96,7 +96,8 @@ fn stored(what: &str) -> ReadError {
 }
 
 /// The progress heads: I, the last committed batch, Q, the last projected (visible) one, B, the
-/// last batch of the verified archive release, and the number of reviews recorded.
+/// last batch of the verified archive release, the number of reviews recorded, and the number
+/// the projector has applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Heads {
     /// I; absent before the first batch.
@@ -107,6 +108,22 @@ pub struct Heads {
     pub released: Option<BatchId>,
     /// How many reviews of replaced files have been recorded.
     pub reviewed: u64,
+    /// How many of them the projector has applied: always the first ones recorded.
+    pub applied: u64,
+}
+
+impl Heads {
+    /// The revision the serving tables are at: Q and the reviews applied. The tables hold the
+    /// answer as of exactly this revision, and change only when it moves (a review applied moves
+    /// it without moving Q), so a reader that keeps what it read from them keys it on this.
+    /// Absent before the first batch is projected.
+    #[must_use]
+    pub fn serving(&self) -> Option<Revision> {
+        self.projected.map(|batch| Revision {
+            batch,
+            reviews: self.applied,
+        })
+    }
 }
 
 /// Which time of a trade report a range selects on.
@@ -189,13 +206,13 @@ impl<'c> Snapshot<'c> {
         Ok(self.tx.commit()?)
     }
 
-    /// The heads I, Q and B, and the reviews recorded.
+    /// The heads I, Q and B, and the reviews recorded and applied.
     ///
     /// # Errors
     /// A query failure, or a stored head outside its domain.
     pub fn heads(&mut self) -> Result<Heads, ReadError> {
         let row = self.tx.query_one(
-            "SELECT ingested, projected, verified, reviewed FROM ingestion.heads",
+            "SELECT ingested, projected, verified, reviewed, applied FROM ingestion.heads",
             &[],
         )?;
         let head = |index: usize| -> Result<Option<BatchId>, ReadError> {
@@ -209,6 +226,7 @@ impl<'c> Snapshot<'c> {
             projected: head(1)?,
             released: head(2)?,
             reviewed: u64::try_from(row.try_get::<_, i64>(3)?).map_err(|_| stored("review count"))?,
+            applied: u64::try_from(row.try_get::<_, i64>(4)?).map_err(|_| stored("review count"))?,
         })
     }
 
@@ -230,23 +248,22 @@ impl<'c> Snapshot<'c> {
             .collect()
     }
 
-    /// Whether a review counts by `upto` that the projector has not applied yet: the serving
-    /// tables then do not show it.
+    /// How many reviews count at `revision`: recorded among its first `reviews` and counting
+    /// from a batch up to its own. They are the first ones recorded, so two revisions with the
+    /// same batch and the same count have the same reviews.
     ///
     /// # Errors
-    /// A query failure.
-    pub fn reviews_pending(&mut self, upto: BatchId) -> Result<bool, ReadError> {
-        Ok(self
+    /// A query failure, or a count outside its domain.
+    pub fn reviews_counting(&mut self, revision: Revision) -> Result<u64, ReadError> {
+        let reviews = i64::try_from(revision.reviews).unwrap_or(i64::MAX);
+        let count: i64 = self
             .tx
             .query_one(
-                "SELECT EXISTS (
-                     SELECT 1 FROM ingestion.replacements r
-                      WHERE r.effective_batch <= $1
-                        AND NOT EXISTS (SELECT 1 FROM market.uncounted_versions u
-                                         WHERE u.file_version_id = r.previous_id AND u.reason = 'replaced'))",
-                &[&upto.get()],
+                "SELECT count(*) FROM ingestion.replacements WHERE effective_batch <= $1 AND sequence <= $2",
+                &[&revision.batch.get(), &reviews],
             )?
-            .try_get(0)?)
+            .try_get(0)?;
+        u64::try_from(count).map_err(|_| stored("review count"))
     }
 
     /// The availability of every version committed by `upto` in the feeds of `series`, and of

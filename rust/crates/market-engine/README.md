@@ -44,7 +44,10 @@ venue of execution. VWAP over any interval is `price_quantity / priced_quantity`
 bars; a report without a price adds to neither. Cash turnover is Σ price × quantity for monetary
 (`MONE`) prices only. A quote bar holds the quotes of one series by distribution time; the mid
 and the time-weighted spread use valid quotes only (both sides, one unit and notation, offer not
-below bid), each held until the series' next quote or the end of the minute.
+below bid), each held until the series' next quote or the end of the minute. A valid quote whose
+spread, mid, or spread held for up to a minute needs more than 28 digits cannot be measured
+exactly (`bars::measurable`): the bars leave it out, as if it was not published. Its status
+(`QuoteStatus`) is decided by comparing its sides, so it still has one.
 
 ## Rules
 

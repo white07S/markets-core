@@ -29,9 +29,12 @@ use market_core::{
     Sha256, SourceRow, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
 use market_core::{MissingPrice, MissingPriceReason};
+use market_engine::knowledge::Revision;
 use market_ingest::{Feed, Kind, parse};
+use market_store::digests::{self, Backfilled};
 use market_store::ledger::{self, Commit, Content, File, Opened, Row};
 use market_store::projector::{self, ProjectError, Step};
+use market_store::recent::Snapshot;
 use postgres::Client;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -302,14 +305,22 @@ fn heads(client: &mut Client) -> Result<(Option<i64>, Option<i64>)> {
     Ok((row.try_get(0)?, row.try_get(1)?))
 }
 
+fn revision(batch: i64, reviews: u64) -> Revision {
+    Revision {
+        batch: BatchId::new(batch).unwrap(),
+        reviews,
+    }
+}
+
 fn check(client: &mut Client, sql: &str) -> Result {
     assert!(client.query_one(sql, &[])?.try_get::<_, bool>(0)?, "{sql}");
     Ok(())
 }
 
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 12] = [
     "market.trade_lifecycle",
     "market.uncounted_versions",
+    "market.quote_rejections",
     "serving_v2.latest_quote",
     "serving_v2.latest_trade",
     "serving_v2.quote_minute",
@@ -407,7 +418,7 @@ fn replay_matches(admin: &mut Client, writer: &mut Client, head: i64) -> Result 
     days_match_their_minutes(admin)?;
     let projected = snapshot(admin)?;
     admin.batch_execute(&format!(
-        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
+        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL, applied = 0",
         TABLES.join(", ")
     ))?;
     assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(head)?));
@@ -429,7 +440,7 @@ fn projector() -> Result {
     // One batch: the orphan cancel and replace of T9 are kept and count nowhere.
     assert_eq!(
         projector::project_next(&mut writer)?,
-        Step::Projected(BatchId::new(1)?)
+        Step::Projected(revision(1, 0))
     );
     assert_eq!(heads(&mut admin)?, (Some(1), Some(3)));
     assert_eq!(
@@ -464,7 +475,7 @@ fn projector() -> Result {
     assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(3)?));
     assert_eq!(
         projector::project_next(&mut writer)?,
-        Step::UpToDate(Some(BatchId::new(3)?))
+        Step::UpToDate(Some(revision(3, 0)))
     );
     assert_eq!(statuses(&mut admin, &versions[2])?, ["cancellation", "effective"]);
     assert_eq!(
@@ -487,7 +498,7 @@ fn projector() -> Result {
     // Replaying every batch from empty gives the same tables.
     let projected = snapshot(&mut admin)?;
     admin.batch_execute(&format!(
-        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
+        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL, applied = 0",
         TABLES.join(", ")
     ))?;
     assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(4)?));
@@ -559,7 +570,11 @@ fn one_version_of_a_file_counts_through_its_review() -> Result {
     review(&mut writer, &first, &second)?;
     assert_eq!(
         projector::project_next(&mut writer)?,
-        Step::UpToDate(Some(BatchId::new(2)?))
+        Step::Reviewed(revision(2, 1))
+    );
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::UpToDate(Some(revision(2, 1)))
     );
     counted(&mut admin, 150, "11.25")?;
     assert_eq!(statuses(&mut admin, &first)?, ["replaced"]);
@@ -750,12 +765,79 @@ fn breakdowns_upgraded_by_migration_8_match_a_replay() -> Result {
     market_store::migrate(&mut admin)?;
     let upgraded = breakdowns(&mut admin)?;
     admin.batch_execute(&format!(
-        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
+        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL, applied = 0",
         TABLES.join(", ")
     ))?;
     assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
     assert_eq!(breakdowns(&mut admin)?, upgraded);
     days_match_their_minutes(&mut admin)
+}
+
+/// A store at schema 10 with one review applied by the projector and one recorded after it,
+/// upgraded by migration 11: the projector's revision counts the review it applied.
+#[test]
+fn migration_11_counts_the_reviews_applied() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::empty(DATABASE)? else {
+        return Ok(());
+    };
+    let mut admin = scratch.admin()?;
+    let history: [(i32, &str); 9] = [
+        (
+            2,
+            concat!(
+                include_str!("../migrations/002_ledger.sql"),
+                include_str!("../migrations/002_events.sql"),
+                include_str!("../migrations/002_serving.sql"),
+                include_str!("../migrations/002_roles.sql"),
+            ),
+        ),
+        (3, include_str!("../migrations/003_ledger_writer.sql")),
+        (4, include_str!("../migrations/004_projector.sql")),
+        (5, include_str!("../migrations/005_schema_version_read.sql")),
+        (6, include_str!("../migrations/006_query.sql")),
+        (7, include_str!("../migrations/007_releases.sql")),
+        (8, include_str!("../migrations/008_projector_increments.sql")),
+        (9, include_str!("../migrations/009_eviction.sql")),
+        (10, include_str!("../migrations/010_eviction_preconditions.sql")),
+    ];
+    admin.batch_execute(
+        "CREATE SCHEMA ingestion;
+         CREATE TABLE ingestion.schema_version (
+             version integer PRIMARY KEY,
+             checksum bytea NOT NULL CHECK (octet_length(checksum) = 32)
+         );",
+    )?;
+    for (version, sql) in history {
+        admin.batch_execute(sql)?;
+        admin.execute(
+            "INSERT INTO ingestion.schema_version VALUES ($1, sha256($2))",
+            &[&version, &sql.as_bytes()],
+        )?;
+    }
+    let mut writer = scratch.writer()?;
+    let a = replaced_file(&mut writer, 1, "100", "11")?;
+    let b = replaced_file(&mut writer, 2, "150", "11.25")?;
+    let c = replaced_file(&mut writer, 3, "175", "11.5")?;
+    review(&mut writer, &a, &b)?;
+    // As the projector under schema 10 left it: the first review applied, the second not yet.
+    admin.execute(
+        "INSERT INTO market.uncounted_versions VALUES ($1, 'replaced', 3)",
+        &[&a.id.get()],
+    )?;
+    review(&mut writer, &b, &c)?;
+    market_store::migrate(&mut admin)?;
+    check(
+        &mut admin,
+        "SELECT reviewed = 2 AND applied = 1 FROM ingestion.heads",
+    )?;
+    use postgres::error::SqlState;
+    let refused = admin
+        .execute("UPDATE ingestion.heads SET applied = 3", &[])
+        .err()
+        .and_then(|error| error.code().cloned());
+    assert_eq!(refused, Some(SqlState::CHECK_VIOLATION));
+    Ok(())
 }
 
 /// Whether `review` was refused as breaking the file's one chain of reviews: by the review
@@ -792,6 +874,12 @@ fn reviews_extend_one_chain_per_file() -> Result {
         "SELECT (SELECT count(*) = 0 FROM ingestion.replacements)
             AND (SELECT reviewed = 0 FROM ingestion.heads)",
     )?;
+    // A review of a version that does not count is never applied: nothing changed.
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::UpToDate(Some(revision(3, 0)))
+    );
+    counted(&mut admin, 100, "11")?;
     review(&mut writer, &a, &b)?;
     assert!(breaks_the_chain(review(&mut writer, &a, &c)));
     assert!(breaks_the_chain(review(&mut writer, &c, &a)));
@@ -924,6 +1012,197 @@ fn reports_stored_without_a_digest_are_matched_on_the_whole_line() -> Result {
     assert_eq!(statuses(&mut admin, &originals)?, ["cancelled", "effective"]);
     assert_eq!(statuses(&mut admin, &cancels)?, ["cancellation", "unresolved"]);
     Ok(())
+}
+
+/// The backfill records, for each report stored without a digest, the digest the parser took of
+/// its line, once; the projector then matches it without its raw line.
+#[test]
+fn backfilled_digests_match_without_raw_lines() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let originals = commit_parsed(
+        &mut writer,
+        "post-1",
+        &[uk_line("E-1", 0, "0", ",,,,,,"), uk_line("E-2", 1, "0", ",,,,,,")],
+    )?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(1)?));
+    admin.batch_execute(
+        "CREATE TABLE public.parsed AS SELECT file_version_id, line, line_digest FROM market.trade_reports;
+         UPDATE market.trade_reports SET line_digest = NULL",
+    )?;
+    assert_eq!(
+        digests::backfill(&mut writer)?,
+        Backfilled {
+            versions: 1,
+            written: 2,
+            left: 0
+        }
+    );
+    assert_eq!(digests::backfill(&mut writer)?, Backfilled::default());
+    check(
+        &mut admin,
+        "SELECT count(*) = 2 AND bool_and(d.line_digest = p.line_digest)
+           FROM market.line_digests d JOIN public.parsed p USING (file_version_id, line)",
+    )?;
+    // As if raw lines were no longer kept: a digest taken of this line would match nothing.
+    admin.batch_execute("UPDATE market.trade_reports SET raw_line = ''")?;
+    let cancels = commit_parsed(
+        &mut writer,
+        "post-2",
+        &[
+            uk_line("E-1", 30, "0", "CANC,,,,,,"),
+            uk_line("E-2", 31, "1", "CANC,,,,,,"),
+        ],
+    )?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
+    assert_eq!(statuses(&mut admin, &originals)?, ["cancelled", "effective"]);
+    assert_eq!(statuses(&mut admin, &cancels)?, ["cancellation", "unresolved"]);
+    Ok(())
+}
+
+/// Commits a version of `trades-3` refused as a whole: recorded, without a batch.
+fn refused_file(writer: &mut Client, salt: u8) -> Result<FileVersion> {
+    let version = version_of(writer, "trades-3", salt)?;
+    ledger::commit(
+        writer,
+        &File {
+            version: &version,
+            header: &[],
+            content: Content::Refused { reason: "unreadable" },
+        },
+    )?;
+    Ok(version)
+}
+
+/// Nothing of `trades-3` counts at 10:05.
+fn nothing_counted(admin: &mut Client) -> Result {
+    let minute = MINUTE_10_05;
+    check(
+        admin,
+        &format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM serving_v2.trade_minute WHERE minute = {minute})
+                AND NOT EXISTS (SELECT 1 FROM serving_v2.quote_minute WHERE minute = {minute})
+                AND NOT EXISTS (SELECT 1 FROM serving_v2.series_minute WHERE minute = {minute})
+                AND NOT EXISTS (SELECT 1 FROM serving_v2.feed_day)
+                AND NOT EXISTS (SELECT 1 FROM serving_v2.latest_quote)
+                AND NOT EXISTS (SELECT 1 FROM serving_v2.latest_trade)"
+        ),
+    )
+}
+
+/// A review whose replacement was refused withdraws the previous version and releases nothing:
+/// the file counts nothing. A later review of the refused version releases its replacement, and
+/// a replay gives the same tables.
+#[test]
+fn a_review_to_a_refused_version_withdraws_the_previous_one() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let first = replaced_file(&mut writer, 1, "100", "11")?;
+    let refused = refused_file(&mut writer, 2)?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(1)?));
+    counted(&mut admin, 100, "11")?;
+
+    review(&mut writer, &first, &refused)?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Reviewed(revision(1, 1))
+    );
+    assert_eq!(statuses(&mut admin, &first)?, ["replaced"]);
+    nothing_counted(&mut admin)?;
+
+    let third = replaced_file(&mut writer, 3, "175", "11.5")?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Projected(revision(2, 1))
+    );
+    assert_eq!(statuses(&mut admin, &third)?, ["held"]);
+    nothing_counted(&mut admin)?;
+
+    review(&mut writer, &refused, &third)?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Reviewed(revision(2, 2))
+    );
+    counted(&mut admin, 175, "11.5")?;
+    replay_matches(&mut admin, &mut writer, 2)
+}
+
+/// The serving tables' revision is Q and the reviews applied: a review recorded while I is ahead
+/// of Q counts from I, and moves the revision with that batch, not before. Readers see it in the
+/// heads beside the reviews recorded.
+#[test]
+fn the_serving_revision_moves_with_batches_and_reviews() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let first = replaced_file(&mut writer, 1, "100", "11")?;
+    let second = replaced_file(&mut writer, 2, "150", "11.25")?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Projected(revision(1, 0))
+    );
+    review(&mut writer, &first, &second)?;
+    let mut reader = scratch.admin()?;
+    reader.batch_execute("SET ROLE markets_read")?;
+    let serving = |reader: &mut Client| -> Result<(Option<Revision>, u64)> {
+        let mut snapshot = Snapshot::open(reader)?;
+        let heads = snapshot.heads()?;
+        snapshot.close()?;
+        Ok((heads.serving(), heads.reviewed))
+    };
+    assert_eq!(serving(&mut reader)?, (Some(revision(1, 0)), 1));
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Projected(revision(2, 1))
+    );
+    assert_eq!(serving(&mut reader)?, (Some(revision(2, 1)), 1));
+    counted(&mut admin, 150, "11.25")?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::UpToDate(Some(revision(2, 1)))
+    );
+    replay_matches(&mut admin, &mut writer, 2)
+}
+
+/// A quote whose spread needs more than 28 digits is recorded as rejected and left out of the
+/// quote bars, and the projection goes on. It still counts as published and is the latest quote.
+#[test]
+fn a_quote_too_wide_to_measure_is_recorded_not_a_stop() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let wide = version(&mut writer, "quotes-wide")?;
+    let events = [
+        quote(wide.id, 1, 10, "9.9", Some("10.1")),
+        quote(wide.id, 2, 20, "0.000000000000000000000000001", Some("100")),
+    ];
+    commit(&mut writer, &wide, &events)?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Projected(revision(1, 0))
+    );
+    check(
+        &mut admin,
+        &format!(
+            "SELECT (SELECT count(*) = 1 AND bool_and(line = 2 AND batch_id = 1)
+                       FROM market.quote_rejections WHERE file_version_id = {})
+                AND (SELECT updates = 1 AND valid_ns = 50000000000 FROM serving_v2.quote_minute)
+                AND (SELECT quotes = 2 FROM serving_v2.series_minute)
+                AND (SELECT line = 2 AND status = 'two_sided' FROM serving_v2.latest_quote)",
+            wide.id.get()
+        ),
+    )?;
+    replay_matches(&mut admin, &mut writer, 1)
 }
 
 /// A report without a price, with a reason and then without one, can be a series' latest trade:

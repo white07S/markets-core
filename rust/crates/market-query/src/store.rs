@@ -6,9 +6,9 @@
 //! one its rows are as of, and the release it reads is the one B named in that state.
 //!
 //! Without a release every row comes from the recent store (route A). Trade bars then come from
-//! the serving tables when they hold exactly the answer: as of the visible revision, with every
-//! review that counts by Q applied by the projector, and a knowledge cutoff that admits every
-//! version committed or reviewed in the series' feeds. Otherwise, and for every other answer,
+//! the serving tables when they hold exactly the answer: the revision the tables are at (Q and the
+//! reviews the projector applied) has the answer's batch and the reviews that count at it, and a
+//! knowledge cutoff admits every version committed or reviewed in the series' feeds. Otherwise, and for every other answer,
 //! the rows are read and the answer computed ([`crate::compute`]). Both give the same bars; the
 //! answer says which was read. With a release, the rows up to B come from it and the rest from
 //! the recent store (route C, or route B when the revision is not after B), and the answer is
@@ -124,9 +124,9 @@ impl<'c, A: Archive> Store<'c, A> {
         resolution: Resolution,
     ) -> Result<Answer<Vec<TradeBarRow>>, StoreError<A>> {
         request.check_trade_bars(resolution)?;
-        self.answer(request, |source, revision, visible| {
+        self.answer(request, |source, revision, serving| {
             if let Some(snapshot) = source.recent_only()
-                && served(snapshot, request, revision, visible).map_err(recent)?
+                && served(snapshot, request, revision, serving).map_err(recent)?
             {
                 let range = (request.range.start(), request.range.end());
                 let minutes = snapshot
@@ -200,8 +200,8 @@ impl<'c, A: Archive> Store<'c, A> {
 
     /// Opens a snapshot, checks the series exist, finds the revision to answer as of, opens the
     /// release B names when there is an archive, and runs `body` with the routed source, the
-    /// revision and the visible revision (Q and the reviews recorded). Before any batch is
-    /// visible, an unpinned request has an empty answer.
+    /// revision, and the revision the serving tables are at (Q and the reviews the projector
+    /// applied). Before any batch is visible, an unpinned request has an empty answer.
     fn answer<T: Default>(
         &mut self,
         request: &Request,
@@ -218,7 +218,7 @@ impl<'c, A: Archive> Store<'c, A> {
             batch,
             reviews: heads.reviewed,
         });
-        let (revision, visible) = match (request.version, visible) {
+        let (revision, serving) = match (request.version, visible.zip(heads.serving())) {
             (Version::Visible, None) => {
                 snapshot.close().map_err(recent)?;
                 return Ok(Answer {
@@ -228,13 +228,13 @@ impl<'c, A: Archive> Store<'c, A> {
                     data: T::default(),
                 });
             }
-            (Version::Visible, Some(visible)) => (visible, visible),
-            (Version::Pinned(requested), Some(visible))
+            (Version::Visible, Some((visible, serving))) => (visible, serving),
+            (Version::Pinned(requested), Some((visible, serving)))
                 if requested.batch <= visible.batch && requested.reviews <= visible.reviews =>
             {
-                (requested, visible)
+                (requested, serving)
             }
-            (Version::Pinned(requested), visible) => {
+            (Version::Pinned(requested), _) => {
                 return Err(QueryError::NotVisible { requested, visible });
             }
         };
@@ -250,7 +250,7 @@ impl<'c, A: Archive> Store<'c, A> {
         let released = release.as_ref().map(|(_, last)| *last);
         let (read, data) = {
             let mut source = Routed::new(release, &mut snapshot);
-            body(&mut source, revision, visible)?
+            body(&mut source, revision, serving)?
         };
         snapshot.close().map_err(recent)?;
         Ok(Answer {
@@ -267,17 +267,17 @@ const fn recent<A>(error: ReadError) -> QueryError<RouteError<A, ReadError>> {
     QueryError::Source(RouteError::Recent(error))
 }
 
-/// Whether the serving tables hold exactly the answer as of `revision`: it is the visible one,
-/// the projector has applied every review that counts by Q, and the cutoff admits every version
-/// committed or reviewed by then in the series' feeds (so no correction or version is unknown at
-/// the cutoff).
+/// Whether the serving tables, at revision `serving`, hold exactly the answer as of `revision`:
+/// the same batch and the same reviews counting (the tables' are the first `serving.reviews`
+/// recorded, all counting by their batch), and a cutoff that admits every version committed or
+/// reviewed by then in the series' feeds (so no correction or version is unknown at the cutoff).
 fn served(
     snapshot: &mut Snapshot<'_>,
     request: &Request,
     revision: Revision,
-    visible: Revision,
+    serving: Revision,
 ) -> Result<bool, ReadError> {
-    if revision != visible || snapshot.reviews_pending(revision.batch)? {
+    if revision.batch != serving.batch || snapshot.reviews_counting(revision)? != serving.reviews {
         return Ok(false);
     }
     match request.knowledge {

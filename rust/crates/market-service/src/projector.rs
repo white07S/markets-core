@@ -46,10 +46,23 @@ pub(crate) fn run(database: &Database, health: &Health, committed: &Committed, s
         // Read before the step: only a step that began after recovery proves the backlog done.
         let recovered = health.recovered();
         match projector::project_next(session) {
-            Ok(Step::Projected(batch)) => {
+            Ok(Step::Projected(revision)) => {
                 health.set_database(true);
                 backoff = FIRST_BACKOFF;
-                tracing::info!(batch = batch.get(), "projected");
+                tracing::info!(
+                    batch = revision.batch.get(),
+                    reviews = revision.reviews,
+                    "projected"
+                );
+            }
+            Ok(Step::Reviewed(revision)) => {
+                health.set_database(true);
+                backoff = FIRST_BACKOFF;
+                tracing::info!(
+                    batch = revision.batch.get(),
+                    reviews = revision.reviews,
+                    "reviews applied"
+                );
             }
             Ok(Step::UpToDate(_)) => {
                 health.set_database(true);

@@ -107,6 +107,20 @@ pub fn migrate(settings: &Settings) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Records the line digest of every trade report stored without one
+/// (`market_store::digests::backfill`), under the engine's own login, while the engine runs or
+/// not: `markets-engine backfill-digests`, before raw lines are dropped.
+///
+/// # Errors
+/// The connection or the backfill failed; what was written stays, and running it again goes on.
+pub fn backfill_digests(
+    settings: &Settings,
+) -> Result<market_store::digests::Backfilled, Box<dyn std::error::Error>> {
+    let database = Database::new(settings.database.clone(), settings.database_ca.clone(), None)?;
+    let mut client = database.connect()?;
+    Ok(market_store::digests::backfill(&mut client)?)
+}
+
 /// Asks the engine `settings` describe whether it is ready (`GET /readyz`), where those settings
 /// say it listens: `markets-engine ready`, the probe of a container's health check, so the probe
 /// follows `engine.host` and `engine.port` instead of repeating them.

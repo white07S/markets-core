@@ -1,6 +1,7 @@
 //! PostgreSQL and TimescaleDB storage for the Rust event contract.
 
 pub mod coverage;
+pub mod digests;
 pub mod ledger;
 mod numeric;
 pub mod projector;
@@ -31,6 +32,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (8, include_str!("../migrations/008_projector_increments.sql")),
     (9, include_str!("../migrations/009_eviction.sql")),
     (10, include_str!("../migrations/010_eviction_preconditions.sql")),
+    (11, include_str!("../migrations/011_projector_revision.sql")),
 ];
 
 /// Why the store could not be brought to the supported schema.

@@ -6,6 +6,27 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- Store migration 11. The projector keeps how many reviews it has applied beside Q
+  (`ingestion.heads.applied`): a review changes the serving tables without moving Q, so (Q,
+  applied) names their state, and a reader keys what it keeps on that pair.
+  `market_store::recent::Heads::serving` reads it, and `market-query` takes trade bars from the
+  serving tables only when that revision holds the answer.
+- The projector no longer stops at a quote whose spread, mid or spread over a minute needs more
+  than 28 digits: it leaves the quote out of the quote bars, records it in
+  `market.quote_rejections` and goes on.
+  `market-query` computes quote bars by the same rule (`market_engine::bars::measurable`).
+- New command `markets-engine backfill-digests`: records, in `market.line_digests`, the line
+  digest of every trade report committed before store migration 4, from its raw line, so such
+  reports are still matched with their cancellations once raw lines are dropped. Run it before
+  then; it can run again and beside the engine.
+- Reviews: a review whose replacement was refused withdraws the previous version and the file
+  counts nothing until a later review replaces the refused version; a review of a version that
+  does not count is refused when recorded. Both are now documented and tested.
+- Breaking (Rust): `market_store::projector::Step` carries a `market_engine::knowledge::Revision`
+  and has the variant `Reviewed`; `market_store::recent::Heads` has the field `applied`;
+  `Snapshot::reviews_pending` is replaced by `Snapshot::reviews_counting`;
+  `market_engine::bars::QuoteStatus::of` returns the status, no longer a `Result`.
+
 ## [0.4.0] - 2026-12-19
 
 - `markets-engine`: every wait on the database has a deadline. A connection attempt as a whole

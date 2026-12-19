@@ -11,12 +11,22 @@
 //!   │    → trade_lifecycle
 //!   ├─ every minute whose effective trades changed → trade_minute, latest_trade;
 //!   │    venue_day, currency_day by the bars replaced and written
+//!   ├─ the batch's quotes too wide to measure → quote_rejections
 //!   ├─ every minute with new or withdrawn quotes → quote_minute; latest_quote
 //!   ├─ every series and minute counted in (as published) → series_minute, feed_minute;
 //!   │    feed_day from its minutes and the series that joined or left it
 //!   ├─ reviews due by Q + 1, as above
-//!   └─ Q = Q + 1, conditional on the Q read
+//!   └─ Q = Q + 1 and the reviews applied, conditional on those read
 //! ```
+//!
+//! **Revision.** Applying a review changes the serving tables without moving Q. Beside Q the
+//! heads keep `applied`, how many reviews the projector has applied: the reviews that count by a
+//! batch are the first ones recorded (a review counts from the ingestion head at its insertion,
+//! and is numbered under the same lock), and they are applied in that order, so the applied ones
+//! are reviews 1 to `applied`. The tables are a function of batches 1..=Q and those reviews, and
+//! (Q, applied) is their revision: the same pair names a `market_engine::knowledge::Revision`
+//! whose answer the tables hold. Both move in the transaction that writes the tables, and each
+//! [`Step`] says where they are, so a reader keys what it keeps on the pair, never on Q alone.
 //!
 //! **Work per batch.** Each step is a few set-based statements over all the keys the batch
 //! touches (one read, one delete, one insert), never a statement per key, and nothing reads a
@@ -44,6 +54,18 @@
 //! once Q has reached that batch, without waiting for another batch, under the review's own
 //! feed. The replaced version is then withdrawn and the replacement released. A replay applies
 //! the review right after that batch, so it changes the same rows with the same batch number.
+//! Two edge cases, as `market_engine::knowledge` decides them too:
+//!
+//! - A review whose replacement was refused (recorded without a batch) withdraws the previous
+//!   version and releases nothing: the reviewer said the previous version is wrong, and nothing
+//!   readable replaces it. The file counts nothing until a later review replaces the refused
+//!   version with one that was committed.
+//! - A review of a version that does not count for its file (held and never released, or
+//!   replaced already) is never applied: the store refuses it when it is recorded (migration 6).
+//!
+//! **Quotes too wide to measure.** A quote whose spread, mid or spread over a minute needs more
+//! than 28 digits (`market_engine::bars::measurable`) is left out of the quote bars and recorded
+//! in `market.quote_rejections` when its batch is projected; the projection goes on.
 //!
 //! **Recovery.** Nothing is kept in memory between batches: the state is the tables, committed
 //! with Q in one transaction. A crash leaves Q at the last batch fully applied, and the next call
@@ -76,6 +98,7 @@ use market_core::{
 use market_engine::bars::{
     self, BarError, DAY_NS, Effective, MINUTE_NS, QuoteStatus, bar_time, day_of, minute_of,
 };
+use market_engine::knowledge::Revision;
 use market_engine::lifecycle::{self, TradeStatus};
 use postgres::types::ToSql;
 use postgres::{Client, Row, Transaction};
@@ -84,13 +107,18 @@ use crate::numeric::Numeric;
 use days::{Breakdowns, MinuteBar};
 use rows::{HEADER, QUOTE, SeriesKeys, StoredTrade, TRADE, TRADE_BAR};
 
-/// What one call did.
+/// What one call did, with the revision the serving tables are at after it: Q, and the reviews
+/// applied (the first `reviews` recorded). Both name the tables' state; a reader that keeps what
+/// it read keys it on the revision, never on Q alone, which a review does not move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// This batch was applied; it is now the projection head Q.
-    Projected(BatchId),
-    /// Q equals I: nothing to apply. The head, absent before the first batch.
-    UpToDate(Option<BatchId>),
+    /// The batch after Q was applied, with the reviews that count by it; it is now Q.
+    Projected(Revision),
+    /// No batch to apply, but reviews that count by Q were applied.
+    Reviewed(Revision),
+    /// Q equals I and every review that counts by Q is applied: nothing to do. The revision,
+    /// absent before the first batch.
+    UpToDate(Option<Revision>),
 }
 
 /// Why a batch could not be projected. Q is unchanged.
@@ -175,58 +203,99 @@ pub fn project_next(client: &mut Client) -> Result<Step, ProjectError> {
         "SET LOCAL synchronous_commit = on;
          SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('market-store:project', 0));",
     )?;
-    let heads = tx.query_one("SELECT projected, ingested FROM ingestion.heads", &[])?;
-    let (projected, ingested): (Option<i64>, Option<i64>) = (heads.try_get(0)?, heads.try_get(1)?);
+    let heads = tx.query_one("SELECT projected, ingested, applied FROM ingestion.heads", &[])?;
+    let (projected, ingested, applied): (Option<i64>, Option<i64>, i64) =
+        (heads.try_get(0)?, heads.try_get(1)?, heads.try_get(2)?);
     let next = projected
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(IdError::NotPositive(0))?;
     let head = projected.map(BatchId::new).transpose()?;
+    let mut reviews = applied;
     if let Some(head) = head {
-        apply_reviews(&mut tx, head)?;
+        reviews = apply_reviews(&mut tx, head, reviews)?;
     }
     if ingested.is_none_or(|ingested| next > ingested) {
+        let step = match head {
+            Some(head) if reviews != applied => {
+                advance(&mut tx, (projected, applied), (head.get(), reviews))?;
+                Step::Reviewed(revision(head, reviews)?)
+            }
+            Some(head) => Step::UpToDate(Some(revision(head, reviews)?)),
+            None => Step::UpToDate(None),
+        };
         tx.commit()?;
-        return Ok(Step::UpToDate(head));
+        return Ok(step);
     }
     let batch = BatchId::new(next)?;
     Projection::open(&mut tx, batch)?.run()?;
-    apply_reviews(&mut tx, batch)?;
+    reviews = apply_reviews(&mut tx, batch, reviews)?;
     tx.execute(
         "UPDATE ingestion.projection_work
             SET projected_ns = (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000
           WHERE batch_id = $1",
         &[&next],
     )?;
-    // Q never passes I: the condition and the table's CHECK both refuse it.
+    advance(&mut tx, (projected, applied), (next, reviews))?;
+    tx.commit()?;
+    Ok(Step::Projected(revision(batch, reviews)?))
+}
+
+fn revision(batch: BatchId, reviews: i64) -> Result<Revision, ProjectError> {
+    let reviews = u64::try_from(reviews).map_err(|_| ProjectError::Stored("review count".to_owned()))?;
+    Ok(Revision { batch, reviews })
+}
+
+/// Moves the serving revision (Q, reviews applied) from the one read to `to`, conditional on the
+/// one read. Q never passes I: the condition and the table's CHECK both refuse it.
+fn advance(
+    tx: &mut Transaction<'_>,
+    (projected, applied): (Option<i64>, i64),
+    (to_batch, to_reviews): (i64, i64),
+) -> Result<(), ProjectError> {
     let moved = tx.execute(
-        "UPDATE ingestion.heads SET projected = $1
-          WHERE projected IS NOT DISTINCT FROM $2 AND ingested >= $1",
-        &[&next, &projected],
+        "UPDATE ingestion.heads SET projected = $1, applied = $3
+          WHERE projected IS NOT DISTINCT FROM $2 AND applied = $4 AND ingested >= $1",
+        &[&to_batch, &projected, &to_reviews, &applied],
     )?;
     if moved != 1 {
         return Err(ProjectError::HeadMoved);
     }
-    tx.commit()?;
-    Ok(Step::Projected(batch))
+    Ok(())
 }
 
 /// Applies the reviews that count by `at` and are not applied yet, each under its own feed, with
 /// `at` as the batch that changed what they change, in the order they were recorded
 /// (`sequence`): the order they were first applied in, which a replay must repeat, since it
-/// decides, for one, the scale a day's sums keep.
-fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId) -> Result<(), ProjectError> {
+/// decides, for one, the scale a day's sums keep. `applied` reviews are applied already; returns
+/// how many are after these.
+///
+/// A review names the version that counts for its file (the store refuses any other when it is
+/// recorded, migration 6), or a refused version standing in its place. It withdraws that
+/// version whatever its replacement: a replacement that was refused, and so has no batch,
+/// releases nothing, and the file counts nothing until a later review replaces it in turn.
+fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId, applied: i64) -> Result<i64, ProjectError> {
     let due = tx.query(
-        "SELECT r.previous_id, r.replacement_id, r.feed_id::text FROM ingestion.replacements r
+        "SELECT r.previous_id, r.replacement_id, r.feed_id::text, r.sequence FROM ingestion.replacements r
           WHERE r.effective_batch <= $1
             AND NOT EXISTS (SELECT 1 FROM market.uncounted_versions u
                              WHERE u.file_version_id = r.previous_id AND u.reason = 'replaced')
           ORDER BY r.sequence",
         &[&at.get()],
     )?;
+    let mut applied = applied;
     for review in due {
-        let (previous, replacement, feed): (i64, i64, String) =
-            (review.try_get(0)?, review.try_get(1)?, review.try_get(2)?);
+        let (previous, replacement, feed, sequence): (i64, i64, String, i64) = (
+            review.try_get(0)?,
+            review.try_get(1)?,
+            review.try_get(2)?,
+            review.try_get(3)?,
+        );
+        // The reviews that count by a batch are the first recorded: the next one is due.
+        applied = applied
+            .checked_add(1)
+            .filter(|next| *next == sequence)
+            .ok_or_else(|| ProjectError::Stored("review sequence".to_owned()))?;
         let evicted = Evicted::read(tx)?;
         let mut projection = Projection {
             tx: &mut *tx,
@@ -241,18 +310,19 @@ fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId) -> Result<(), ProjectErr
         let quotes = projection.release(replacement, &mut changes)?;
         projection.recompute(Vec::new(), &quotes, replacement, changes)?;
     }
-    Ok(())
+    Ok(applied)
 }
 
-/// Applies every committed batch after Q, one transaction each, until Q reaches I. Returns Q.
+/// Applies every committed batch after Q, one transaction each, until Q reaches I, and every
+/// review that counts by then. Returns Q.
 ///
 /// # Errors
 /// The first batch that fails; the batches before it stay applied.
 pub fn project_pending(client: &mut Client) -> Result<Option<BatchId>, ProjectError> {
     loop {
         match project_next(client)? {
-            Step::Projected(_) => {}
-            Step::UpToDate(head) => return Ok(head),
+            Step::Projected(_) | Step::Reviewed(_) => {}
+            Step::UpToDate(revision) => return Ok(revision.map(|revision| revision.batch)),
         }
     }
 }
@@ -279,6 +349,9 @@ struct Changes {
     /// Transaction ids whose chains resolve again.
     transactions: BTreeSet<String>,
 }
+
+/// Why a quote is in `market.quote_rejections`.
+const UNMEASURABLE: &str = "spread, mid or spread time beyond 28 digits";
 
 /// The stored status of a report of a held version.
 const HELD: &str = "held";
@@ -501,11 +574,35 @@ impl<'a, 'c> Projection<'a, 'c> {
                 _ => return Err(ProjectError::Stored("stream".to_owned())),
             }
         }
+        self.reject_unmeasurable(&quotes)?;
         if self.held()? {
             return self.hold(&trades);
         }
         let version = self.version;
         self.recompute(trades, &quotes, version, Changes::default())
+    }
+
+    /// Records the batch's quotes that cannot be measured ([`bars::measurable`]): the quote bars
+    /// leave them out. A replay finds them recorded.
+    fn reject_unmeasurable(&mut self, quotes: &[(SeriesId, QuoteEvent)]) -> Result<(), ProjectError> {
+        let (mut fv, mut line, mut series) = (Vec::new(), Vec::new(), Vec::new());
+        for (id, quote) in quotes.iter().filter(|(_, quote)| !bars::measurable(quote)) {
+            let source = quote.ordering_key().source;
+            fv.push(source.file_version.get());
+            line.push(i64::from(source.line.get()));
+            series.push(id.get());
+        }
+        if fv.is_empty() {
+            return Ok(());
+        }
+        self.tx.execute(
+            "INSERT INTO market.quote_rejections (file_version_id, line, batch_id, series_id, reason)
+             SELECT r.fv, r.line, $1, r.series, $2::text
+               FROM unnest($3::bigint[], $4::bigint[], $5::bigint[]) AS r(fv, line, series)
+             ON CONFLICT DO NOTHING",
+            &[&self.batch.get(), &UNMEASURABLE, &fv, &line, &series],
+        )?;
+        Ok(())
     }
 
     /// Whether the batch's version comes after another version of its logical file with a batch:
@@ -1659,7 +1756,7 @@ impl<'a, 'c> Projection<'a, 'c> {
             c.file_version.push(key.source.file_version.get());
             c.line.push(i64::from(key.source.line.get()));
             c.distributed.push(key.at.nanos());
-            c.status.push(QuoteStatus::of(quote)?.code());
+            c.status.push(QuoteStatus::of(quote).code());
             c.sequence.push(key.sequence.map(|value| value.get().to_string()));
             c.bid.push(bid.0);
             c.bid_unit.push(bid.1);

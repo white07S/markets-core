@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 9 AND min(version) = 2 AND max(version) = 10 FROM ingestion.schema_version",
+        "SELECT count(*) = 10 AND min(version) = 2 AND max(version) = 11 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -90,8 +90,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 10",
-            "Pending(10)",
+            "DELETE FROM ingestion.schema_version WHERE version = 11",
+            "Pending(11)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;

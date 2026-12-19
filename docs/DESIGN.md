@@ -220,6 +220,8 @@ no file and line, so there a tie in time across venues has no defined winner.
   find a correction published months later without scanning everything in between.
 - The raw source line is kept on event rows only until retrieval from the originals is proven;
   then rows carry (file version, line) and a bounded local cache serves interactive inspection.
+  Trade reports committed before line digests were kept get theirs from the raw line first
+  (`markets-engine backfill-digests`), so cancellations still match once it is gone.
 
 ## 6. Two views of the same market
 
@@ -257,7 +259,8 @@ release plus newer events, and marked pending until then.
 
 Every serving row is written by exactly one owner. Responses carry the visible batch, the
 coverage, pending corrections and the last available time, so a cache key is (scope, revision),
-never just the day.
+never just the day. Applying a review changes serving rows without moving Q, so the serving
+tables' revision is Q and the number of reviews the projector has applied, never Q alone.
 
 Targets, p95 on a warm cache during ingestion: latest quote 10 ms, chart 50 ms, a day's dashboard
 or a raw page 100 ms, an arbitrary window ranking 250 ms; a file visible within 10 s of discovery.

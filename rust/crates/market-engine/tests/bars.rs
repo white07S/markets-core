@@ -18,8 +18,8 @@ use market_core::{
     UtcNanos,
 };
 use market_engine::bars::{
-    DaySums, Effective, MINUTE_NS, QuoteBarKey, QuoteStatus, TradeBar, TradeBarKey, currency_day, minute_of,
-    quote_bars, trade_bars, venue_day,
+    DaySums, Effective, MINUTE_NS, QuoteBarKey, QuoteStatus, TradeBar, TradeBarKey, currency_day, measurable,
+    minute_of, quote_bars, trade_bars, venue_day,
 };
 use proptest::prelude::*;
 
@@ -251,9 +251,51 @@ fn a_quote_minute() {
     let mids = bar.mids.unwrap();
     assert_eq!((mids.open, mids.close), (dec("10.1"), dec("10.15")));
     assert_eq!(bar.bid, Some(level("10.1")));
-    assert_eq!(QuoteStatus::of(&quotes[1]), Ok(QuoteStatus::Crossed));
-    assert_eq!(QuoteStatus::of(&quotes[2]), Ok(QuoteStatus::BidOnly));
-    assert_eq!(QuoteStatus::of(&quote(5, 50, None, None)), Ok(QuoteStatus::Empty));
+    assert_eq!(QuoteStatus::of(&quotes[1]), QuoteStatus::Crossed);
+    assert_eq!(QuoteStatus::of(&quotes[2]), QuoteStatus::BidOnly);
+    assert_eq!(QuoteStatus::of(&quote(5, 50, None, None)), QuoteStatus::Empty);
+}
+
+/// A quote whose spread, or its spread over the time it holds, needs more than 28 digits is left
+/// out of the minute's bar, as if it was not published; its status is still decided. A crossed
+/// quote with the same sides needs no arithmetic and counts.
+#[test]
+fn a_quote_too_wide_to_measure_is_left_out() {
+    let tiny = "0.000000000000000000000000001";
+    // 100 − 10^-27 needs 29 digits.
+    let wide = quote(2, 20, Some(tiny), Some("100"));
+    // 0.999999999999999999 × 59 999 999 999 ns needs 29 digits.
+    let long = quote(3, 30, Some("1"), Some("1.999999999999999999"));
+    let crossed = quote(4, 50, Some("100"), Some(tiny));
+    assert!(!measurable(&wide));
+    assert!(!measurable(&long));
+    assert!(measurable(&crossed));
+    assert!(measurable(&quote(5, 0, Some("10.0"), Some("10.2"))));
+    assert_eq!(QuoteStatus::of(&wide), QuoteStatus::TwoSided);
+    assert_eq!(QuoteStatus::of(&crossed), QuoteStatus::Crossed);
+
+    let quotes = [
+        quote(1, 10, Some("10.0"), Some("10.2")),
+        wide,
+        long,
+        quote(4, 40, Some("10.1"), Some("10.2")),
+    ];
+    let refs: Vec<&QuoteEvent> = quotes.iter().collect();
+    let bars = quote_bars(UtcNanos::from_nanos(T0), &refs).unwrap();
+    let bar = &bars[&QuoteBarKey {
+        unit: Some(PriceUnit::BookUnit),
+        notation: None,
+    }];
+    // The first quote holds until the last: 0.2 for 30 s, then 0.1 for 20 s.
+    assert_eq!(bar.updates, 2);
+    assert_eq!(bar.valid_ns, 50_000_000_000);
+    assert_eq!(bar.spread_time, Some(dec("8000000000")));
+    // Alone in its minute, the wide quote leaves no bar.
+    assert!(
+        quote_bars(UtcNanos::from_nanos(T0), &[&quotes[1]])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -285,14 +327,6 @@ fn day_breakdowns() {
     let currencies = currency_day(&day).unwrap();
     assert_eq!(currencies.len(), 2);
     assert_eq!(currencies[&(Currency::parse("GBP").unwrap(), Some(m))].series, 1);
-}
-
-/// A spread that needs more than 28 digits is an error, not a crossed or invalid quote.
-#[test]
-fn a_spread_beyond_28_digits_is_an_error() {
-    let wide = quote(1, 10, Some("0.000000000000001"), Some("100000000000000"));
-    assert!(QuoteStatus::of(&wide).is_err());
-    assert!(quote_bars(UtcNanos::from_nanos(T0), &[&wide]).is_err());
 }
 
 /// An optional amount of any sign, with up to 28 significant digits and up to 28 after the point.

@@ -29,8 +29,14 @@ http: /livez /readyz /metrics
 ```sh
 markets-engine            # until SIGTERM or SIGINT
 markets-engine migrate    # bring the store's schema forward, then exit
+markets-engine backfill-digests  # record the line digests of trade reports stored without one
 markets-engine ready      # exit 0 if the running engine is ready: a health check's probe
 ```
+
+`backfill-digests` is for a store with trade reports committed before store migration 4, which
+have no line digest: run it once before their raw lines are dropped, with the engine running or
+not, under the engine's own login (`market_store::digests`). It logs how many digests it wrote
+and how many reports it left without one, and can be run again.
 
 `ready` asks `/readyz` where `engine.host` and `engine.port` say the engine listens (the
 loopback address of its family when it listens on every interface), so a container's health

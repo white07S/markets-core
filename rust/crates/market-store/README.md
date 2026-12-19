@@ -187,10 +187,20 @@ reaches I. One projector runs at a time (a transaction advisory lock).
 use market_store::projector::{self, Step};
 
 match projector::project_next(&mut client)? {
-    Step::Projected(batch) => { /* `batch` is now visible */ }
-    Step::UpToDate(head) => { /* nothing committed after `head` */ }
+    Step::Projected(revision) => { /* `revision.batch` is now Q */ }
+    Step::Reviewed(revision) => { /* reviews applied, Q unchanged */ }
+    Step::UpToDate(revision) => { /* nothing to apply; `None` before the first batch */ }
 }
 ```
+
+Each step names the revision the serving tables are at: Q and `applied`, the number of reviews
+the projector has applied (migration 11, a column of `ingestion.heads`). The reviews that count by
+a batch are the first ones recorded, and are applied in that order, so the applied ones are
+reviews 1 to `applied`, and the tables at (Q, applied) hold the answer of that revision
+(`market_engine::knowledge::Revision`). A review changes the tables without moving Q, so a reader
+that keeps what it read from them keys it on (Q, applied), never on Q alone:
+`recent::Heads::serving` reads it in the reader's snapshot. Both move in the transaction that
+writes the tables; a CHECK keeps `applied` at most `reviewed`.
 
 In that transaction it records the batch's reports in `market.trade_lifecycle`,
 resolves again every chain they touch (`echo-tid-chain` v1, see
@@ -226,12 +236,38 @@ its own feed, with no later batch needed: the previous version is withdrawn
 (its reports `replaced`) and the replacement released, and every bar, count and
 latest row either was in is recomputed.
 
+Two edge cases, decided as `market_engine::knowledge` decides them:
+
+- A review whose replacement was refused (recorded with `Content::Refused`, so
+  without a batch) withdraws the previous version and releases nothing: the
+  file counts nothing until a later review replaces the refused version with
+  one that was committed.
+- A review of a version that does not count for its file (held and not
+  released, or replaced already) is refused when it is recorded (migration 6),
+  so the projector never applies one.
+
+A quote whose spread, mid or spread over a minute needs more than 28 digits
+(`market_engine::bars::measurable`) is left out of the quote bars; the
+projector records it in `market.quote_rejections` (file version, line, batch,
+series, reason) when it projects its batch, and goes on. It is still counted as
+published in `series_minute` and can be its series' latest quote.
+
 A cancellation is matched against its original on the whole line: each trade
 report keeps `line_digest`, the SHA-256 the parser takes of its line apart from
 the publication and distribution times and the `CANC` and `AMND` flags. For a
 report committed before migration 4, which has none, the projector takes the
 same digest of its kept raw line read with its file's header
-(`market_ingest::trade_line_digest`).
+(`market_ingest::trade_line_digest`), unless the digest was backfilled.
+
+Before raw lines are dropped, `market_store::digests::backfill(&mut client)?`
+(`markets-engine backfill-digests`, role `markets_ingest`) takes each such digest
+once and records it in `market.line_digests` (migration 11), where every reader
+of trade rows finds it. It leaves the event rows as committed, so an archive
+release that holds them still matches the store. It works one file version per
+transaction, writes only what is missing, may run beside the projector, and
+reports the digests written and the reports left without one (a header the
+parser does not read, or a raw line already gone). Finding the versions reads
+every trade report once.
 
 Nothing is held in memory between batches. After a crash or an error, Q and
 the tables are as the last committed batch left them, and the next call
@@ -275,8 +311,8 @@ and, for a range of batches (after one, up to another, so that a caller can read
 to B from the archive), trade reports by series and time (execution or publication), every
 report of given chains (feed and transaction id), and quotes by series and distribution time; for each file version and every version linked to it by reviews (refused
 ones included) its availability and method, whether it is the first of its logical file with a
-batch, and the reviews that name it; whether a review counts that the projector has not
-applied; and the served trade minutes. It decides nothing: which versions count at a
+batch, and the reviews that name it; how many reviews count at a revision, to compare with
+the serving tables' (`Heads::serving`); and the served trade minutes. It decides nothing: which versions count at a
 knowledge cutoff is `market_engine::knowledge`'s rule. Reports are found through
 `market.trade_lifecycle`, so a read as of a batch after Q finds nothing of that batch.
 

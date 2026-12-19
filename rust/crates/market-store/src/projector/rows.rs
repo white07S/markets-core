@@ -191,13 +191,17 @@ impl SeriesKeys {
     }
 }
 
-/// The columns of a trade row, aliased `t`, in the order [`trade`] reads them. The raw line is
-/// read only for a report stored without a digest, the one case that needs it.
+/// The columns of a trade row, aliased `t`, in the order [`trade`] reads them. A report stored
+/// without a digest has the one backfilled for it (`market.line_digests`, see
+/// [`crate::digests`]), if any. The raw line is read only for a report stored without a digest,
+/// the one case that may need it.
 pub(crate) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, t.received_ns,
     t.source_sequence::text, t.scheme::text, t.instrument::text, t.distributed_ns, t.published_ns,
     t.executed_ns, t.execution_mic::text, t.lifecycle::text, t.transaction_id::text, t.flags,
     t.price::text, t.price_unit::text, t.notation::text, t.missing_price::text, t.quantity::text,
-    t.notional::text, t.notional_currency::text, t.line_digest,
+    t.notional::text, t.notional_currency::text,
+    coalesce(t.line_digest, (SELECT d.line_digest FROM market.line_digests d
+                              WHERE d.file_version_id = t.file_version_id AND d.line = t.line)),
     CASE WHEN t.line_digest IS NULL THEN t.raw_line END";
 
 /// The header of the trade row's file, aliased `f`, after [`TRADE`] and its status columns:
@@ -217,8 +221,9 @@ pub(crate) struct StoredTrade {
     pub(crate) status: Option<TradeStatus>,
 }
 
-/// The stored line digest of a trade row, or for a report stored before digests were kept, the
-/// one the parser takes of its raw line read with its file's header. `None` only when the header
+/// The stored line digest of a trade row, or its backfilled one, or for a report stored before
+/// digests were kept and not backfilled, the one the parser takes of its raw line read with its
+/// file's header. `None` only when the header
 /// is not a layout the parser reads, and then the report repeats no line.
 fn line_digest(row: &impl Columns) -> Result<Option<Sha256>, ProjectError> {
     if let Some(bytes) = row.bytes(21)? {

@@ -65,8 +65,9 @@ let again = Request { version: Version::Pinned(bars.revision.expect("a batch is 
 | `latest_quotes(&request)` | The last quote of each series among the request's (by the ordering key), by series. |
 
 Each call reads in one snapshot of its own, so the rows and the revision it names agree. Trade
-bars come from the serving tables when they hold exactly the answer: as of the visible revision,
-with every review that counts by Q applied by the projector, and a cutoff that admits every
+bars come from the serving tables when they hold exactly the answer: the revision the tables are
+at (Q and the reviews the projector applied, `recent::Heads::serving`) has the answer's batch and
+the reviews that count at it, and a cutoff admits every
 version committed in the series' feeds or named a replacement by a review (a refused file has
 no batch but still replaces). Otherwise the events are read and the rules applied for the request. Both
 give the same bars; `Answer::read` says which was used.

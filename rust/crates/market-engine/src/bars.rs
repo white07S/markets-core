@@ -15,7 +15,8 @@
 //! both sides, the same unit and notation, and the offer not below the bid. A quote holds until
 //! the series' next quote or the end of the minute; the spread is integrated over the time valid
 //! quotes hold. Nothing is carried in from before the minute, since without a session calendar a
-//! gap or a closure cannot be told from a quiet book.
+//! gap or a closure cannot be told from a quiet book. A quote whose spread or mid needs more than
+//! 28 digits cannot be measured exactly; it is left out of the bars ([`measurable`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -347,15 +348,14 @@ pub enum QuoteStatus {
 }
 
 impl QuoteStatus {
-    /// The status of a quote.
-    ///
-    /// # Errors
-    /// [`BarError::Decimal`] when the spread of two comparable sides needs more than 28 digits.
-    pub fn of(quote: &QuoteEvent) -> Result<Self, BarError> {
+    /// The status of a quote, decided by comparing its sides: no arithmetic, so a quote whose
+    /// spread does not fit in 28 digits still has one.
+    #[must_use]
+    pub fn of(quote: &QuoteEvent) -> Self {
         let fields = quote.fields();
-        Ok(match (&fields.bid, &fields.offer) {
+        match (&fields.bid, &fields.offer) {
             (Some(bid), Some(offer)) => {
-                if spread(bid, offer)?.is_some() {
+                if comparable(bid, offer) {
                     Self::TwoSided
                 } else {
                     Self::Crossed
@@ -364,7 +364,7 @@ impl QuoteStatus {
             (Some(_), None) => Self::BidOnly,
             (None, Some(_)) => Self::OfferOnly,
             (None, None) => Self::Empty,
-        })
+        }
     }
 
     /// The stored code.
@@ -380,14 +380,56 @@ impl QuoteStatus {
     }
 }
 
-/// The spread of a valid quote: same unit and notation, offer not below bid. A spread that does
-/// not fit is an error, never taken for a crossed quote.
+/// Whether two sides make a valid quote: same unit and notation, offer not below bid.
+fn comparable(bid: &BookLevel, offer: &BookLevel) -> bool {
+    bid.price.unit == offer.price.unit
+        && bid.price.notation == offer.price.notation
+        && offer.price.value >= bid.price.value
+}
+
+/// The spread of a valid quote, `None` for any other. A spread that does not fit is an error,
+/// never taken for a crossed quote.
 fn spread(bid: &BookLevel, offer: &BookLevel) -> Result<Option<Decimal>, BarError> {
-    if bid.price.unit != offer.price.unit || bid.price.notation != offer.price.notation {
+    if !comparable(bid, offer) {
         return Ok(None);
     }
-    let spread = offer.price.value.checked_sub(bid.price.value)?;
-    Ok((!spread.is_negative()).then_some(spread))
+    Ok(Some(offer.price.value.checked_sub(bid.price.value)?))
+}
+
+/// The mid of two sides, `(bid + offer) / 2`.
+fn mid(bid: &BookLevel, offer: &BookLevel) -> Result<Decimal, BarError> {
+    Ok(bid
+        .price
+        .value
+        .checked_add(offer.price.value)?
+        .checked_mul(Decimal::from_parts(5, 1)?)?)
+}
+
+/// Whether the figures a quote adds to a bar fit in 28 digits, exactly as [`quote_bars`] computes
+/// them. A quote without two comparable sides adds none and always fits. A valid one fits when
+/// its spread, its mid, and its spread times any time it can hold within a minute (up to
+/// [`MINUTE_NS`]) do. For the last, two products bound all: below a minute, the time with the
+/// most digits (`MINUTE_NS - 1`, ending in 9, so the product keeps every digit after the point
+/// the spread has), and a whole minute.
+///
+/// A quote that does not fit is left out of the quote bars: the bar is as if it was not
+/// published. It remains a quote as published, and its [`QuoteStatus`] is decided by comparison.
+#[must_use]
+pub fn measurable(quote: &QuoteEvent) -> bool {
+    let fields = quote.fields();
+    let (Some(bid), Some(offer)) = (&fields.bid, &fields.offer) else {
+        return true;
+    };
+    let fits = || -> Result<(), BarError> {
+        if let Some(spread) = spread(bid, offer)? {
+            mid(bid, offer)?;
+            for held in [59_999_999_999, MINUTE_NS] {
+                spread.checked_mul(Decimal::from_parts(i128::from(held), 0)?)?;
+            }
+        }
+        Ok(())
+    };
+    fits().is_ok()
 }
 
 /// Quotes of one key over an interval.
@@ -411,21 +453,22 @@ pub struct QuoteBar {
     pub valid_ns: i64,
 }
 
-/// The quote bars of one series in the minute starting at `minute`, one per key.
+/// The quote bars of one series in the minute starting at `minute`, one per key. Quotes that are
+/// not [`measurable`] are left out.
 ///
 /// # Errors
-/// [`BarError::OutsideMinute`] when a quote is outside the minute; a sum that does not fit.
+/// [`BarError::OutsideMinute`] when a quote is outside the minute; a sum of the minute's spread
+/// times that does not fit in 28 digits (each fits, but their scales differ too much).
 pub fn quote_bars(
     minute: UtcNanos,
     quotes: &[&QuoteEvent],
 ) -> Result<BTreeMap<QuoteBarKey, QuoteBar>, BarError> {
-    let mut sorted = quotes.to_vec();
+    let mut sorted: Vec<&QuoteEvent> = quotes.iter().copied().filter(|quote| measurable(quote)).collect();
     sorted.sort_by_key(|quote| quote.ordering_key());
     let end = minute
         .nanos()
         .checked_add(MINUTE_NS)
         .ok_or(BarError::OutsideMinute)?;
-    let half = Decimal::from_parts(5, 1)?;
     let mut bars: BTreeMap<QuoteBarKey, QuoteBar> = BTreeMap::new();
     for (index, quote) in sorted.iter().enumerate() {
         let at = quote.ordering_key().at;
@@ -443,11 +486,7 @@ pub fn quote_bars(
         };
         let (mid, spread_time, valid_ns) = match valid {
             Some((bid, offer, spread)) => {
-                let mid = bid
-                    .price
-                    .value
-                    .checked_add(offer.price.value)?
-                    .checked_mul(half)?;
+                let mid = mid(bid, offer)?;
                 let time = spread.checked_mul(Decimal::from_parts(i128::from(held), 0)?)?;
                 (Some(Range::at(at, mid)), Some(time), held)
             }

@@ -3,6 +3,8 @@
 //! ```text
 //! markets-engine            run until SIGTERM or SIGINT
 //! markets-engine migrate    bring the store's schema forward, then exit
+//! markets-engine backfill-digests
+//!                           record the line digests of trade reports stored without one, then exit
 //! markets-engine ready      exit 0 if the running engine is ready (a health check's probe)
 //! ```
 //!
@@ -16,9 +18,11 @@ use std::process::ExitCode;
 
 use market_service::Settings;
 
-const USAGE: &str = "usage: markets-engine [migrate | ready]\n\
+const USAGE: &str = "usage: markets-engine [migrate | backfill-digests | ready]\n\
     Runs the engine (landing, scheduler, batch ledger and projector) until SIGTERM or SIGINT;\n\
-    `migrate` brings the store's schema forward and exits; `ready` asks the running engine's\n\
+    `migrate` brings the store's schema forward and exits; `backfill-digests` records the line\n\
+    digest of every trade report stored without one (before raw lines are dropped) and exits;\n\
+    `ready` asks the running engine's\n\
     /readyz, where engine.host and engine.port say it listens, and exits 0 if it is ready.\n\
     The configuration is markets.toml, or the file MARKETS_CONFIG names.";
 
@@ -26,6 +30,7 @@ const USAGE: &str = "usage: markets-engine [migrate | ready]\n\
 enum Command {
     Run,
     Migrate,
+    BackfillDigests,
     Ready,
 }
 
@@ -45,6 +50,7 @@ fn main() -> ExitCode {
     let command = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["run"] => Command::Run,
         ["migrate"] => Command::Migrate,
+        ["backfill-digests"] => Command::BackfillDigests,
         ["ready"] => Command::Ready,
         ["--help" | "-h"] => {
             println!("{USAGE}");
@@ -68,6 +74,14 @@ fn main() -> ExitCode {
         Command::Migrate => {
             market_service::migrate(&settings).map(|()| tracing::info!("the store's schema is current"))
         }
+        Command::BackfillDigests => market_service::backfill_digests(&settings).map(|done| {
+            tracing::info!(
+                versions = done.versions,
+                written = done.written,
+                left = done.left,
+                "line digests backfilled"
+            );
+        }),
         Command::Ready => {
             return match market_service::probe_ready(&settings) {
                 Ok(()) => ExitCode::SUCCESS,
