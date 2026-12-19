@@ -45,13 +45,17 @@ export MARKETS_DRILL_ARCHIVE=$PWD/python/.venv/bin/markets-archive
 ### Archive unavailable
 
 The engine takes in two files (I = Q = 2); their batches are then dated a day back, so that the
-nightly run has closed batches to publish. `markets-archive` runs with an S3 endpoint where
-nothing listens, while the feed publishes a third file. The drill checks that:
+nightly run has closed batches to publish. `markets-archive` runs against an S3 stand-in in the
+drill that takes the run's first upload and hangs. The drill checks that:
 
-- the run exits 1 and says B is unchanged (`ingestion.heads.verified` stays empty);
-- the engine commits and projects the third file meanwhile (I = Q = 3) and stays ready;
-- the query layer (`market_query::Store`, as the `markets_read` role) answers every quote
-  and trade of the three files;
+- the run reaches S3: the stand-in sees a `PUT` under `archive/data/` (a run that failed
+  earlier, at its catalog say, does not pass);
+- while that upload hangs, the feed publishes a third file, the engine commits and projects it
+  (I = Q = 3) and stays ready, and the query layer (`market_query::Store`, as the
+  `markets_read` role) answers every quote and the exact trades of the three files; the run is
+  still blocked when all this is checked;
+- once the stand-in fails every request, the run exits 1 and says B is unchanged
+  (`ingestion.heads.verified` stays empty), naming the failed upload;
 - every event row is still in the store.
 
 Eviction is not implemented yet ([DESIGN.md, section 9](DESIGN.md#9-the-archive-publish-verify-then-evict)).
@@ -86,33 +90,49 @@ locks that stop it at chosen points.
 1. **Mid-commit.** The drill holds the writer lock (`ingestion.heads` for update); the engine
    keeps both files, stages one commit's rows and waits for the lock. It is killed there. The
    store holds no batch and no file version: an aborted commit advances nothing.
-2. **Mid-projection.** Restarted while the writer lock is still held, the engine reports
-   `recovering` on `/readyz`, and `/metrics` answers `503 recovering`. The drill then locks a
+2. **Stopped during recovery.** Restarted while the writer lock is still held, the engine
+   reports `recovering` on `/readyz`, and `/metrics` answers `503 recovering`. It is then sent
+   SIGTERM: it stops after its round, whose commits wait, and serves its endpoints meanwhile;
+   `/readyz` says `stopping`, and `/metrics` still answers `503 recovering` (no freshness from a
+   start that never recovered). It is killed there.
+3. **Mid-projection.** Restarted once more with the lock still held, then the drill locks a
    serving table (`serving_v2.series_minute`) and releases the writer lock: a file commits, and
    the projector waits with its batch half written. (A projector stopped there can also hold up
    the next commit, so I is 1 or 2.) `/readyz` and `/metrics` still answer `503`. The engine
    is killed there; Q is left empty.
-3. **Free restart.** The first time `/metrics` answers `200`, I = Q = 2 already: freshness
+4. **Free restart.** The first time `/metrics` answers `200`, I = Q = 2 already: freshness
    (discovery lag, gaps, missing minutes) is reported only after recovery. Each file has one
-   version and one batch, each source row appears once, and the query layer answers every row
-   once.
+   version and one batch, each source row appears once, and the query layer answers every quote
+   once and exactly the file's five trades. The interrupted projection was redone: the serving
+   tables hold what the events say (`latest_quote` and `latest_trade` are the series' latest
+   events as the query layer finds them; `series_minute` and `trade_minute` count the events
+   per series and minute), so a recovery that moved Q without writing the rows fails here.
 
 ### Corrupted landing file
 
-The engine takes in two files and stops. The drill then damages the landing area in three ways
+The engine takes in two files and stops. The drill then damages the landing area in four ways
 and restarts the engine:
 
-- a committed file whose bytes changed (one price): read back as a new version of the same
-  file, committed (batch 3) and **held** (`market.uncounted_versions`) until a review names it
-  the replacement; every figure leaves it out;
-- a committed file turned to garbage: a new version **refused** with its reason
-  (`ingestion.processing_errors`) and no batch;
-- a second version `<name>.<sha256>` whose bytes do not match the digest in its name: refused
-  before the ledger, reported once in the round's log (stage `Corrupt`), and not offered again
-  until the next start.
+- a committed file whose bytes changed (one price);
+- a file kept while the database was away (the drill keeps it as the engine does) and never
+  committed, whose bytes changed the same way: nothing but the landing area knows what it was;
+- a second version `<name>.<sha256>` whose bytes do not match the digest in its name;
+- a file the feed delivers as garbage, kept as delivered.
+
+The first three are **refused before the ledger**: reported once in the round's log (stage
+`Corrupt`) and not offered again until the next start. The landing area holds the digest of
+every first version it keeps, in a record of its own (`<originals>/.sha256/<feed>/<date>/<name>`,
+written before the keep returns), and a file whose bytes no longer match it is refused; an
+alternate version's digest is in its name. The garbage is committed as **refused**, with its
+reason (`ingestion.processing_errors`) and no batch.
 
 The drill checks that the engine becomes ready (a damaged file does not hold up recovery), that
-the query layer's answers are exactly those of before the damage, and that every damaged file is
+no batch and no version came of the damaged files, that the query layer's answers are exactly
+those of before the damage (the changed price never shows), and that every damaged file is
 still in the landing area, byte for byte as the drill left it. Nothing in the landing area is
-ever deleted or rewritten by the engine; reviewing a held version is recording it in
-`ingestion.replacements`.
+ever deleted or rewritten by the engine.
+
+Both collectors write the record (`markets_core.originals` and the engine's landing area). A
+first version kept without one (by a version of either from before records, or by a keep cut
+short between the file's link and its record) is read as it is; a damaged one is then taken as a new version of its file, which is held until a review and
+counts in no figure, unless no version of that file was committed before.

@@ -43,6 +43,7 @@ use common::{
 };
 use market_collector::Stop;
 use market_core::{SeriesId, UtcNanos};
+use market_engine::lifecycle::TradeStatus;
 use market_query::{Basis, Knowledge, Request, SeriesSet, Store, TimeRange, Version};
 use market_service::run_until;
 use postgres::{Client, NoTls};
@@ -174,11 +175,8 @@ fn event_rows(client: &mut Client) -> (i64, i64, i64) {
     (row.get(0), row.get(1), row.get(2))
 }
 
-/// What a reader sees of the stand-in feed's day through the query layer (the warm read): every
-/// quote and every effective trade of every series, as of the visible head, with the latest
-/// knowledge.
-fn warm_read(scratch: &Scratch) -> (Vec<market_query::QuoteRow>, Vec<market_query::TradeRow>) {
-    let mut reader = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+/// Every series of the stand-in feed's day, at the latest knowledge, as of the visible head.
+fn day_request(reader: &mut Client) -> Request {
     let ids: Vec<SeriesId> = reader
         .query("SELECT series_id FROM ref.event_series ORDER BY series_id", &[])
         .unwrap()
@@ -191,17 +189,212 @@ fn warm_read(scratch: &Scratch) -> (Vec<market_query::QuoteRow>, Vec<market_quer
         UtcNanos::from_nanos(start),
         UtcNanos::from_nanos(start + 86_400_000_000_000),
     );
-    let request = Request {
+    Request {
         series: SeriesSet::new(ids).unwrap(),
         range: day.unwrap(),
         basis: Basis::Effective,
         knowledge: Knowledge::Latest,
         version: Version::Visible,
-    };
+    }
+}
+
+/// What a reader sees of the stand-in feed's day through the query layer (the warm read): every
+/// quote and every effective trade of every series, as of the visible head, with the latest
+/// knowledge.
+fn warm_read(scratch: &Scratch) -> (Vec<market_query::QuoteRow>, Vec<market_query::TradeRow>) {
+    let mut reader = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+    let request = day_request(&mut reader);
     let mut store = Store::new(&mut reader);
     let quotes = store.quotes(&request).unwrap().data;
     let trades = store.trades(&request).unwrap().data;
     (quotes, trades)
+}
+
+/// The transaction ids of [`POST`]'s five reports, every one a new trade.
+const POST_TRADES: [&str; 5] = ["T-0001", "T-0002", "T-0003", "T-0004", "T-0005"];
+
+/// The effective trades a warm read answered, by transaction id.
+fn trade_ids(trades: &[market_query::TradeRow]) -> Vec<String> {
+    assert!(
+        trades.iter().all(|t| t.status == TradeStatus::Effective),
+        "{trades:?}"
+    );
+    let mut ids: Vec<String> = trades
+        .iter()
+        .map(|t| {
+            t.report
+                .fields()
+                .transaction_id
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The serving tables hold what the events say: the latest quote and trade of each series are
+/// those the query layer finds among the events, and each series' minute counts and effective
+/// trade minutes are the events' own. A projection that moved Q without writing its rows fails
+/// here, though the heads and the events are right.
+fn assert_serving_matches_events(scratch: &Scratch, admin: &mut Client) {
+    let mut reader = scratch.as_login(READER, PASSWORD).connect(NoTls).unwrap();
+    let request = day_request(&mut reader);
+    let mut store = Store::new(&mut reader);
+    let source = |source: market_core::SourceRow| (source.file_version.get(), i64::from(source.line.get()));
+    let latest_quotes: BTreeMap<i64, (i64, i64)> = store
+        .latest_quotes(&request)
+        .unwrap()
+        .data
+        .iter()
+        .map(|row| (row.series.get(), source(row.quote.fields().source)))
+        .collect();
+    let latest_trades: BTreeMap<i64, (i64, i64)> = store
+        .latest_trades(&request)
+        .unwrap()
+        .data
+        .iter()
+        .map(|row| (row.series.get(), source(row.report.fields().source)))
+        .collect();
+    let served = |admin: &mut Client, table: &str| -> BTreeMap<i64, (i64, i64)> {
+        admin
+            .query(
+                &format!("SELECT series_id, file_version_id, line::bigint FROM serving_v2.{table}"),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), (row.get(1), row.get(2))))
+            .collect()
+    };
+    assert!(!latest_quotes.is_empty() && !latest_trades.is_empty());
+    assert_eq!(
+        served(admin, "latest_quote"),
+        latest_quotes,
+        "serving_v2.latest_quote"
+    );
+    assert_eq!(
+        served(admin, "latest_trade"),
+        latest_trades,
+        "serving_v2.latest_trade"
+    );
+
+    // Rows the events give and the table lacks, rows the table has and the events do not, and
+    // the table's rows.
+    let differences = |admin: &mut Client, expected: &str, served: &str| -> (i64, i64, i64) {
+        let row = admin
+            .query_one(
+                &format!(
+                    "WITH expected AS ({expected}), served AS ({served})
+                     SELECT (SELECT count(*) FROM (SELECT * FROM expected EXCEPT SELECT * FROM served) a),
+                            (SELECT count(*) FROM (SELECT * FROM served EXCEPT SELECT * FROM expected) b),
+                            (SELECT count(*) FROM served)"
+                ),
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    };
+    let minute = |ns: &str| format!("to_timestamp(div({ns}, 60000000000) * 60)");
+    let (missing, extra, rows) = differences(
+        admin,
+        &format!(
+            "WITH q AS (SELECT series_id, date_trunc('minute', chunk_time) AS minute, count(*) AS n
+                          FROM market.quote_events GROUP BY 1, 2),
+                  r AS (SELECT series_id, {} AS minute, count(*) AS n FROM market.trade_lifecycle
+                         WHERE status NOT IN ('replaced', 'held') GROUP BY 1, 2)
+             SELECT coalesce(q.series_id, r.series_id), coalesce(q.minute, r.minute),
+                    coalesce(q.n, 0), coalesce(r.n, 0)
+               FROM q FULL JOIN r ON q.series_id = r.series_id AND q.minute = r.minute",
+            minute("at_ns")
+        ),
+        "SELECT series_id, minute, quotes, reports FROM serving_v2.series_minute",
+    );
+    assert_eq!((missing, extra), (0, 0), "serving_v2.series_minute ({rows} rows)");
+    assert!(rows > 0);
+    let (missing, extra, rows) = differences(
+        admin,
+        &format!(
+            "SELECT series_id, {} AS minute, count(*)::numeric FROM market.trade_lifecycle
+              WHERE status = 'effective' GROUP BY 1, 2",
+            minute("bar_ns")
+        ),
+        "SELECT series_id, minute, sum(reports) FROM serving_v2.trade_minute GROUP BY 1, 2",
+    );
+    assert_eq!((missing, extra), (0, 0), "serving_v2.trade_minute ({rows} rows)");
+    assert!(rows > 0);
+}
+
+/// An S3 endpoint that takes every upload and never answers it until released, as a store that
+/// hangs; anything else, and every upload once released, gets `503`. It records each request's
+/// first line.
+struct HangingS3 {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+    released: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl HangingS3 {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, released, held) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let (seen, gone, holding) = (Arc::clone(&requests), Arc::clone(&released), Arc::clone(&held));
+        // Ends with the drill's process.
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (seen, gone, holding) = (Arc::clone(&seen), Arc::clone(&gone), Arc::clone(&holding));
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    let mut head = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && head.len() < 16_384 {
+                        match io::Read::read(&mut stream, &mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    let line = text.lines().next().unwrap_or_default().to_owned();
+                    seen.lock().unwrap().push(line.clone());
+                    if line.starts_with("PUT ") && !gone.load(Ordering::SeqCst) {
+                        holding.lock().unwrap().push(stream);
+                        return;
+                    }
+                    let _ = io::Write::write_all(
+                        &mut stream,
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                });
+            }
+        });
+        Self {
+            port,
+            requests,
+            released,
+            held,
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Drops every upload held, and answers `503` from now on.
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        for stream in self.held.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// The engine's backends waiting for a lock.
@@ -454,6 +647,15 @@ fn spawn_engine(config: &Path, log: &Path) -> Process {
     )
 }
 
+/// SIGTERM: the engine's own stop.
+fn terminate(engine: &Process) {
+    let status = Command::new("kill")
+        .args(["-TERM", &engine.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// SIGKILL: nothing of the process's own stop runs.
 fn kill(mut engine: Process) {
     engine.0.kill().unwrap();
@@ -494,7 +696,7 @@ fn restart_mid_batch() {
     .unwrap();
     let log = |n: u32| work.path().join(format!("engine-{n}.log"));
     let print_logs = || {
-        for n in 1..=3 {
+        for n in 1..=4 {
             if let Ok(text) = fs::read_to_string(log(n)) {
                 eprintln!("--- engine run {n} ---\n{text}");
             }
@@ -526,7 +728,9 @@ fn restart_mid_batch() {
             assert_eq!(heads(&mut admin), (None, None), "the killed commit left nothing");
             assert!(versions(&mut admin).is_empty());
 
-            // 2. Restarted while the lock is held again: recovering, so no freshness is reported.
+            // 2. Restarted while the lock is held again: recovering, so no freshness is reported,
+            //    not even once asked to stop: the engine stops after its round, whose commits
+            //    wait, and serves its endpoints meanwhile.
             let mut held = blocker.transaction().unwrap();
             held.query("SELECT ingested FROM ingestion.heads FOR UPDATE", &[])
                 .unwrap();
@@ -535,6 +739,26 @@ fn restart_mid_batch() {
                 get(port, "/readyz").filter(|(_, body)| body == "recovering\n")
             });
             assert_eq!(get(port, "/metrics").unwrap(), (503, "recovering\n".to_owned()));
+            terminate(&engine);
+            eventually(30, "/readyz says stopping", || {
+                get(port, "/readyz").filter(|(_, body)| body == "stopping\n")
+            });
+            for _ in 0..20 {
+                assert_eq!(
+                    get(port, "/metrics").unwrap(),
+                    (503, "recovering\n".to_owned()),
+                    "no freshness while stopping before recovery"
+                );
+                thread::sleep(Duration::from_millis(100));
+            }
+            kill(engine);
+            assert_eq!(heads(&mut admin), (None, None));
+
+            // 3. Restarted once more, the lock still held, then killed mid-projection.
+            let engine = spawn_engine(&config, &log(3));
+            eventually(60, "/readyz says recovering again", || {
+                get(port, "/readyz").filter(|(_, body)| body == "recovering\n")
+            });
             // Then killed mid-projection: a commit goes through, and the projector waits for a
             // serving table with that batch half written. (A projector held there also holds
             // up the next commit, so I may be 1 or 2.)
@@ -559,9 +783,9 @@ fn restart_mid_batch() {
             let (_, projected) = heads(&mut admin);
             assert_eq!(projected, None, "the killed projection left Q at {projected:?}");
 
-            // 3. Restarted freely: freshness is reported only once every file is committed and
+            // 4. Restarted freely: freshness is reported only once every file is committed and
             //    projected, each once.
-            let engine = spawn_engine(&config, &log(3));
+            let engine = spawn_engine(&config, &log(4));
             let metrics = eventually(60, "/metrics answers", || {
                 get(port, "/metrics").filter(|(status, _)| *status == 200)
             });
@@ -590,7 +814,9 @@ fn restart_mid_batch() {
                 rows(PRE.1),
                 "the query layer answers each quote once"
             );
-            assert!(!trades.is_empty());
+            assert_eq!(trade_ids(&trades), POST_TRADES);
+            // The interrupted projection was redone: the serving tables are the events'.
+            assert_serving_matches_events(&scratch, &mut admin);
             kill(engine);
         }));
         feed_stop.stop();
@@ -601,12 +827,17 @@ fn restart_mid_batch() {
     });
 }
 
-/// A corrupted landing file: refused and kept for review. Three kinds of damage to the landing
-/// area while the engine is stopped: a committed file whose bytes changed (a new version, held
-/// until a review), a committed file turned to garbage (a version refused with its reason), and
-/// a second version whose bytes no longer match the digest in its name (refused before the
-/// ledger). The figures do not move, the engine becomes ready, and every damaged file stays as
-/// it was found.
+/// A corrupted landing file: refused and kept for review. Four kinds, met at a restart:
+///
+/// - a committed file whose bytes changed on disk;
+/// - a file kept while the database was away, never committed, whose bytes changed on disk
+///   (nothing but the landing area's digest record knows what it was);
+/// - a second version whose bytes no longer match the digest in its name;
+/// - a file the feed delivers as garbage, kept as delivered.
+///
+/// The first three are refused before the ledger; the last is committed as refused, with its
+/// reason and without a batch. No figure moves, the engine becomes ready, and every damaged
+/// file stays as it was found.
 #[test]
 #[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
 fn corrupted_landing_file() {
@@ -640,30 +871,57 @@ fn corrupted_landing_file() {
         first.stop();
         assert!(engine.join().unwrap().is_ok());
 
-        // The damage.
-        let pre = day_folder(originals.path(), "lse-pre").join(PRE.0);
-        let post = day_folder(originals.path(), "lse-post").join(POST.0);
+        // A committed file damaged: one price changed.
+        let pre_day = day_folder(originals.path(), "lse-pre");
+        let pre = pre_day.join(PRE.0);
         let changed = PRE.1.replace("100.00", "100.01").into_bytes();
         assert_ne!(changed, PRE.1.as_bytes());
         fs::write(&pre, &changed).unwrap();
-        let garbage = b"\x00\xffthis is not a feed file\n".to_vec();
-        fs::write(&post, &garbage).unwrap();
+        // A file kept, as the engine keeps it, while the database was away; the feed lists it;
+        // then damaged the same way before any commit.
+        let (unseen, unseen_text) = pre_minute(3);
+        feed.publish(&unseen, unseen_text.as_bytes());
+        market_ingest::Landing::new(originals.path())
+            .keep(
+                &market_core::FeedId::parse("lse-pre").unwrap(),
+                market_ingest::FileDate::parse(DAY).unwrap(),
+                &market_core::FileName::parse(&unseen).unwrap(),
+                unseen_text.as_bytes(),
+            )
+            .unwrap();
+        let unseen_path = pre_day.join(&unseen);
+        let unseen_changed = unseen_text.replace("100.00", "999.00").into_bytes();
+        assert_ne!(unseen_changed, unseen_text.as_bytes());
+        fs::write(&unseen_path, &unseen_changed).unwrap();
+        // A second version that does not match the digest in its name.
         let claimed = "07".repeat(32);
-        let mismatched = day_folder(originals.path(), "lse-pre").join(format!("{}.{claimed}", PRE.0));
+        let mismatched = pre_day.join(format!("{}.{claimed}", PRE.0));
         let mismatched_bytes = b"neither what was kept nor what the name says\n".to_vec();
         fs::write(&mismatched, &mismatched_bytes).unwrap();
+        // Garbage from the feed.
+        let garbled = POST.0.replace("T10_01", "T10_02");
+        let garbage = b"\x00\xffthis is not a feed file\n".to_vec();
+        feed.publish(&garbled, &garbage);
 
         let engine = scope.spawn(|| run_until(&settings, &second));
         eventually(60, "/readyz is 200 after the restart", || {
             get(port, "/readyz").filter(|(status, _)| *status == 200)
         });
-        eventually(60, "I = Q = 3", || {
-            (heads(&mut admin) == (Some(3), Some(3))).then_some(())
+        eventually(60, "the garbage is committed as refused", || {
+            versions(&mut admin)
+                .iter()
+                .any(|v| v.name == garbled)
+                .then_some(())
         });
         second.stop();
         assert!(engine.join().unwrap().is_ok());
         feed_stop.stop();
 
+        assert_eq!(
+            heads(&mut admin),
+            (Some(2), Some(2)),
+            "no batch came of the damage"
+        );
         let committed = versions(&mut admin);
         let of = |name: &str| {
             committed
@@ -672,9 +930,10 @@ fn corrupted_landing_file() {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        // The changed file: a new version, committed and held until a review.
+        // The changed and the mismatched files never reached the ledger: one version, the
+        // original, counted.
         let pre_versions = of(PRE.0);
-        assert_eq!(pre_versions.len(), 2, "{committed:?}");
+        assert_eq!(pre_versions.len(), 1, "{committed:?}");
         assert_eq!(pre_versions[0].sha256, sha256(PRE.1.as_bytes()));
         assert_eq!(
             (
@@ -683,46 +942,38 @@ fn corrupted_landing_file() {
             ),
             (None, None)
         );
-        assert_eq!(pre_versions[1].sha256, sha256(&changed));
-        assert_eq!(
-            (pre_versions[1].batch, pre_versions[1].uncounted.as_deref()),
-            (Some(3), Some("held"))
-        );
+        // The file damaged before its commit: never committed, so its price never shows.
+        assert!(of(&unseen).is_empty(), "{committed:?}");
         // The garbage: a version refused with its reason, without a batch.
-        let post_versions = of(POST.0);
-        assert_eq!(post_versions.len(), 2, "{committed:?}");
-        assert_eq!(post_versions[1].sha256, sha256(&garbage));
-        assert_eq!(post_versions[1].batch, None);
+        let garbled_versions = of(&garbled);
+        assert_eq!(garbled_versions.len(), 1, "{committed:?}");
+        assert_eq!(garbled_versions[0].sha256, sha256(&garbage));
+        assert_eq!(garbled_versions[0].batch, None);
         assert!(
-            post_versions[1]
+            garbled_versions[0]
                 .refused
                 .as_deref()
                 .is_some_and(|why| !why.is_empty()),
-            "{post_versions:?}"
+            "{garbled_versions:?}"
         );
-        // The mismatched second version: never reached the ledger.
-        assert!(
-            committed
-                .iter()
-                .all(|v| v.sha256 != claimed && v.sha256 != sha256(&mismatched_bytes))
-        );
-        assert_eq!(committed.len(), 4, "{committed:?}");
+        assert_eq!(committed.len(), 3, "{committed:?}");
 
         // The figures are what they were; every damaged file is where it was, as it was.
-        assert_eq!(
-            warm_read(&scratch),
-            before,
-            "a held or refused version changes no answer"
-        );
+        assert_eq!(warm_read(&scratch), before, "the damage changes no answer");
         assert_eq!(fs::read(&pre).unwrap(), changed);
-        assert_eq!(fs::read(&post).unwrap(), garbage);
+        assert_eq!(fs::read(&unseen_path).unwrap(), unseen_changed);
         assert_eq!(fs::read(&mismatched).unwrap(), mismatched_bytes);
+        assert_eq!(
+            fs::read(day_folder(originals.path(), "lse-post").join(&garbled)).unwrap(),
+            garbage
+        );
     });
 }
 
 /// Archive unavailable: ingestion and warm reads continue, and B (which eviction needs) stays.
-/// The S3 endpoint refuses every connection while `markets-archive` tries to publish the closed
-/// batches.
+/// The S3 endpoint takes `markets-archive`'s first upload and hangs; while the run is held there,
+/// the engine takes in a new file and a reader reads it. Then the store fails every request, and
+/// the run gives up.
 #[test]
 #[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
 fn archive_unavailable() {
@@ -743,8 +994,9 @@ fn archive_unavailable() {
         scratch.as_login(LOGIN, PASSWORD),
     );
 
-    // The archive's configuration: the scratch store as the server's administrator, and an S3
-    // endpoint where nothing listens.
+    // The archive's configuration: the scratch store as the server's administrator, and the
+    // hanging S3 endpoint.
+    let s3 = HangingS3::start();
     let address = server_address(&scratch.config);
     let user = scratch.config.get_user().unwrap();
     let password = scratch
@@ -767,7 +1019,7 @@ fn archive_unavailable() {
             } else {
                 ""
             },
-            free_port(),
+            s3.port,
             work.path().join("archive-work").display()
         ),
     )
@@ -794,34 +1046,57 @@ fn archive_unavailable() {
             )
             .unwrap();
 
-        // The nightly run, while the feed publishes another file.
+        // The nightly run, held at its first upload.
+        let archive_log = work.path().join("archive.log");
         let mut run = Command::new(&archive);
         run.env("MARKETS_CONFIG", &config)
             .env("DRILL_S3_KEY_ID", "example-access")
             .env("DRILL_S3_SECRET", "example-secret")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&archive_log).unwrap());
         if let Some(password) = &password {
             run.env("DRILL_DATABASE_PASSWORD", password);
         }
-        let running = run.spawn().unwrap();
+        let mut running = Process(run.spawn().unwrap());
+        let upload = "PUT /example-archive/archive/data/";
+        eventually(120, "markets-archive uploads to S3", || {
+            s3.requests()
+                .iter()
+                .any(|line| line.starts_with(upload))
+                .then_some(())
+        });
+
+        // While the upload hangs: the feed publishes a file, the engine commits and projects it,
+        // and a reader sees it.
         let (third, text) = pre_minute(2);
         feed.publish(&third, text.as_bytes());
-        let outcome = running.wait_with_output().unwrap();
-        let said = String::from_utf8_lossy(&outcome.stderr).into_owned();
-        eprintln!("markets-archive: {}\n{said}", outcome.status);
-        assert_eq!(outcome.status.code(), Some(1), "the run fails");
-        assert!(said.contains("B unchanged"), "and says B is unchanged");
-
-        // Ingestion continued: the third file is committed and projected, the engine ready.
-        eventually(60, "I = Q = 3", || {
+        eventually(60, "I = Q = 3 while the archive is blocked", || {
             (heads(&mut admin) == (Some(3), Some(3))).then_some(())
         });
         assert_eq!(get(port, "/readyz").unwrap(), (200, "ready\n".to_owned()));
-        // Warm reads continue, the third file's quotes included.
         let (quotes, trades) = warm_read(&scratch);
         assert_eq!(i64::try_from(quotes.len()).unwrap(), rows(PRE.1) * 2);
-        assert!(!trades.is_empty());
+        assert_eq!(trade_ids(&trades), POST_TRADES);
+        assert!(
+            running.0.try_wait().unwrap().is_none(),
+            "the archive run was still blocked throughout"
+        );
+
+        // The store fails every request from now on: the run gives up, B unchanged.
+        s3.release();
+        let outcome = eventually(180, "markets-archive gives up", || running.0.try_wait().unwrap());
+        let said = fs::read_to_string(&archive_log).unwrap();
+        eprintln!(
+            "markets-archive: {outcome}\n{said}\nS3 requests: {:?}",
+            s3.requests()
+        );
+        assert_eq!(outcome.code(), Some(1), "the run fails");
+        assert!(said.contains("B unchanged"), "and says B is unchanged");
+        assert!(
+            said.contains("PutObject") || said.contains("archive/data/"),
+            "naming the upload that failed"
+        );
+
         // B did not move, so nothing can be evicted; every event row is still in the store.
         let verified: Option<i64> = admin
             .query_one("SELECT verified FROM ingestion.heads", &[])

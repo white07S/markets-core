@@ -10,11 +10,13 @@ no stable API: a minor version may change any public item, and the entry says ho
   the database unavailable, a restart mid-batch, a corrupted landing file.
 - `markets-engine`: while the database is unavailable, kept files wait in the landing area up
   to the new option `collector.waiting_mib` (default 4096); at the limit no new file is
-  downloaded until commits make room. A kept file whose bytes do not match its digest is
-  refused, left in place and reported once (stage `Corrupt`) instead of being retried every
-  round, and no longer keeps the engine from becoming ready. `/metrics` answers
-  `503 recovering` until the start is complete, so freshness is reported only once the
-  committed state is recovered.
+  downloaded until commits make room. Both collectors record the digest of each first
+  version they keep (`<originals>/.sha256/<feed>/<date>/<name>`), so a kept file damaged before
+  its commit is caught. A kept file whose bytes do not match its digest is refused, left in
+  place and reported once (stage `Corrupt`) instead of being retried every round or committed,
+  and no longer keeps the engine from becoming ready. `/metrics` answers `503 recovering` until
+  the start is complete, in every phase (a stop asked for during recovery included), so
+  freshness is reported only once the committed state is recovered.
 - Breaking (Rust): `market_ingest::Limits` has the field `waiting_bytes`, and
   `market_ingest::Stage` the variant `Corrupt`.
 - `market-query` routes by the release head B. `Store::with_archive(client, archive)` reads
