@@ -15,7 +15,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 - Breaking: `markets-sizes --json` names its measured fields `rows_measured` and `raw_share` (were
   `sample_rows` and `raw_share_estimate`) and drops `raw_share_sampling_error` and
   `raw_share_method`; each chunk says how it was measured in `measured`. The share now counts
-  bytes as stored: a compressed day is read in its compressed form, without decompressing it.
+  bytes as stored: a compressed day, including rows added after it was compressed, is read
+  without decompressing it.
   Each day is read in its own statement, so the command holds one day's read lock at a time;
   `--day` and `--since` measure some days only, and `--timeout` (default 300 seconds) stops a
   statement that runs longer.

@@ -101,11 +101,12 @@ must span one UTC day.
 For quotes and trades, the command also measures the share of stored row bytes held by `raw`:
 `sum(pg_column_size(raw)) / sum(pg_column_size(row))` for each UTC day, and for the days measured
 together. It reads each day in its own statement, so it holds the read lock on one day at a time.
-A compressed day is read in its compressed form, without decompressing it (one row per batch,
-`raw` as one compressed value); an uncompressed or partially compressed day is read row by row,
-which costs a scan of that day. Each chunk in `--json` says which in `measured` (`compressed` or
-`rows`), so a day's share changes when it is compressed. The share cannot predict disk savings
-from dropping `raw`: indexes and the other columns' compression change too.
+A compressed day is read as stored, without decompressing it: its batches (one row per batch,
+`raw` as one compressed value) and any rows written to it since it was compressed. An
+uncompressed day is read row by row, which costs a scan of that day. Each chunk in `--json` says
+which in `measured` (`compressed` or `rows`), so a day's share changes when it is compressed. The
+share cannot predict disk savings from dropping `raw`: indexes and the other columns' compression
+change too.
 
 By default every retained day is measured. `--day 2026-01-05` measures one UTC day, `--since
 2026-01-05` that day and the later ones; table sizes, days held and compression totals always

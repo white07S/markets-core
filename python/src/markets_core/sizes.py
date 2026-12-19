@@ -57,11 +57,10 @@ ORDER BY c.range_start
 """
 
 # Where a chunk's rows are stored now. TimescaleDB's public views do not name a chunk's
-# compressed relation, so this reads its catalog (as of TimescaleDB 2.32). Status bit 8 marks a
-# partially compressed chunk: some of its rows are still in the chunk itself. No row: the chunk
-# is gone.
+# compressed relation, so this reads its catalog (as of TimescaleDB 2.32). No row: the chunk is
+# gone.
 _STORED = """
-SELECT c.status & 8 <> 0 AS partial, n.nspname AS compressed_schema, r.relname AS compressed_name
+SELECT n.nspname AS compressed_schema, r.relname AS compressed_name
 FROM _timescaledb_catalog.chunk c
 LEFT JOIN _timescaledb_catalog.compression_settings s ON s.relid = c.relid
 LEFT JOIN pg_class r ON r.oid = s.compress_relid
@@ -69,25 +68,35 @@ LEFT JOIN pg_namespace n ON n.oid = r.relnamespace
 WHERE c.relid = to_regclass(format('%%I.%%I', %s::text, %s::text))
 """
 
-# A compressed chunk is read in its compressed form: one row per batch of up to 1,000 rows,
-# `raw` as one compressed value, `_ts_meta_count` the rows in the batch. Nothing is decompressed.
+# A compressed chunk is read as stored, nothing decompressed: its compressed relation (one row
+# per batch of up to 1,000 rows, `raw` as one compressed value, `_ts_meta_count` the rows in the
+# batch), plus the rows written to the chunk since it was compressed, which TimescaleDB leaves in
+# the chunk itself and reads without decompressing only through `FROM ONLY`.
 _MEASURE_COMPRESSED = sql.SQL("""
-SELECT coalesce(sum(t._ts_meta_count), 0) AS rows_measured,
-       coalesce(sum(pg_column_size(t.raw)), 0) AS raw_bytes, coalesce(sum(pg_column_size(t)), 0) AS row_bytes
-FROM {} t
+SELECT coalesce(sum(rows), 0)::bigint AS rows_measured, coalesce(sum(raw), 0)::bigint AS raw_bytes,
+       coalesce(sum(bytes), 0)::bigint AS row_bytes
+FROM (
+    SELECT sum(t._ts_meta_count) AS rows, sum(pg_column_size(t.raw)) AS raw, sum(pg_column_size(t)) AS bytes
+    FROM {compressed} t
+    UNION ALL
+    SELECT count(*), sum(pg_column_size(t.raw)), sum(pg_column_size(t))
+    FROM ONLY {chunk} t
+) parts
 """)
 
+# Not `FROM ONLY` here: should the chunk be compressed after it was looked up, this still counts
+# every row, decompressing them.
 _MEASURE_ROWS = sql.SQL("""
 SELECT count(*) AS rows_measured,
        coalesce(sum(pg_column_size(t.raw)), 0) AS raw_bytes, coalesce(sum(pg_column_size(t)), 0) AS row_bytes
-FROM {} t
+FROM {chunk} t
 """)
 
 _BYTES = ("total_bytes", "table_bytes", "index_bytes", "toast_bytes")
 _MEASURED = ("rows_measured", "raw_bytes", "row_bytes")
 _METHOD = (
     "sum(pg_column_size(raw)) / sum(pg_column_size(row)) over the rows as stored: compressed chunks "
-    "in their compressed form, other chunks row by row"
+    "in their compressed form plus any rows added since, other chunks row by row"
 )
 
 
@@ -102,16 +111,15 @@ def _measure(cur: psycopg.Cursor, chunk: dict) -> dict | None:
         stored = cur.execute(_STORED, [chunk["chunk_schema"], chunk["chunk_name"]]).fetchone()
         if stored is None:
             return None
-        if stored["compressed_name"] is not None and not stored["partial"]:
-            # A partially compressed chunk holds rows in both places; only reading it through
-            # TimescaleDB, which decompresses, counts each row once.
-            query, measured = _MEASURE_COMPRESSED, "compressed"
-            name = sql.Identifier(stored["compressed_schema"], stored["compressed_name"])
+        chunk_name = sql.Identifier(chunk["chunk_schema"], chunk["chunk_name"])
+        if stored["compressed_name"] is not None:
+            measured = "compressed"
+            compressed = sql.Identifier(stored["compressed_schema"], stored["compressed_name"])
+            query = _MEASURE_COMPRESSED.format(compressed=compressed, chunk=chunk_name)
         else:
-            query, measured = _MEASURE_ROWS, "rows"
-            name = sql.Identifier(chunk["chunk_schema"], chunk["chunk_name"])
+            measured, query = "rows", _MEASURE_ROWS.format(chunk=chunk_name)
         try:
-            result = cur.execute(query.format(name)).fetchone()
+            result = cur.execute(query).fetchone()
         except psycopg.errors.UndefinedTable:
             continue  # dropped, compressed or decompressed between the two statements: look again
         return {**result, "measured": measured}
