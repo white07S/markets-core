@@ -600,9 +600,9 @@ fn review_of(writer: &mut Client, name: &str, previous: &FileVersion, replacemen
 }
 
 /// Two reviews that count from the same batch, recorded in the opposite order of their version
-/// ids and projected one at a time, replay in the order they were recorded: the order decides
-/// the scale a day's sum keeps (3.50 − 1.50 is 2.00, while 1.50 taken out first leaves nothing,
-/// and 2 added then is 2).
+/// ids and projected one at a time, replay to the same tables: they are applied in the order
+/// they were recorded. (With sums kept at the scale they reached, the order showed: 3.50 − 1.50
+/// is 2.00, while 1.50 taken out first leaves nothing and 2 added then is 2.)
 #[test]
 fn reviews_replay_in_the_order_they_were_recorded() -> Result {
     let _serial = serial();
@@ -624,6 +624,138 @@ fn reviews_replay_in_the_order_they_were_recorded() -> Result {
         "SELECT count(*) = 1 AND bool_and(quantity::text = '2.00') FROM serving_v2.venue_day",
     )?;
     replay_matches(&mut admin, &mut writer, 4)
+}
+
+/// The day breakdowns as sorted text.
+fn breakdowns(client: &mut Client) -> Result<Vec<String>> {
+    ["serving_v2.venue_day", "serving_v2.currency_day"]
+        .iter()
+        .map(|table| {
+            Ok(client
+                .query_one(
+                    &format!(
+                        "SELECT coalesce(string_agg(t::text, E'\\n' ORDER BY t::text), '') FROM {table} t"
+                    ),
+                    &[],
+                )?
+                .try_get(0)?)
+        })
+        .collect()
+}
+
+/// A store projected under schema 7, upgraded by migration 8, holds the day breakdowns that
+/// projecting its batches again from empty writes: the batch that last recomputed a day on every
+/// group row of that day, and sums without the scale the old projector kept.
+#[test]
+fn breakdowns_upgraded_by_migration_8_match_a_replay() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::empty(DATABASE)? else {
+        return Ok(());
+    };
+    let mut admin = scratch.admin()?;
+    let history: [(i32, &str); 6] = [
+        (
+            2,
+            concat!(
+                include_str!("../migrations/002_ledger.sql"),
+                include_str!("../migrations/002_events.sql"),
+                include_str!("../migrations/002_serving.sql"),
+                include_str!("../migrations/002_roles.sql"),
+            ),
+        ),
+        (3, include_str!("../migrations/003_ledger_writer.sql")),
+        (4, include_str!("../migrations/004_projector.sql")),
+        (5, include_str!("../migrations/005_schema_version_read.sql")),
+        (6, include_str!("../migrations/006_query.sql")),
+        (7, include_str!("../migrations/007_releases.sql")),
+    ];
+    admin.batch_execute(
+        "CREATE SCHEMA ingestion;
+         CREATE TABLE ingestion.schema_version (
+             version integer PRIMARY KEY,
+             checksum bytea NOT NULL CHECK (octet_length(checksum) = 32)
+         );",
+    )?;
+    for (version, sql) in history {
+        admin.batch_execute(sql)?;
+        admin.execute(
+            "INSERT INTO ingestion.schema_version VALUES ($1, sha256($2))",
+            &[&version, &sql.as_bytes()],
+        )?;
+    }
+    // Batch 1: 1.50 at 10 EUR on ZXAA. Batch 2: 2 at 20 USD on ZXBB, the same day.
+    let mut writer = scratch.writer()?;
+    let first = version(&mut writer, "upgrade-1")?;
+    commit(
+        &mut writer,
+        &first,
+        &[trade(
+            first.id,
+            &report(1, None, Lifecycle::New, (5, 6), "10", "1.50"),
+        )],
+    )?;
+    let second = version(&mut writer, "upgrade-2")?;
+    let mut fields = match trade(second.id, &report(1, None, Lifecycle::New, (7, 8), "20", "2")) {
+        Event::Trade(trade) => trade.into_fields(),
+        Event::Quote(_) => return Err("a trade fixture built a quote".into()),
+    };
+    fields.series = SeriesKeyRule::InstrumentMicCurrency.key(
+        &feed(),
+        &KeyFields {
+            source_venue: "",
+            book: "",
+            scheme: IdScheme::Isin,
+            instrument: "US0378331005",
+            mic: "ZXBB",
+            currency: "USD",
+        },
+    )?;
+    fields.price = TradePrice::Reported(Price {
+        value: "20".parse()?,
+        notation: Some(Notation::Monetary),
+        unit: PriceUnit::Currency(Currency::parse("USD")?),
+    });
+    fields.execution_venue = Some(Mic::parse("ZXBB")?);
+    commit(&mut writer, &second, &[Event::Trade(TradeEvent::new(fields)?)])?;
+    // What the projector of schema 7 left: bars of each batch, and every breakdown of the day
+    // summed again by batch 2, at the scale of its bars.
+    let available = T0 + 1_800 * SECOND;
+    admin.execute(
+        "INSERT INTO serving_v2.trade_minute (minute, series_id, unit, notation, batch_id, first_ns, last_ns,
+             open, high, low, close, execution_mic, reports, priced_first_ns, priced_last_ns, quantity,
+             priced_quantity, price_quantity, cash_turnover, last_available_ns)
+         SELECT '2026-01-05 10:00Z', e.series_id, b.unit, 'MONE', b.batch, b.at, b.at, b.price, b.price, b.price,
+                b.price, b.mic, 1, b.at, b.at, b.quantity, b.quantity, b.amount, b.amount, $1
+           FROM (VALUES ('ZXAA', 'EUR', 1, $2::bigint, 10::numeric, 1.50::numeric, 15.00::numeric),
+                        ('ZXBB', 'USD', 2, $3::bigint, 20::numeric, 2::numeric, 40::numeric))
+                AS b(mic, unit, batch, at, price, quantity, amount)
+           JOIN ref.event_series e ON e.mic = b.mic",
+        &[&available, &(T0 + 5 * SECOND), &(T0 + 7 * SECOND)],
+    )?;
+    for (table, column) in [("venue_day", "mic"), ("currency_day", "currency")] {
+        admin.execute(
+            &format!(
+                "INSERT INTO serving_v2.{table} (feed_id, batch_id, last_available_ns, pending, quotes, reports,
+                     series_count, day, unit, notation, quantity, priced_quantity, price_quantity, cash_turnover,
+                     {column})
+                 SELECT 'example', 2, $1, false, 0, 1, 1, '2026-01-05', b.unit, 'MONE', b.quantity, b.quantity,
+                        b.amount, b.amount, CASE WHEN '{column}' = 'mic' THEN b.mic ELSE b.unit END
+                   FROM (VALUES ('ZXAA', 'EUR', 1.50::numeric, 15.00::numeric),
+                                ('ZXBB', 'USD', 2::numeric, 40::numeric)) AS b(mic, unit, quantity, amount)"
+            ),
+            &[&available],
+        )?;
+    }
+    admin.execute("UPDATE ingestion.heads SET projected = 2", &[])?;
+    market_store::migrate(&mut admin)?;
+    let upgraded = breakdowns(&mut admin)?;
+    admin.batch_execute(&format!(
+        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
+        TABLES.join(", ")
+    ))?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
+    assert_eq!(breakdowns(&mut admin)?, upgraded);
+    days_match_their_minutes(&mut admin)
 }
 
 /// Whether `review` was refused as breaking the file's one chain of reviews: by the review

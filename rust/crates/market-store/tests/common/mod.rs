@@ -46,6 +46,15 @@ impl Scratch {
     /// Creates and migrates `database`; `None` without a test database URL. Refuses a cluster
     /// where the markets_* roles exist, and a database of that name that exists already.
     pub(super) fn create(database: &'static str) -> Result<Option<Self>> {
+        let Some(scratch) = Self::empty(database)? else {
+            return Ok(None);
+        };
+        migrate(&mut scratch.admin()?)?;
+        Ok(Some(scratch))
+    }
+
+    /// As [`Scratch::create`], without migrating: the caller brings the schema.
+    pub(super) fn empty(database: &'static str) -> Result<Option<Self>> {
         let Some(server_config) = config()? else {
             return Ok(None);
         };
@@ -66,13 +75,11 @@ impl Scratch {
         server.batch_execute(&format!("CREATE DATABASE {database}"))?;
         let mut config = server_config;
         config.dbname(database);
-        let scratch = Self {
+        Ok(Some(Self {
             server,
             config,
             database,
-        };
-        migrate(&mut scratch.admin()?)?;
-        Ok(Some(scratch))
+        }))
     }
 
     /// A superuser session in the scratch database.
