@@ -416,8 +416,7 @@ fn parser_fixtures(admin: &mut Client, writer: &mut Client) -> Result {
         admin,
         "SELECT price IS NULL AND missing_price IS NULL AND price_unit = 'GBP'
                 AND raw_line LIKE '%;T-0005;%'
-           FROM market.trade_reports JOIN ingestion.file_versions USING (file_version_id)
-          WHERE feed_id = 'lse-post' AND transaction_id = 'T-0005'",
+           FROM market.trade_reports WHERE feed_id = 'lse-post' AND transaction_id = 'T-0005'",
     )?;
     Ok(())
 }
