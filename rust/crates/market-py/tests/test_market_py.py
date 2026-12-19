@@ -9,6 +9,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 import pytest
+import scratch
 
 import market_py
 
@@ -235,9 +236,11 @@ def test_each_side_of_a_quote_keeps_its_unit(store, mixed):
     table = market_py.events(store, mixed, T0, END, knowledge="latest", kind="quotes").to_pydict()
     assert table["bid_unit"] == ["EUR"]
     assert table["offer_unit"] == ["USD"]
+    assert (table["bid_notation"], table["offer_notation"]) == (["MONE"], ["PERC"])
     assert "price_unit" not in table
     bars = market_py.bars(store, mixed, T0, END, knowledge="latest", kind="quotes").to_pydict()
     assert (bars["bid_unit"], bars["offer_unit"]) == (["EUR"], ["USD"])
+    assert (bars["bid_notation"], bars["offer_notation"]) == (["MONE"], ["PERC"])
 
 
 def test_a_later_chunk_that_fails_raises_a_market_error(store, wide):
@@ -259,3 +262,10 @@ def test_estimates_are_checked_with_latest_knowledge(store, trades):
     # With "latest" every row counts, its availability estimated or not.
     table = market_py.events(store, trades, T0, END, knowledge="latest", kind="trades", estimates="exclude")
     assert "dmd-minute-plus-delay/1" in table.column("available_by").to_pylist()
+
+
+def test_a_drop_without_the_create_token_drops_nothing(server, store, trades):
+    # A token no create of this run used: the scratch database is not this one's to drop.
+    with pytest.raises(scratch.SeedError, match="not made by this run"):
+        scratch.seed("drop", server, "0123456789abcdef0123456789abcdef")
+    assert market_py.events(store, trades, T0, END, knowledge="latest", kind="trades").num_rows == 3

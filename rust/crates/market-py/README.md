@@ -116,9 +116,10 @@ remote store through a tunnel. A deployment's own `markets.toml` gives the URL
 `tests/` (pytest) calls each function against a scratch database the crate's example `seed`
 creates, fills with made-up data through the ledger and the projector, and drops. They run when
 `MARKETS_TEST_DATABASE_URL` names a PostgreSQL server with TimescaleDB, as in CI. `seed` reads
-that variable itself, so the password never appears on a command line; it refuses a server
-where the database `market_py_test` or the `markets_*` roles exist, and removes only what it
-created.
+that variable itself, so the password never appears on a command line or in pytest's output;
+it refuses a server where the database `market_py_test` or the `markets_*` roles exist, tags
+what it creates with a token of the run, and the teardown drops only what carries that token,
+on the server the run started with.
 
 ```sh
 cd rust/crates/market-py

@@ -2,15 +2,16 @@
 //! four trade files and two quote files committed by the ledger and projected.
 //!
 //! ```text
-//! seed create <database>   prints the series ids: {"trades": .., "quotes": .., "mixed": .., "wide": ..}
-//! seed drop <database>     drops the database and the roles the migration made
+//! seed create <database> <token>   prints the series ids: {"trades": .., "quotes": .., "mixed": .., "wide": ..}
+//! seed drop <database> <token>     drops the database and the roles that create tagged with <token>
 //! ```
 //!
 //! The server comes from `MARKETS_TEST_DATABASE_URL`, never from the command line, where a
 //! password would show in process listings and in a failed command's message. `create` refuses
-//! a server where the database or the `markets_*` roles exist, and when it fails after creating
-//! them it drops them again: it removes only what it made. `drop` is for after a `create` that
-//! succeeded.
+//! a server where the database or the `markets_*` roles exist, tags what it made with `token`
+//! (a comment on the database and on each role), and when it fails after creating them it drops
+//! them again. `drop` drops only what carries the token: pointed at another server, or at a
+//! database another run made, it drops nothing and fails.
 //!
 //! Times are seconds after 2026-01-05T10:00Z:
 //!
@@ -22,7 +23,7 @@
 //! - `quotes-1`, available 1 ns after 90 (observed): quotes of book 42 at 5 (9.9 / 10.1), 50
 //!   (9.95 / 10.05) and 65 (10 / 10.2), each side 10, in the book's unit.
 //! - `quotes-2`, available at 90 (observed): a quote of book 43 at 30, bid 9.9 EUR and offer
-//!   10.1 USD (series `mixed`).
+//!   10.1 USD, the bid monetary (`MONE`) and the offer a percentage (`PERC`) (series `mixed`).
 //! - `trades-4`, available at 100 (observed): the instrument in USD (series `wide`), a trade
 //!   executed at 10 for 10 and one executed at 200 for 21 integer digits, wider than the
 //!   bindings' decimal columns hold.
@@ -51,7 +52,12 @@ const T0: i64 = 1_767_607_200_000_000_000;
 const SECOND: i64 = 1_000_000_000;
 
 /// The roles the migration creates; dropped with the database.
-const ROLES: &str = "markets_ingest, markets_read, markets_publish, markets_evict";
+const ROLES: [&str; 4] = [
+    "markets_ingest",
+    "markets_read",
+    "markets_publish",
+    "markets_evict",
+];
 
 fn at(seconds: i64) -> UtcNanos {
     UtcNanos::from_nanos(T0 + seconds * SECOND)
@@ -125,8 +131,9 @@ fn trade(
 }
 
 /// A quote of the book-keyed series.
-/// A quote of the book-keyed series `book`, its sides in `units` (the book's own unit when
-/// `None`).
+/// A quote of the book-keyed series `book`, its sides in `units` (the book's own unit and no
+/// notation when `None`; else each side's currency, the bid monetary and the offer a
+/// percentage, so the two sides differ in both).
 fn quote(
     (book, units): (&str, Option<(&str, &str)>),
     version: FileVersionId,
@@ -142,11 +149,11 @@ fn quote(
         mic: "",
         currency: "",
     };
-    let level = |price: &str, unit: Option<&str>| -> Result<BookLevel> {
+    let level = |price: &str, unit: Option<&str>, notation: Notation| -> Result<BookLevel> {
         Ok(BookLevel {
             price: Price {
                 value: price.parse()?,
-                notation: None,
+                notation: unit.map(|_| notation),
                 unit: match unit {
                     Some(currency) => PriceUnit::Currency(Currency::parse(currency)?),
                     None => PriceUnit::BookUnit,
@@ -161,8 +168,8 @@ fn quote(
         instrument: None,
         distributed: DistributedAt::new(at(seconds)),
         sequence: None,
-        bid: Some(level(bid, units.map(|(bid, _)| bid))?),
-        offer: Some(level(offer, units.map(|(_, offer)| offer))?),
+        bid: Some(level(bid, units.map(|(bid, _)| bid), Notation::Monetary)?),
+        offer: Some(level(offer, units.map(|(_, offer)| offer), Notation::Percentage)?),
     })?))
 }
 
@@ -326,14 +333,27 @@ fn fill(writer: &mut Client) -> Result<String> {
     ))
 }
 
-/// Creates `database` and fills it; refuses when it or the roles exist, and on a failure after
-/// creating them, drops what it created.
-fn create(server: &Config, database: &str) -> Result {
+/// The comment that marks what one `create` made.
+fn tag(token: &str) -> String {
+    format!("market-py seed {token}")
+}
+
+/// Drops `database` and the roles, without checking whose they are: for `create`'s own failure,
+/// when it made them in this run.
+fn drop_created(admin: &mut Client, database: &str) -> Result {
+    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))?;
+    admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", ROLES.join(", ")))?;
+    Ok(())
+}
+
+/// Creates `database` and fills it, tagged with `token`; refuses when it or the roles exist,
+/// and on a failure after creating them, drops what it created.
+fn create(server: &Config, database: &str, token: &str) -> Result {
     let mut admin = server.connect(NoTls)?;
     let roles: i64 = admin
         .query_one(
-            "SELECT count(*) FROM pg_roles WHERE rolname = ANY(string_to_array($1, ', '))",
-            &[&ROLES],
+            "SELECT count(*) FROM pg_roles WHERE rolname = ANY($1)",
+            &[&ROLES.as_slice()],
         )?
         .try_get(0)?;
     if roles > 0 {
@@ -341,19 +361,28 @@ fn create(server: &Config, database: &str) -> Result {
     }
     // Refused, and nothing else done, when the database exists.
     admin.batch_execute(&format!("CREATE DATABASE {database}"))?;
+    let tagged = |admin: &mut Client| -> Result {
+        // The token is checked to be hexadecimal: it can be quoted as it is.
+        admin.batch_execute(&format!("COMMENT ON DATABASE {database} IS '{}'", tag(token)))?;
+        for role in ROLES {
+            admin.batch_execute(&format!("COMMENT ON ROLE {role} IS '{}'", tag(token)))?;
+        }
+        Ok(())
+    };
     let mut config = server.clone();
     config.dbname(database);
     let filled = config
         .connect(NoTls)
         .map_err(Box::<dyn Error>::from)
-        .and_then(|mut writer| fill(&mut writer));
+        .and_then(|mut writer| fill(&mut writer))
+        .and_then(|series| tagged(&mut admin).map(|()| series));
     match filled {
         Ok(series) => {
             println!("{series}");
             Ok(())
         }
         Err(error) => {
-            if let Err(cleanup) = drop(server, database) {
+            if let Err(cleanup) = drop_created(&mut admin, database) {
                 eprintln!("could not drop what seed created: {cleanup}");
             }
             Err(error)
@@ -361,20 +390,59 @@ fn create(server: &Config, database: &str) -> Result {
     }
 }
 
-fn drop(server: &Config, database: &str) -> Result {
+/// Drops `database` and the roles when each carries `token`'s tag; drops nothing when the
+/// database exists without it.
+fn drop(server: &Config, database: &str, token: &str) -> Result {
     let mut admin = server.connect(NoTls)?;
-    admin.batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))?;
-    admin.batch_execute(&format!("DROP ROLE IF EXISTS {ROLES}"))?;
-    Ok(())
+    let tag = tag(token);
+    let database_tag: Option<Option<String>> = admin
+        .query_opt(
+            "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = $1",
+            &[&database],
+        )?
+        .map(|row| row.try_get(0))
+        .transpose()?;
+    match database_tag {
+        Some(found) if found.as_deref() != Some(tag.as_str()) => {
+            return Err(format!("{database} was not made by this run; nothing dropped").into());
+        }
+        Some(_) => admin.batch_execute(&format!("DROP DATABASE {database} WITH (FORCE)"))?,
+        None => {}
+    }
+    let mut foreign = Vec::new();
+    for role in ROLES {
+        let role_tag: Option<Option<String>> = admin
+            .query_opt(
+                "SELECT shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname = $1",
+                &[&role],
+            )?
+            .map(|row| row.try_get(0))
+            .transpose()?;
+        match role_tag {
+            Some(found) if found.as_deref() == Some(tag.as_str()) => {
+                admin.batch_execute(&format!("DROP ROLE {role}"))?;
+            }
+            Some(_) => foreign.push(role),
+            None => {}
+        }
+    }
+    if foreign.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("roles not made by this run, left: {}", foreign.join(", ")).into())
+    }
 }
 
 fn main() -> Result {
     let args: Vec<String> = std::env::args().collect();
-    let [_, action, database] = args.as_slice() else {
-        return Err("usage: seed create|drop <database>, with MARKETS_TEST_DATABASE_URL set".into());
+    let [_, action, database, token] = args.as_slice() else {
+        return Err("usage: seed create|drop <database> <token>, with MARKETS_TEST_DATABASE_URL set".into());
     };
     if !database.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
         return Err("the database name is lowercase letters and underscores".into());
+    }
+    if token.len() < 16 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the token is at least 16 hexadecimal digits".into());
     }
     // The parser's message is not shown: it can quote the URL, which may hold a password.
     let server: Config = std::env::var("MARKETS_TEST_DATABASE_URL")
@@ -382,8 +450,8 @@ fn main() -> Result {
         .parse()
         .map_err(|_| "MARKETS_TEST_DATABASE_URL is not a PostgreSQL URL")?;
     match action.as_str() {
-        "create" => create(&server, database),
-        "drop" => drop(&server, database),
+        "create" => create(&server, database, token),
+        "drop" => drop(&server, database, token),
         _ => Err(format!("unknown action {action}: create or drop").into()),
     }
 }
