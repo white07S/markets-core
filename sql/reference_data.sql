@@ -733,6 +733,18 @@ BEGIN
 END
 $$;
 
+-- Serialises a writer's own work on one key across transactions: the lock is held to the end of
+-- the transaction, so a concurrent writer that takes it waits, and then, in READ COMMITTED, reads
+-- what this one committed. The resolver (market-store) decides one reference series at a time
+-- with it. The guards take their locks in ref.run_checks.
+CREATE OR REPLACE FUNCTION ref.lock_for_check(p_key text) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM ref.require_read_committed();
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_key, 0));
+END
+$$;
+
 CREATE OR REPLACE FUNCTION ref.forbid_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -1808,7 +1820,7 @@ $$;
 DROP FUNCTION IF EXISTS ref.check_resolution(), ref.check_decision_part(), ref.check_fact_time(), ref.check_merge(),
     ref.check_identifier_scope(), ref.check_series_link(), ref.check_venue_fit(), ref.check_convention_fit(),
     ref.check_listing_fit(), ref.check_isin_fit(), ref.check_convention(), ref.check_terms_class(),
-    ref.check_relationship_override(), ref.lock_for_check(text), ref.venue_lock_key(bigint),
+    ref.check_relationship_override(), ref.venue_lock_key(bigint),
     ref.convention_lock_key(text, text, text), ref.current_link(ref.series_link);
 
 CREATE OR REPLACE TRIGGER g10_stamp BEFORE INSERT ON ref.resolution
