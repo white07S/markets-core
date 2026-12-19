@@ -1,11 +1,12 @@
 import hashlib
+import re
 import sys
 import threading
 from base64 import b64encode
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from botocore.awsrequest import AWSResponse
@@ -241,15 +242,30 @@ def test_an_object_without_metadata_or_a_clear_age_is_refused(bucket, head):
             bucket.verify(KEY, SHA.hexdigest(), len(CONTENT), MD5, legacy=False, written_before=PUT_AT)
 
 
-def test_a_row_loaded_while_its_page_was_read_is_left_for_the_next_round(bucket, tmp_path):
+def test_a_first_put_another_uploader_claimed_or_a_load_moved_is_left_for_the_next_round(bucket, tmp_path):
     store = FakeS3(bucket, checksums=False)
     _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
-    conn = database(
-        uploads.Record("unloaded_originals", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None)
-    )
-    conn.execute.return_value.fetchone.return_value = None
+    record = uploads.Record("unloaded_originals", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None)
+    conn = Database([record], answer=lambda statement: None)
     uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    (claim,) = conn.updates
+    assert "put_at IS NULL" in claim[0]
     assert store.puts == [] and recorded(conn) == []
+
+
+def test_a_receipt_follows_an_original_loaded_during_its_upload(bucket, tmp_path):
+    store = FakeS3(bucket, checksums=False)
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    record = uploads.Record("unloaded_originals", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None)
+    # Gone from unloaded_originals by the time of the receipt; loaded as a correction.
+    moved = {"unloaded_originals": None, "files": None, "file_versions": (1,)}
+    conn = Database([record], answer=lambda s: (PUT_AT,) if "SET put_at" in s else moved[table(s)])
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY]
+    expected = [(digest, "lse-pre", NAME, digest)]
+    assert recorded(conn, "unloaded_originals") == recorded(conn, "files") == expected
+    assert recorded(conn, "file_versions") == expected
+    assert len(recorded(conn)) == 3
 
 
 def test_a_put_the_store_kept_without_metadata_is_not_recorded_in_later_rounds(bucket, tmp_path):
@@ -350,25 +366,60 @@ def test_lists_all_pages_for_the_day_including_another_feed(bucket):
         stub.assert_no_pending_responses()
 
 
-def statements(conn, assignment):
-    return [c.args[1] for c in conn.execute.call_args_list if assignment in str(c.args[0])]
+class Database:
+    """A connection that answers the uploader's page query with `rows`, then nothing, and
+    every UPDATE with `answer(statement)`: by default (PUT_AT,), a row that took the change."""
+
+    def __init__(self, rows, answer=lambda statement: (PUT_AT,)):
+        self.pages = [list(rows), []]
+        self.answer = answer
+        self.updates = []  # (statement, params)
+        self.result = None
+
+    def cursor(self, row_factory=None):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        return False
+
+    def execute(self, query, params=()):
+        statement = str(query)
+        if statement.lstrip().startswith("SELECT"):
+            self.result = self.pages.pop(0)
+        else:
+            self.updates.append((statement, params))
+            self.result = self.answer(statement)
+        return self
+
+    def fetchall(self):
+        return self.result
+
+    def fetchone(self):
+        return self.result
+
+
+def table(statement):
+    return re.search(r"Identifier\('(\w+)'\)", statement)[1]
+
+
+def statements(conn, assignment, source=None):
+    return [p for s, p in conn.updates if assignment in s and source in (None, table(s))]
 
 
 def marked(conn):
-    return statements(conn, "SET put_at = coalesce(put_at, now())")
+    return statements(conn, "SET put_at = now()")
 
 
-def recorded(conn):
-    return statements(conn, "SET uploaded_at = now()")
+def recorded(conn, source=None):
+    return statements(conn, "SET uploaded_at = now()", source)
 
 
 def database(*rows):
     """The rows for one page; marking a row's first PUT records it at PUT_AT."""
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
-    cursor.execute.return_value.fetchall.side_effect = [rows, []]
-    conn.execute.return_value.fetchone.return_value = (PUT_AT,)
-    return conn
+    return Database(rows)
 
 
 def test_corrupt_local_bytes_are_never_sent(tmp_path, bucket):
@@ -377,7 +428,7 @@ def test_corrupt_local_bytes_are_never_sent(tmp_path, bucket):
     conn = database(uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None))
     with Stubber(bucket.client):
         uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
-    conn.execute.assert_not_called()
+    assert conn.updates == []
     assert path.read_bytes() == b"damaged"
 
 
@@ -393,7 +444,7 @@ def test_check_compares_all_three_inventories_without_writes(tmp_path, bucket):
     assert any("missing in S3" in p for p in problems)
     assert any("another.csv: unmatched local" in p for p in problems)
     assert any(".extra: unmatched S3" in p for p in problems)
-    conn.execute.assert_not_called()
+    assert conn.updates == []
 
 
 def test_check_requires_s3(monkeypatch, capsys):

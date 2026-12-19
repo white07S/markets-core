@@ -10,7 +10,7 @@ from pathlib import Path
 import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
 from psycopg import sql
-from psycopg.rows import class_row
+from psycopg.rows import class_row, tuple_row
 
 from markets_core import db, logs, originals
 from markets_core.s3 import Bucket, local_md5
@@ -71,31 +71,55 @@ def upload_pending(conn: psycopg.Connection, root: Path, bucket: Bucket, stop: t
                 path, key = row.local(root)
                 put_at = row.put_at
                 if put_at is None:
-                    # Committed before the PUT, so a later 412 cannot pass for an older object.
-                    marked = conn.execute(
-                        sql.SQL(
-                            "UPDATE {} SET put_at = coalesce(put_at, now())"
-                            " WHERE feed = %s AND name = %s AND sha256 = %s RETURNING put_at"
-                        ).format(sql.Identifier(row.source)),
-                        after,
-                    ).fetchone()
-                    if marked is None:
-                        # Loaded since this page was read; the next round finds it where it went.
+                    put_at = _claim_first_put(conn, row)
+                    if put_at is None:
                         continue
-                    (put_at,) = marked
                 remote = bucket.upload(
                     key, path, row.sha256, row.bytes, put_at=put_at, earlier_put=row.put_at is not None
                 )
             except (OSError, ValueError, BotoCoreError, ClientError) as error:
                 log.warning("%s %s %s: upload pending: %s", *after, error)
                 continue
-            conn.execute(
-                sql.SQL(
-                    "UPDATE {} SET uploaded_at = now(), remote_sha256 = %s"
-                    " WHERE feed = %s AND name = %s AND sha256 = %s AND uploaded_at IS NULL"
-                ).format(sql.Identifier(row.source)),
-                (remote, *after),
-            )
+            _record_upload(conn, row, remote)
+
+
+def _one(conn: psycopg.Connection, query: sql.Composable, params: tuple) -> tuple | None:
+    with conn.cursor(row_factory=tuple_row) as cur:
+        return cur.execute(query, params).fetchone()
+
+
+def _claim_first_put(conn: psycopg.Connection, row: Record) -> datetime | None:
+    """Record the first PUT, committed before it is sent so that a later 412 cannot pass for
+    an older object. None when the row has moved (it loaded since the page was read) or another
+    uploader claimed it first: that PUT may be in the bucket already, and only the next
+    round, which reads its put_at, can tell."""
+    claimed = _one(
+        conn,
+        sql.SQL(
+            "UPDATE {} SET put_at = now()"
+            " WHERE feed = %s AND name = %s AND sha256 = %s AND put_at IS NULL RETURNING put_at"
+        ).format(sql.Identifier(row.source)),
+        (row.feed, row.name, row.sha256),
+    )
+    return claimed[0] if claimed else None
+
+
+# Where a row of each source may have moved meanwhile: ingest.store moves a failed original,
+# with its upload state, to the published file or a correction once it loads.
+_MOVED_TO = {"unloaded_originals": ("files", "file_versions")}
+
+
+def _record_upload(conn: psycopg.Connection, row: Record, remote: str) -> None:
+    for source in (row.source, *_MOVED_TO.get(row.source, ())):
+        if _one(
+            conn,
+            sql.SQL(
+                "UPDATE {} SET uploaded_at = now(), remote_sha256 = %s"
+                " WHERE feed = %s AND name = %s AND sha256 = %s AND uploaded_at IS NULL RETURNING 1"
+            ).format(sql.Identifier(source)),
+            (remote, row.feed, row.name, row.sha256),
+        ):
+            return
 
 
 def upload_loop(settings: Settings, stop: threading.Event) -> None:

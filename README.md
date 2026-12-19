@@ -267,11 +267,11 @@ once against it, with a scratch bucket and database:
 2. Replace one uploaded object's bytes with others of the same length (delete it, put the new
    bytes without metadata). `originals-check <day>` must report that the `ETag` is not the MD5.
 3. For an object from before the metadata: delete one object, put its original bytes back
-   without metadata, and wait more than an hour. Then set that row's `uploaded_at` and
-   `remote_sha256` to null, leaving `put_at` as it is, and let a round run. The log must show no
-   error for it, and the row must have `uploaded_at` again. Do the same with another object
-   without waiting the hour: its row must stay pending, logged as having no
-   `x-amz-meta-sha256` after a PUT.
+   without metadata, and wait more than an hour. Then, for that row, set `uploaded_at` and
+   `remote_sha256` to null and `put_at` to the current time, as if a first PUT had been recorded
+   but never sent, and let a round run. The log must show no error for it, and the row must have
+   `uploaded_at` again. Do the same with another object without waiting the hour: its row must
+   stay pending, logged as having no `x-amz-meta-sha256` after a PUT.
 
 ## Configuration
 
