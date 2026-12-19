@@ -257,3 +257,47 @@ fn a_feed_or_day_folder_linked_inside_the_root_is_refused_when_landing() {
         Err(LandingError::Unsafe(_))
     ));
 }
+
+#[test]
+fn a_first_version_whose_bytes_changed_after_it_was_kept_is_refused_when_read() {
+    // Nothing else holds its digest yet (the database was away): the landing area must.
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let kept = landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    fs::write(&kept.path, b"abd").unwrap();
+    for found in [
+        landing.scan(&feed()).unwrap().found.remove(0),
+        landing.first_version(&feed(), date(), &name()).unwrap().unwrap(),
+    ] {
+        assert!(
+            matches!(Landing::read(&found), Err(LandingError::Mismatch(_))),
+            "{found:?}"
+        );
+    }
+    // The digest is kept apart from the day folders, which hold only the files.
+    assert_eq!(listing(&root.path().join("lse-pre/2026-01-05")), [NAME]);
+    assert_eq!(listing(root.path()), [".sha256", "lse-pre"]);
+}
+
+#[test]
+fn a_damaged_digest_record_refuses_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let record = root.path().join(".sha256/lse-pre/2026-01-05").join(NAME);
+    fs::write(&record, "not a digest\n").unwrap();
+    let found = landing.first_version(&feed(), date(), &name()).unwrap().unwrap();
+    assert!(matches!(Landing::read(&found), Err(LandingError::Mismatch(_))));
+}
+
+#[test]
+fn a_first_version_without_a_digest_record_is_read_as_it_is() {
+    // Kept by another writer (the Python collector), or by an older version of this one.
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("lse-pre/2026-01-05");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(NAME), b"abc").unwrap();
+    let landing = Landing::new(root.path());
+    let found = landing.first_version(&feed(), date(), &name()).unwrap().unwrap();
+    assert_eq!(Landing::read(&found).unwrap().1.to_string(), ABC);
+}

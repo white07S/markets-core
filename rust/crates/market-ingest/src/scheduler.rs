@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::UNIX_EPOCH;
@@ -249,6 +250,8 @@ struct Item {
     received: ReceivedAt,
     listed: Option<UtcNanos>,
     bytes: Vec<u8>,
+    /// What it counts against `waiting_bytes` until it is done with.
+    counted: u64,
 }
 
 /// A kept file to queue again from the landing area.
@@ -257,7 +260,7 @@ struct Again {
     found: Found,
     received: Option<ReceivedAt>,
     listed: Option<UtcNanos>,
-    /// Its size, counted against `waiting_bytes` while it waits.
+    /// What it counts against `waiting_bytes` until it is done with.
     bytes: u64,
 }
 
@@ -276,6 +279,11 @@ pub struct Scheduler<'a, A, L, C> {
     first_listed: Mutex<HashMap<(usize, FileDate, FileName), UtcNanos>>,
     /// Held for the length of a run: one run at a time.
     running: Mutex<()>,
+    /// Bytes of the kept files this run has taken on and not done with (committed, quarantined,
+    /// found committed, or refused as corrupt), wherever each is meanwhile: queued, being
+    /// handled, or waiting to be offered again. One counter, so a file moving from one place to
+    /// another is never missed by a check.
+    waiting: AtomicU64,
 }
 
 /// Locks a mutex whose holders never panic while holding it (each critical section here only
@@ -343,6 +351,7 @@ where
             discovered: Mutex::default(),
             first_listed: Mutex::default(),
             running: Mutex::new(()),
+            waiting: AtomicU64::new(0),
         }
     }
 
@@ -378,6 +387,7 @@ where
         let queue = &self.queue;
         lock(&self.discovered).clear();
         lock(&self.first_listed).clear();
+        self.waiting.store(0, Ordering::SeqCst);
         queue.reopen();
         let report = Mutex::new(Report::default());
         let again: Mutex<Vec<Again>> = Mutex::new(Vec::new());
@@ -461,6 +471,7 @@ where
                     received: None,
                     listed: None,
                 };
+                self.take_on(again.bytes);
                 if self.requeue(again, queue, report, retry) {
                     let mut report = lock(report);
                     report.recovered = report.recovered.saturating_add(1);
@@ -501,6 +512,7 @@ where
                 Self::fail(report, &source.feed, Some(&again.found.name), stage, message);
                 if stage == Stage::Corrupt {
                     // Offering it again cannot change its bytes; it waits for someone to look.
+                    self.done_with(again.bytes);
                     return false;
                 }
             }
@@ -537,6 +549,7 @@ where
             received,
             listed: again.listed,
             bytes,
+            counted: again.bytes,
         })
     }
 
@@ -590,6 +603,7 @@ where
                         };
                         // Taken on by this run from here: queued now, or retried each round.
                         lock(queued).insert(key);
+                        self.take_on(again_item.bytes);
                         self.requeue(again_item, queue, report, again);
                     }
                     Ok(None) => {
@@ -609,7 +623,7 @@ where
             for _ in 0..downloaders {
                 scope.spawn(|| {
                     loop {
-                        if self.waiting(queue, again) >= self.limits.waiting_bytes.get() {
+                        if self.waiting() >= self.limits.waiting_bytes.get() {
                             self.hold_back(&work, report);
                             break;
                         }
@@ -626,14 +640,27 @@ where
         });
     }
 
-    /// Bytes of kept files this run holds uncommitted: queued or being handled, and waiting for
-    /// the next round after a failed read or commit. A file being moved from one to the other
-    /// may be counted twice, never missed.
-    fn waiting(&self, queue: &ByteQueue<Item>, again: &Mutex<Vec<Again>>) -> u64 {
-        let retrying = lock(again)
-            .iter()
-            .fold(0_u64, |sum, again| sum.saturating_add(again.bytes));
-        queue.usage().bytes.saturating_add(retrying)
+    /// Bytes of the kept files this run holds and has not done with.
+    fn waiting(&self) -> u64 {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Counts a kept file this run takes on against `waiting_bytes`.
+    fn take_on(&self, bytes: u64) {
+        let _ = self
+            .waiting
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                Some(held.saturating_add(bytes))
+            });
+    }
+
+    /// Stops counting a file this run is done with.
+    fn done_with(&self, bytes: u64) {
+        let _ = self
+            .waiting
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                Some(held.saturating_sub(bytes))
+            });
     }
 
     /// Leaves the round's remaining downloads to the feed's catalogue, reporting each feed once.
@@ -708,15 +735,20 @@ where
             path: kept.path,
             received,
             listed: Some(listed),
+            counted: size(&bytes),
             bytes,
         };
         let length = size(&item.bytes);
+        self.take_on(length);
         match queue.push(item.source, item, length) {
             Ok(()) => true,
-            Err(_) => fail(
-                Stage::Land,
-                &"the queue closed; the file stays kept and is recovered at the next start",
-            ),
+            Err(_) => {
+                self.done_with(length);
+                fail(
+                    Stage::Land,
+                    &"the queue closed; the file stays kept and is recovered at the next start",
+                )
+            }
         }
     }
 
@@ -725,6 +757,7 @@ where
         while let Some((item, length)) = queue.pop() {
             match self.handle(&item) {
                 Ok(done) => {
+                    self.done_with(item.counted);
                     let mut report = lock(report);
                     let count = match done {
                         Done::Committed => &mut report.committed,
@@ -745,7 +778,7 @@ where
                         },
                         received: Some(item.received),
                         listed: item.listed,
-                        bytes: length,
+                        bytes: item.counted,
                     });
                 }
             }

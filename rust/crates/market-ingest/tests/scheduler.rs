@@ -779,3 +779,65 @@ fn a_kept_file_whose_bytes_do_not_match_its_digest_is_refused_once_and_left_in_p
     assert_eq!(fs::read(&damaged).unwrap(), b"not what was kept");
     assert_each_committed_once(&ledger, 0..1);
 }
+
+#[test]
+fn a_kept_file_damaged_before_its_commit_is_refused_not_committed() {
+    // The database is away: the file is kept, not committed.
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let ledger = FakeLedger::new(Fault::Down);
+    run(&feed, &landing, &ledger, 1);
+    assert!(ledger.committed().is_empty());
+    // Its bytes change on disk (a price, say); then the engine restarts with the database back.
+    let path = root
+        .path()
+        .join("lse-pre/2026-01-05")
+        .join(file(0).0.name.as_str());
+    let damaged = fs::read_to_string(&path).unwrap().replace(";10;", ";19;");
+    fs::write(&path, &damaged).unwrap();
+    ledger.set_fault(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    let mut corrupt = 0;
+    let report = scheduler.run(|report| {
+        corrupt += report
+            .failures
+            .iter()
+            .filter(|f| f.stage == Stage::Corrupt)
+            .count();
+        report.rounds < 3
+    });
+    assert_eq!(corrupt, 1, "{report:?}");
+    assert!(ledger.committed().is_empty(), "the damaged bytes were committed");
+    assert_eq!(fs::read_to_string(&path).unwrap(), damaged, "left as found");
+}
+
+#[test]
+fn a_file_moving_between_the_queue_and_the_retry_list_always_counts_against_the_limit() {
+    // One file may wait: once it is kept, no round may download another, however the failing
+    // commits of many workers interleave with the rounds' checks.
+    for _ in 0..20 {
+        let root = tempfile::tempdir().unwrap();
+        let landing = Landing::new(root.path());
+        let feed = Feed::new(0..3);
+        let size = file(0).1.len() as u64;
+        let ledger = FakeLedger::new(Fault::Down);
+        let sources = [Source {
+            feed: feed.feed.id.clone(),
+            adapter: &feed,
+        }];
+        let clock = clock();
+        let limits = Limits {
+            waiting_bytes: NonZeroU64::new(size).unwrap(),
+            ..limits(1, 8, 64, 1 << 20)
+        };
+        let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits);
+        let report = scheduler.run(|report| report.rounds < 300);
+        assert_eq!(report.landed, 1, "{report:?}");
+    }
+}

@@ -126,3 +126,18 @@ def test_replaying_any_kept_version_needs_no_write(tmp_path, monkeypatch):
     second[0].write_bytes(b"damaged")
     with pytest.raises(OSError, match="does not match"):
         keep(*args, b"two")
+
+
+def test_a_first_version_gets_a_record_of_its_digest_for_the_rust_engine(tmp_path):
+    # rust/crates/market-ingest/src/landing.rs reads it to refuse a file damaged after keeping.
+    path, digest = originals.keep(tmp_path, "lse-pre", "2026-01-05", "a.csv", b"abc")
+    record = tmp_path / ".sha256" / "lse-pre" / "2026-01-05" / "a.csv"
+    assert record.read_text() == digest + "\n"
+    assert sorted(p.name for p in path.parent.iterdir()) == ["a.csv"]
+    # A changed resend is an alternate, whose digest is in its name: the record stays.
+    originals.keep(tmp_path, "lse-pre", "2026-01-05", "a.csv", b"abd")
+    assert record.read_text() == digest + "\n"
+    # A first version kept before records existed gets one when it is resent.
+    record.unlink()
+    originals.keep(tmp_path, "lse-pre", "2026-01-05", "a.csv", b"abc")
+    assert record.read_text() == digest + "\n"

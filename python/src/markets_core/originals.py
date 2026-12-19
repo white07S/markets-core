@@ -8,6 +8,11 @@ identical file is a no-op; one whose bytes differ is kept beside the first as `<
 The three parts of the path come from the feed's catalogue, so each is checked: a feed id or a
 file name is one plain path component, a date is YYYY-MM-DD, and neither the directories
 nor the originals may be symbolic links.
+
+The digest of each first version is recorded at `<dir>/.sha256/<feed>/<date>/<name>` (hex, one
+line), so that a file damaged after it was kept, before anything committed its digest, is
+refused rather than read as the file (the Rust engine checks it: market-ingest's landing.rs).
+An alternate version carries its digest in its name.
 """
 
 import hashlib
@@ -34,6 +39,8 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
     # might have stopped between the link and the directory sync.
     if path.exists(follow_symlinks=False) and _sha256(path) == digest:
         _fsync_dir(folder)
+        if not _record_path(root, feed, date, name).exists(follow_symlinks=False):
+            _record(root, feed, date, name, digest)
         return path, digest
     if alternate.exists(follow_symlinks=False):
         _verify(alternate, digest)
@@ -52,7 +59,34 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
     finally:
         Path(tmp).unlink(missing_ok=True)
     _fsync_dir(folder)
+    if path == folder / name:
+        _record(root, feed, date, name, digest)
     return path, digest
+
+
+def _record_path(root: Path, feed: str, date: str, name: str) -> Path:
+    return root.absolute() / ".sha256" / feed / date / name
+
+
+def _record(root: Path, feed: str, date: str, name: str, digest: str) -> None:
+    """Records `digest` as that of the first version of `name`, durably, replacing any record."""
+    record = _record_path(root, feed, date, name)
+    folders = (record.parent.parent.parent, record.parent.parent, record.parent)
+    for directory in folders:
+        if directory.is_symlink():
+            raise UnsafePath(f"{directory}: refusing a symbolic link")
+    record.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=record.parent, prefix=f".{name}.", suffix=".part")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(digest + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, record)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    for directory in (*reversed(folders), root.absolute()):
+        _fsync_dir(directory)
 
 
 def locate(root: Path, feed: str, day: str, name: str, digest: str) -> Path:

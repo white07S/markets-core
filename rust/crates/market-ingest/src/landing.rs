@@ -12,6 +12,15 @@
 //! The three parts of the path come from the feed's catalogue, so each is checked: the feed id
 //! and the file name are one plain path component each, the date is `YYYY-MM-DD`, and the
 //! folder must lie under the root. A symbolic link where a kept file should be is refused.
+//!
+//! **Digest records.** An alternate version carries its digest in its name; a first version
+//! does not, and until the ledger has committed it nothing else holds that digest. So each first
+//! version kept here gets a record of its digest at `<root>/.sha256/<feed>/<date>/<name>`
+//! (hexadecimal, one line), written durably after the file's link and before [`Landing::keep`]
+//! returns, in a tree of its own so the day folders hold only files. [`Landing::read`] refuses a
+//! first version whose bytes do not match its record, or whose record is damaged. A first
+//! version without a record (kept by the Python collector, by an older version of this one, or
+//! by a keep cut short between the link and the record) is read as it is.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -145,6 +154,9 @@ pub struct Landing {
     root: PathBuf,
 }
 
+/// The folder under the root that holds the digest records of first versions.
+const RECORDS: &str = ".sha256";
+
 /// Makes temporary names unique within the process; the process id makes them unique between
 /// processes, and `create_new` catches anything else.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -183,6 +195,9 @@ impl Landing {
         // have stopped between the link and the directory sync, hence the sync.
         if regular_file(&path)? && sha256_of(&path)? == digest {
             sync_up(&folder)?;
+            if !exists(&self.record_folder(feed, date)?.join(name.as_str()))? {
+                self.write_record(feed, date, name, digest)?;
+            }
             return Ok(Kept { path, sha256: digest });
         }
         if exists(&alternate)? {
@@ -199,6 +214,9 @@ impl Landing {
         let kept = linked?;
         removed?;
         sync_up(&folder)?;
+        if kept == path {
+            self.write_record(feed, date, name, digest)?;
+        }
         Ok(Kept {
             path: kept,
             sha256: digest,
@@ -358,10 +376,50 @@ impl Landing {
         }
         let bytes = fs::read(&found.path).map_err(io_error(&found.path))?;
         let digest = Sha256::from_bytes(sha2::Sha256::digest(&bytes).into());
-        match found.expected {
-            Some(expected) if expected != digest => Err(LandingError::Mismatch(found.path.clone())),
-            Some(_) | None => Ok((bytes, digest)),
+        let recorded = recorded_digest(found)?;
+        let differs = |expected: Option<Sha256>| expected.is_some_and(|expected| expected != digest);
+        if differs(found.expected) || differs(recorded) {
+            return Err(LandingError::Mismatch(found.path.clone()));
         }
+        Ok((bytes, digest))
+    }
+
+    /// The folder of the digest records of `feed` on `date`. Its parts are checked as a kept
+    /// file's are, and none of its folders may be a link.
+    fn record_folder(&self, feed: &FeedId, date: FileDate) -> Result<PathBuf, LandingError> {
+        plain_component("feed", feed.as_str())?;
+        let records = self.root.join(RECORDS);
+        let feed_folder = records.join(feed.as_str());
+        let folder = feed_folder.join(date.to_string());
+        for part in [&records, &feed_folder, &folder] {
+            real_folder(part)?;
+        }
+        Ok(folder)
+    }
+
+    /// Records `digest` as that of the first version of `name`, durably, replacing any record.
+    fn write_record(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+        digest: Sha256,
+    ) -> Result<(), LandingError> {
+        let folder = self.record_folder(feed, date)?;
+        create_dirs(&folder)?;
+        let folder = self.record_folder(feed, date)?;
+        let (temporary, mut file) = temporary_file(&folder, name)?;
+        let target = folder.join(name.as_str());
+        let written = file
+            .write_all(format!("{digest}\n").as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temporary, &target))
+            .map_err(io_error(&temporary));
+        if written.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        written?;
+        sync_up(&folder)
     }
 
     /// The folder of `<feed>/<date>`, checked to lie under the root; created if `create`.
@@ -395,6 +453,33 @@ impl Landing {
         }
         Ok(folder)
     }
+}
+
+/// The digest recorded for a first version when it was kept, if there is a record: at
+/// `<root>/.sha256/<feed>/<date>/<name>` for a file at `<root>/<feed>/<date>/<name>`. An
+/// alternate version has none (its name carries its digest). A record that is not a regular
+/// file holding one digest refuses the file: [`LandingError::Mismatch`].
+fn recorded_digest(found: &Found) -> Result<Option<Sha256>, LandingError> {
+    let is_first = found.path.file_name().and_then(OsStr::to_str) == Some(found.name.as_str());
+    let day = found.path.parent();
+    let feed = day.and_then(Path::parent);
+    let (Some(day), Some(feed), Some(root), true) = (day, feed, feed.and_then(Path::parent), is_first) else {
+        return Ok(None);
+    };
+    let (Some(day), Some(feed)) = (day.file_name(), feed.file_name()) else {
+        return Ok(None);
+    };
+    let record = root.join(RECORDS).join(feed).join(day).join(found.name.as_str());
+    let damaged = || LandingError::Mismatch(found.path.clone());
+    match fs::symlink_metadata(&record) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(damaged()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(&record)(error)),
+    }
+    let text = fs::read_to_string(&record).map_err(|_| damaged())?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    Sha256::parse_hex(line).map(Some).map_err(|_| damaged())
 }
 
 /// Whether `path` is a folder (false if absent); [`LandingError::Unsafe`] for a link or
