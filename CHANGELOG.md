@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
 - Both collectors leave the feeds' daily archives (`<MIC>-<pre|post>-<YYYY-MM-DD>.csv.gz`) out of the files to
   take in, instead of listing them each round and refusing them; they count them as
   `archives_listed` (the engine's round log, and a debug line in `markets-collect`).
