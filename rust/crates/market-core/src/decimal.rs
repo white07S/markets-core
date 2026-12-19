@@ -312,6 +312,95 @@ impl fmt::Display for Decimal {
     }
 }
 
+/// An exact running sum of decimals, held at the largest scale with room for every value a
+/// [`Decimal`] can be, so that no partial sum has to fit: only [`DecimalSum::total`] does. Terms
+/// can be added and taken out in any order with the same result, where adding them one by one
+/// with [`Decimal::checked_add`] can fail on a partial sum that needs more than 28 digits even
+/// when the total does not.
+///
+/// The total's scale is the largest scale of the terms, as for a chain of `checked_add`.
+///
+/// ```
+/// use market_core::{Decimal, DecimalSum};
+///
+/// let big: Decimal = "1000000000000000000000000000".parse()?;
+/// let mut sum = DecimalSum::default();
+/// for term in ["0.1", "0.9"] {
+///     sum.add(term.parse()?)?;
+/// }
+/// sum.add(big)?;
+/// // Taking 0.1 out first would need 29 digits on the way; the total needs 28.
+/// for term in ["0.1", "0.9"] {
+///     sum.sub(term.parse()?)?;
+/// }
+/// assert_eq!(sum.total()?, big);
+/// # Ok::<(), market_core::DecimalError>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecimalSum {
+    negative: bool,
+    /// The magnitude at scale [`MAX_SCALE`].
+    magnitude: U256,
+    scale: u8,
+}
+
+impl DecimalSum {
+    /// Adds `value`.
+    ///
+    /// # Errors
+    /// [`DecimalError::TooManyDigits`] if the running sum would leave 256 bits, which takes more
+    /// than 2^64 terms.
+    pub fn add(&mut self, value: Decimal) -> Result<(), DecimalError> {
+        self.scale = self.scale.max(value.scale);
+        let term = Wide::aligned(value, MAX_SCALE);
+        if self.negative == term.negative || self.magnitude == U256::default() {
+            if self.magnitude == U256::default() {
+                self.negative = term.negative;
+            }
+            self.magnitude = self
+                .magnitude
+                .checked_add(term.magnitude)
+                .ok_or(DecimalError::TooManyDigits)?;
+        } else if self.magnitude >= term.magnitude {
+            self.magnitude = self.magnitude.sub(term.magnitude);
+        } else {
+            self.negative = term.negative;
+            self.magnitude = term.magnitude.sub(self.magnitude);
+        }
+        Ok(())
+    }
+
+    /// Takes `value` out.
+    ///
+    /// # Errors
+    /// As for [`DecimalSum::add`].
+    pub fn sub(&mut self, value: Decimal) -> Result<(), DecimalError> {
+        self.add(value.negated())
+    }
+
+    /// The sum as a decimal at the largest scale of its terms (fewer digits after the point
+    /// only where trailing zeros must go for it to fit).
+    ///
+    /// # Errors
+    /// [`DecimalError::TooManyDigits`] when the sum needs more than 28 significant digits.
+    pub fn total(&self) -> Result<Decimal, DecimalError> {
+        let mut magnitude = self.magnitude;
+        // Every term has at most `scale` digits after the point, so these divisions are exact.
+        for _ in self.scale..MAX_SCALE {
+            let (quotient, remainder) = magnitude.div_rem_10();
+            if remainder != 0 {
+                return Err(DecimalError::TooManyFractionDigits);
+            }
+            magnitude = quotient;
+        }
+        Wide {
+            negative: self.negative && magnitude != U256::default(),
+            magnitude,
+        }
+        .fit(self.scale)
+    }
+}
+
 /// An exact intermediate result: a sign and a 256-bit magnitude. Every sum of two aligned
 /// operands (below 2 × 10^56) and every product of two mantissas (below 10^56) fits, so no
 /// intermediate overflows before trailing zeros can be dropped.
@@ -365,7 +454,7 @@ impl Wide {
 }
 
 /// An unsigned 256-bit integer, as two 128-bit halves. Ordering compares `high` first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct U256 {
     high: u128,
     low: u128,
@@ -412,6 +501,16 @@ impl U256 {
             high: self.high.wrapping_add(other.high).wrapping_add(u128::from(carry)),
             low,
         }
+    }
+
+    /// `self + other`, or `None` beyond 2^256.
+    fn checked_add(self, other: Self) -> Option<Self> {
+        let (low, carry) = self.low.overflowing_add(other.low);
+        let high = self
+            .high
+            .checked_add(other.high)?
+            .checked_add(u128::from(carry))?;
+        Some(Self { high, low })
     }
 
     /// `self - other` for `self >= other`.

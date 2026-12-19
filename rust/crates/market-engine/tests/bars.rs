@@ -295,10 +295,18 @@ fn a_spread_beyond_28_digits_is_an_error() {
     assert!(quote_bars(UtcNanos::from_nanos(T0), &[&wide]).is_err());
 }
 
-/// An optional amount of up to six digits and four decimals, any sign.
+/// An optional amount of any sign, with up to 28 significant digits and up to 28 after the point.
 fn amount() -> impl Strategy<Value = Option<Decimal>> {
-    proptest::option::of((-999_999_i128..1_000_000, 0_u8..5))
-        .prop_map(|parts| parts.map(|(mantissa, scale)| Decimal::from_parts(mantissa, scale).unwrap()))
+    let largest = 9_999_999_999_999_999_999_999_999_999_i128;
+    // Mostly a few digits, sometimes nearly all 28, so partial sums cross the limit.
+    let digits = prop_oneof![8 => 1_u32..=8, 1 => 24_u32..=28];
+    proptest::option::of((-largest..=largest, 0_u8..=28, digits)).prop_map(|parts| {
+        parts.map(|(mantissa, scale, digits)| {
+            // Keep `digits` significant digits, so small and large values both occur.
+            let mantissa = mantissa % 10_i128.pow(digits);
+            Decimal::from_parts(mantissa, scale).unwrap()
+        })
+    })
 }
 
 fn bar() -> impl Strategy<Value = TradeBar> {
@@ -330,41 +338,67 @@ fn values(sums: &DaySums) -> [(Option<Decimal>, u64); 4] {
 
 proptest! {
     /// Taking bars out of a day's sums leaves what adding only the others gives: the same
-    /// reports, the same values, and a sum absent exactly when no remaining bar gives one.
+    /// reports, the same values, and a sum absent exactly when no remaining bar gives one. It
+    /// fails only when the bars kept do not fit either, whatever the partial sums would need.
     #[test]
     fn day_sums_take_bars_out_exactly(
         bars in proptest::collection::vec((bar(), any::<bool>()), 0..30),
     ) {
+        let all: Vec<&TradeBar> = bars.iter().map(|(bar, _)| bar).collect();
+        let removed: Vec<&TradeBar> = bars.iter().filter(|(_, keep)| !keep).map(|(bar, _)| bar).collect();
+        let kept_bars: Vec<&TradeBar> = bars.iter().filter(|(_, keep)| *keep).map(|(bar, _)| bar).collect();
         let mut delta = DaySums::default();
-        for (bar, _) in &bars {
-            delta.add(bar).unwrap();
+        if delta.apply(&[], &all).is_err() {
+            // All the bars together do not fit: there is nothing to take out of.
+            return Ok(());
         }
         let mut kept = DaySums::default();
-        for (bar, keep) in &bars {
-            if *keep {
-                kept.add(bar).unwrap();
-            } else {
-                delta.remove(bar).unwrap();
-            }
+        let kept_fits = kept.apply(&[], &kept_bars);
+        let taken_out = delta.apply(&removed, &[]);
+        prop_assert_eq!(kept_fits.is_ok(), taken_out.is_ok());
+        if taken_out.is_ok() {
+            prop_assert_eq!(delta.reports, kept.reports);
+            prop_assert_eq!(values(&delta), values(&kept));
         }
-        prop_assert_eq!(delta.reports, kept.reports);
-        prop_assert_eq!(values(&delta), values(&kept));
     }
+}
+
+fn quantity_bar(quantity: &str) -> TradeBar {
+    TradeBar {
+        first: UtcNanos::from_nanos(T0),
+        last: UtcNanos::from_nanos(T0),
+        reports: 1,
+        prices: None,
+        quantity: Some(dec(quantity)),
+        priced_quantity: None,
+        price_quantity: None,
+        cash_turnover: None,
+        last_available: UtcNanos::from_nanos(T0),
+    }
+}
+
+/// Bars of 0.1, 0.9 and 10^27 sum to a value that fits, and so does 10^27 alone, but taking 0.1
+/// out first, one bar at a time, would need 29 digits: the change is applied as one.
+#[test]
+fn day_sums_take_out_bars_whose_partial_sums_would_not_fit() {
+    let bars = [
+        quantity_bar("0.1"),
+        quantity_bar("0.9"),
+        quantity_bar("1000000000000000000000000000"),
+    ];
+    let [small, other, big] = &bars;
+    let mut sums = DaySums::default();
+    sums.apply(&[], &[small, other, big]).unwrap();
+    assert_eq!(sums.quantity.sum, Some(dec("1000000000000000000000000001")));
+    // One bar at a time, the first step does not fit.
+    assert!(sums.quantity.sum.unwrap().checked_sub(dec("0.1")).is_err());
+    sums.apply(&[small, other], &[]).unwrap();
+    assert_eq!(sums.quantity.sum, Some(dec("1000000000000000000000000000")));
+    assert_eq!((sums.reports, sums.quantity.bars), (1, 1));
 }
 
 /// A bar that was never added cannot be taken out.
 #[test]
 fn day_sums_refuse_a_bar_never_added() {
-    let bar = TradeBar {
-        first: UtcNanos::from_nanos(T0),
-        last: UtcNanos::from_nanos(T0),
-        reports: 1,
-        prices: None,
-        quantity: Some(dec("1")),
-        priced_quantity: None,
-        price_quantity: None,
-        cash_turnover: None,
-        last_available: UtcNanos::from_nanos(T0),
-    };
-    assert!(DaySums::default().remove(&bar).is_err());
+    assert!(DaySums::default().apply(&[&quantity_bar("1")], &[]).is_err());
 }

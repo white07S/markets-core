@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use market_core::{
-    BookLevel, Currency, Decimal, DecimalError, Mic, Notation, PriceUnit, QuoteEvent, SeriesId, SeriesKey,
-    TradeEvent, TradePrice, UtcNanos,
+    BookLevel, Currency, Decimal, DecimalError, DecimalSum, Mic, Notation, PriceUnit, QuoteEvent, SeriesId,
+    SeriesKey, TradeEvent, TradePrice, UtcNanos,
 };
 
 /// Nanoseconds in a minute.
@@ -543,25 +543,29 @@ pub struct Counted {
 }
 
 impl Counted {
-    fn add(&mut self, value: Option<Decimal>) -> Result<(), BarError> {
-        if let Some(value) = value {
-            self.sum = add(self.sum, Some(value))?;
-            self.bars = count(self.bars, 1)?;
+    /// Takes the values of `removed` out and adds those of `added`, as one exact sum: no
+    /// partial result has to fit, only the outcome.
+    fn apply(
+        &mut self,
+        removed: impl Iterator<Item = Option<Decimal>>,
+        added: impl Iterator<Item = Option<Decimal>>,
+    ) -> Result<(), BarError> {
+        let mut sum = DecimalSum::default();
+        if let Some(held) = self.sum {
+            sum.add(held)?;
         }
-        Ok(())
-    }
-
-    fn remove(&mut self, value: Option<Decimal>) -> Result<(), BarError> {
-        let Some(value) = value else {
-            return Ok(());
-        };
-        let sum = self.sum.ok_or(BarError::Count)?;
-        self.bars = self.bars.checked_sub(1).ok_or(BarError::Count)?;
-        self.sum = if self.bars == 0 {
-            None
-        } else {
-            Some(sum.checked_sub(value)?)
-        };
+        let mut bars = i128::from(self.bars);
+        for value in removed.flatten() {
+            sum.sub(value)?;
+            bars = bars.checked_sub(1).ok_or(BarError::Count)?;
+        }
+        for value in added.flatten() {
+            sum.add(value)?;
+            bars = bars.checked_add(1).ok_or(BarError::Count)?;
+        }
+        // A bar taken out that was never added leaves the count below zero.
+        self.bars = u64::try_from(bars).map_err(|_| BarError::Count)?;
+        self.sum = if self.bars == 0 { None } else { Some(sum.total()?) };
         Ok(())
     }
 }
@@ -584,29 +588,40 @@ pub struct DaySums {
 }
 
 impl DaySums {
-    /// Adds a bar.
+    /// Takes the bars `removed` out and adds the bars `added`, as one change: a sum fails only
+    /// if its outcome does not fit, whatever the partial sums on the way would need.
     ///
     /// # Errors
-    /// A sum that does not fit.
-    pub fn add(&mut self, bar: &TradeBar) -> Result<(), BarError> {
-        self.reports = count(self.reports, bar.reports)?;
-        self.quantity.add(bar.quantity)?;
-        self.priced_quantity.add(bar.priced_quantity)?;
-        self.price_quantity.add(bar.price_quantity)?;
-        self.cash_turnover.add(bar.cash_turnover)
-    }
-
-    /// Takes out a bar added before.
-    ///
-    /// # Errors
-    /// [`BarError::Count`] when the sums cannot hold the bar (it was never added); a difference
-    /// that does not fit.
-    pub fn remove(&mut self, bar: &TradeBar) -> Result<(), BarError> {
-        self.reports = self.reports.checked_sub(bar.reports).ok_or(BarError::Count)?;
-        self.quantity.remove(bar.quantity)?;
-        self.priced_quantity.remove(bar.priced_quantity)?;
-        self.price_quantity.remove(bar.price_quantity)?;
-        self.cash_turnover.remove(bar.cash_turnover)
+    /// [`BarError::Count`] when a bar taken out was never added; a sum whose outcome does not
+    /// fit.
+    pub fn apply(&mut self, removed: &[&TradeBar], added: &[&TradeBar]) -> Result<(), BarError> {
+        let mut reports = i128::from(self.reports);
+        for bar in removed {
+            reports = reports
+                .checked_sub(i128::from(bar.reports))
+                .ok_or(BarError::Count)?;
+        }
+        for bar in added {
+            reports = reports
+                .checked_add(i128::from(bar.reports))
+                .ok_or(BarError::Count)?;
+        }
+        let pick = |field: fn(&TradeBar) -> Option<Decimal>| {
+            (
+                removed.iter().map(move |bar| field(bar)),
+                added.iter().map(move |bar| field(bar)),
+            )
+        };
+        let (out, into) = pick(|bar| bar.quantity);
+        self.quantity.apply(out, into)?;
+        let (out, into) = pick(|bar| bar.priced_quantity);
+        self.priced_quantity.apply(out, into)?;
+        let (out, into) = pick(|bar| bar.price_quantity);
+        self.price_quantity.apply(out, into)?;
+        let (out, into) = pick(|bar| bar.cash_turnover);
+        self.cash_turnover.apply(out, into)?;
+        self.reports = u64::try_from(reports).map_err(|_| BarError::Count)?;
+        Ok(())
     }
 }
 
@@ -614,21 +629,23 @@ fn breakdown<K: Ord>(
     bars: &[SeriesBar<'_>],
     key_of: impl Fn(&TradeBarKey) -> Option<K>,
 ) -> Result<BTreeMap<K, Breakdown>, BarError> {
-    let mut groups: BTreeMap<K, (DaySums, UtcNanos, BTreeSet<SeriesId>)> = BTreeMap::new();
+    let mut groups: BTreeMap<K, (Vec<&TradeBar>, UtcNanos, BTreeSet<SeriesId>)> = BTreeMap::new();
     for &(series, key, bar) in bars {
         let Some(group) = key_of(key) else {
             continue;
         };
-        let (sums, available, members) = groups
+        let (held, available, members) = groups
             .entry(group)
-            .or_insert_with(|| (DaySums::default(), bar.last_available, BTreeSet::new()));
-        sums.add(bar)?;
+            .or_insert_with(|| (Vec::new(), bar.last_available, BTreeSet::new()));
+        held.push(bar);
         *available = (*available).max(bar.last_available);
         members.insert(series);
     }
     groups
         .into_iter()
-        .map(|(group, (sums, last_available, members))| {
+        .map(|(group, (held, last_available, members))| {
+            let mut sums = DaySums::default();
+            sums.apply(&[], &held)?;
             let series = u64::try_from(members.len()).map_err(|_| BarError::Count)?;
             Ok((
                 group,

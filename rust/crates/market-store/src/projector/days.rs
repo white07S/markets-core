@@ -159,12 +159,7 @@ impl<'b> Breakdowns<'b> {
             for (group, change) in changes {
                 let mut held = stored.remove(&group).unwrap_or_default();
                 let previous = held.last_available;
-                for bar in &change.old {
-                    held.sums.remove(bar)?;
-                }
-                for bar in &change.new {
-                    held.sums.add(bar)?;
-                }
+                held.sums.apply(&change.old, &change.new)?;
                 held.series = u64::try_from(
                     i64::try_from(held.series)
                         .ok()

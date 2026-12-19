@@ -20,7 +20,7 @@ pub use codes::{
     CodeError, Currency, FileName, FlagCode, IdScheme, InstrumentCode, Isin, MAX_TEXT_ID_LEN, Mic,
     SourceVenue, TransactionId, Upi, VenueBookId,
 };
-pub use decimal::{Decimal, DecimalError, MAX_DIGITS, MAX_SCALE};
+pub use decimal::{Decimal, DecimalError, DecimalSum, MAX_DIGITS, MAX_SCALE};
 pub use event::{
     BookLevel, Event, EventError, Lifecycle, OrderingKey, QuoteEvent, QuoteFields, TradeEvent, TradeFields,
     TradeFlags,
