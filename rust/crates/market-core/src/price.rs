@@ -100,6 +100,18 @@ pub struct Price {
     pub unit: PriceUnit,
 }
 
+impl PriceUnit {
+    /// The unit as stored and shown: the currency's code, `book` or `not_reported`.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Currency(currency) => currency.as_str(),
+            Self::BookUnit => "book",
+            Self::NotReported => "not_reported",
+        }
+    }
+}
+
 /// A quantity as reported: a number of units of the instrument (shares, contracts, or nominal
 /// where the feed reports that), never below zero. The feed decides what one unit is; nothing
 /// here infers a nominal or a scale.

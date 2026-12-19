@@ -190,6 +190,19 @@ pub enum Lifecycle {
     Supplement,
 }
 
+impl Lifecycle {
+    /// The lifecycle as stored and shown.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Cancel => "cancel",
+            Self::Amend => "amend",
+            Self::Supplement => "supplement",
+        }
+    }
+}
+
 /// The MiFID II flags a trade report carries, as reported, without order or repeats.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TradeFlags(BTreeSet<FlagCode>);

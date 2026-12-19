@@ -27,7 +27,7 @@ use std::fmt;
 
 use market_core::{
     Availability, BatchId, BookLevel, Decimal, Event, FileVersion, FileVersionId, FileVersionKey, IdError,
-    IdScheme, InstrumentCode, Lifecycle, LineNumber, Notation, PriceUnit, SeriesKey, TradeFields, TradePrice,
+    IdScheme, InstrumentCode, LineNumber, Notation, SeriesKey, TradeFields, TradePrice,
 };
 use postgres::binary_copy::BinaryCopyInWriter;
 use postgres::types::{ToSql, Type};
@@ -436,23 +436,6 @@ const COLUMNS: [Type; 31] = [
     Type::BYTEA,
 ];
 
-pub(crate) fn unit(unit: &PriceUnit) -> &str {
-    match unit {
-        PriceUnit::Currency(currency) => currency.as_str(),
-        PriceUnit::BookUnit => "book",
-        PriceUnit::NotReported => "not_reported",
-    }
-}
-
-const fn lifecycle(value: Lifecycle) -> &'static str {
-    match value {
-        Lifecycle::New => "new",
-        Lifecycle::Cancel => "cancel",
-        Lifecycle::Amend => "amend",
-        Lifecycle::Supplement => "supplement",
-    }
-}
-
 /// One side of a quote: price, unit, notation, size.
 pub(crate) type Side<'a> = (
     Option<Numeric>,
@@ -465,7 +448,7 @@ pub(crate) fn side(level: Option<&BookLevel>) -> Side<'_> {
     level.map_or((None, None, None, None), |level| {
         (
             Some(Numeric(level.price.value)),
-            Some(unit(&level.price.unit)),
+            Some(level.price.unit.code()),
             level.price.notation.map(Notation::code),
             Some(Numeric(level.size.value())),
         )
@@ -496,13 +479,13 @@ pub(crate) fn trade(fields: &TradeFields) -> Trade<'_> {
     let (price, unit, notation, missing) = match &fields.price {
         TradePrice::Reported(price) => (
             Some(Numeric(price.value)),
-            Some(unit(&price.unit)),
+            Some(price.unit.code()),
             price.notation.map(Notation::code),
             None,
         ),
         TradePrice::Missing(missing) => (
             None,
-            Some(unit(&missing.unit)),
+            Some(missing.unit.code()),
             missing.notation.map(Notation::code),
             missing.reason.map(|reason| reason.code()),
         ),
@@ -511,7 +494,7 @@ pub(crate) fn trade(fields: &TradeFields) -> Trade<'_> {
         published: fields.published.map(|at| at.utc().nanos()),
         executed: fields.executed.map(|at| at.utc().nanos()),
         mic: fields.execution_venue.as_ref().map(|mic| mic.as_str()),
-        lifecycle: Some(lifecycle(fields.lifecycle)),
+        lifecycle: Some(fields.lifecycle.code()),
         transaction: fields.transaction_id.as_ref().map(|id| id.as_str()),
         flags: Some(fields.flags.iter().map(|flag| flag.as_str()).collect()),
         price,

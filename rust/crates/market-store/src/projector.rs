@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use market_core::{
-    BatchId, Decimal, IdError, Notation, OrderingKey, QuoteEvent, SeriesId, SourceRow, UtcNanos,
+    BatchId, Decimal, IdError, Notation, OrderingKey, PriceUnit, QuoteEvent, SeriesId, SourceRow, UtcNanos,
 };
 use market_engine::bars::{
     self, BarError, Breakdown, DAY_NS, Effective, MINUTE_NS, QuoteStatus, SeriesBar, TradeBar, TradeBarKey,
@@ -56,7 +56,7 @@ use market_engine::lifecycle::{self, TradeStatus};
 use postgres::types::ToSql;
 use postgres::{Client, Row, Transaction};
 
-use crate::ledger::{self, side, trade as trade_columns};
+use crate::ledger::{side, trade as trade_columns};
 use crate::numeric::Numeric;
 use rows::{QUOTE, SeriesKeys, StoredTrade, TRADE, TRADE_BAR};
 
@@ -878,7 +878,7 @@ impl<'a, 'c> Projection<'a, 'c> {
             &[
                 &minute.nanos(),
                 &series.get(),
-                &ledger::unit(&key.unit),
+                &key.unit.code(),
                 &key.notation.map(Notation::code),
                 &self.batch.get(),
                 &bar.first.nanos(),
@@ -998,7 +998,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                 "mic",
                 mic.as_str(),
                 day,
-                ledger::unit(unit),
+                unit.code(),
                 *notation,
                 sums,
             )?;
@@ -1128,7 +1128,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                     &[
                         &minute.nanos(),
                         &series.get(),
-                        &key.unit.as_ref().map(ledger::unit),
+                        &key.unit.as_ref().map(PriceUnit::code),
                         &key.notation.map(Notation::code),
                         &self.batch.get(),
                         &bar.first.nanos(),
