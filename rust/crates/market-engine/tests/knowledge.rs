@@ -4,13 +4,20 @@
     clippy::unwrap_used,
     reason = "fixtures outside #[test] functions; a failed unwrap is a failed test"
 )]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "fixtures link a few versions by index"
+)]
 
 use market_core::{
     Availability, AvailableAt, BatchId, Currency, EstimateRule, EventTime, FeedId, FileVersionId, FlagCode,
     IdScheme, KeyFields, Lifecycle, LineNumber, Mic, Price, PriceUnit, PublishedAt, Quantity, SeriesKeyRule,
     Sha256, SourceRow, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
-use market_engine::knowledge::{Cutoff, Estimates, Knowledge, Review, VersionRecord, statuses};
+use market_engine::knowledge::{
+    Cutoff, Estimates, Knowledge, MissingVersion, Review, Revision, VersionRecord, counted, statuses,
+};
 use market_engine::lifecycle::TradeStatus::{Cancellation, Cancelled, Effective, Orphan};
 
 fn at(nanos: i64) -> UtcNanos {
@@ -61,66 +68,119 @@ fn a_cutoff_admits_what_was_available_by_it() {
     assert!(Knowledge::Latest.admits_all(Some(at(i64::MAX)), true));
 }
 
-/// Version 1 of a file, replaced by version 2 by a review that counts from batch 5. Version 2
-/// became available at 200.
-fn replaced_pair(effective: Option<BatchId>) -> (VersionRecord, VersionRecord) {
-    let review = Review {
-        previous: id(1),
-        replacement: id(2),
-        effective,
-        replacement_available: observed(200),
-    };
-    let first = VersionRecord {
-        id: id(1),
-        available: observed(100),
-        first_of_file: true,
+fn version(value: i64, available: AvailableAt, first_of_file: bool) -> VersionRecord {
+    VersionRecord {
+        id: id(value),
+        available,
+        first_of_file,
         replaces: None,
-        replaced_by: Some(review),
-    };
-    let second = VersionRecord {
-        id: id(2),
-        available: observed(200),
-        first_of_file: false,
-        replaces: Some(review),
         replaced_by: None,
-    };
-    (first, second)
+    }
+}
+
+/// Links `chain` in order with reviews counting from `effective`, numbered from `sequence`.
+fn link(chain: &mut [VersionRecord], effective: Option<BatchId>, sequence: u64) {
+    for index in 1..chain.len() {
+        let review = Review {
+            previous: chain[index - 1].id,
+            replacement: chain[index].id,
+            effective,
+            sequence: sequence + index as u64 - 1,
+        };
+        chain[index - 1].replaced_by = Some(review);
+        chain[index].replaces = Some(review);
+    }
+}
+
+fn revision(batch_id: i64, reviews: u64) -> Revision {
+    Revision {
+        batch: batch(batch_id),
+        reviews,
+    }
+}
+
+fn ids(versions: &[VersionRecord], at: Revision, knowledge: Knowledge) -> Vec<i64> {
+    counted(versions, at, &knowledge)
+        .unwrap()
+        .keys()
+        .map(|id| id.get())
+        .collect()
+}
+
+/// Version 1 of a file (available at 100), replaced by version 2 (available at 200) by the
+/// first review, which counts from batch 5.
+fn replaced_pair() -> Vec<VersionRecord> {
+    let mut pair = vec![version(1, observed(100), true), version(2, observed(200), false)];
+    link(&mut pair, Some(batch(5)), 1);
+    pair
 }
 
 #[test]
 fn one_version_of_a_file_counts_at_a_time() {
-    let (first, second) = replaced_pair(Some(batch(5)));
+    let pair = replaced_pair();
     let latest = Knowledge::Latest;
     // Before the review counts, the second version is held.
-    assert!(first.counts(batch(4), &latest));
-    assert!(!second.counts(batch(4), &latest));
+    assert_eq!(ids(&pair, revision(4, 1), latest), [1]);
     // From its batch, the replacement counts in place of the first.
-    assert!(!first.counts(batch(5), &latest));
-    assert!(second.counts(batch(5), &latest));
+    assert_eq!(ids(&pair, revision(5, 1), latest), [2]);
     // Before the replacement was available, the first version is what could be used.
-    let before = cutoff(150, Estimates::Admit);
-    assert!(first.counts(batch(5), &before));
-    assert!(!second.counts(batch(5), &before));
+    assert_eq!(ids(&pair, revision(5, 1), cutoff(150, Estimates::Admit)), [1]);
     // Before the first was available, neither.
-    let earliest = cutoff(50, Estimates::Admit);
-    assert!(!first.counts(batch(5), &earliest));
-    assert!(!second.counts(batch(5), &earliest));
-    // A review stored without a batch counts from the start.
-    let (first, second) = replaced_pair(None);
-    assert!(!first.counts(batch(1), &latest));
-    assert!(second.counts(batch(1), &latest));
+    assert!(ids(&pair, revision(5, 1), cutoff(50, Estimates::Admit)).is_empty());
+}
+
+/// A review recorded after a revision was answered does not change it, even when it counts
+/// from that revision's batch.
+#[test]
+fn a_revision_does_not_see_a_later_review() {
+    let pair = replaced_pair();
+    assert_eq!(ids(&pair, revision(5, 0), Knowledge::Latest), [1]);
+    assert_eq!(ids(&pair, revision(9, 0), Knowledge::Latest), [1]);
+    assert_eq!(ids(&pair, revision(5, 1), Knowledge::Latest), [2]);
+}
+
+/// A → B → C with B's availability estimated: excluding estimates, C still replaces A; A and C
+/// never both count.
+#[test]
+fn a_chain_counts_one_version_when_a_middle_one_is_left_out() {
+    let mut chain = vec![
+        version(1, observed(100), true),
+        version(2, estimated(200), false),
+        version(3, observed(300), false),
+    ];
+    link(&mut chain, None, 1);
+    let at = revision(9, 2);
+    assert_eq!(ids(&chain, at, cutoff(400, Estimates::Exclude)), [3]);
+    assert_eq!(ids(&chain, at, cutoff(250, Estimates::Exclude)), [1]);
+    assert_eq!(ids(&chain, at, cutoff(250, Estimates::Admit)), [2]);
+    assert_eq!(ids(&chain, at, Knowledge::Latest), [3]);
+    // With only the first review recorded, B is the end of the chain and C is held.
+    assert_eq!(ids(&chain, revision(9, 1), cutoff(400, Estimates::Exclude)), [1]);
+}
+
+/// A replacement without a batch (a refused file) withdraws the version it replaces once it was
+/// available, and counts no rows of its own.
+#[test]
+fn a_refused_replacement_withdraws_from_its_availability() {
+    let mut pair = vec![version(1, observed(100), true), version(2, observed(300), false)];
+    link(&mut pair, Some(batch(1)), 1);
+    assert_eq!(ids(&pair, revision(1, 1), cutoff(150, Estimates::Admit)), [1]);
+    assert_eq!(ids(&pair, revision(1, 1), Knowledge::Latest), [2]);
 }
 
 #[test]
 fn a_held_version_without_a_review_never_counts() {
-    let held = VersionRecord {
-        id: id(3),
-        available: observed(10),
-        first_of_file: false,
-        replaces: None,
-        replaced_by: None,
-    };
-    assert!(!held.counts(batch(9), &Knowledge::Latest));
+    let held = [version(3, observed(10), false)];
+    assert!(ids(&held, revision(9, 9), Knowledge::Latest).is_empty());
+}
+
+#[test]
+fn a_chain_needs_every_version() {
+    let pair = replaced_pair();
+    assert_eq!(
+        counted(&pair[..1], revision(5, 1), &Knowledge::Latest),
+        Err(MissingVersion(id(2)))
+    );
 }
 
 /// A report of transaction `T1` executed at 0 and published at `published`.

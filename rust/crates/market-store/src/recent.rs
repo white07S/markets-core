@@ -78,13 +78,16 @@ fn stored(what: &str) -> ReadError {
     ReadError::Stored(what.to_owned())
 }
 
-/// The progress heads: I, the last committed batch, and Q, the last projected (visible) one.
+/// The progress heads: I, the last committed batch, Q, the last projected (visible) one, and
+/// the number of reviews recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Heads {
     /// I; absent before the first batch.
     pub ingested: Option<BatchId>,
     /// Q; absent before the first batch is projected.
     pub projected: Option<BatchId>,
+    /// How many reviews of replaced files have been recorded.
+    pub reviewed: u64,
 }
 
 /// Which time of a trade report a range selects on.
@@ -144,7 +147,7 @@ impl<'c> Snapshot<'c> {
     pub fn heads(&mut self) -> Result<Heads, ReadError> {
         let row = self
             .tx
-            .query_one("SELECT ingested, projected FROM ingestion.heads", &[])?;
+            .query_one("SELECT ingested, projected, reviewed FROM ingestion.heads", &[])?;
         let head = |index: usize| -> Result<Option<BatchId>, ReadError> {
             Ok(row
                 .try_get::<_, Option<i64>>(index)?
@@ -154,6 +157,7 @@ impl<'c> Snapshot<'c> {
         Ok(Heads {
             ingested: head(0)?,
             projected: head(1)?,
+            reviewed: u64::try_from(row.try_get::<_, i64>(2)?).map_err(|_| stored("review count"))?,
         })
     }
 
@@ -194,7 +198,9 @@ impl<'c> Snapshot<'c> {
             .try_get(0)?)
     }
 
-    /// The availability of every version committed by `upto` in the feeds of `series`.
+    /// The availability of every version committed by `upto` in the feeds of `series`, and of
+    /// every version a review counting by `upto` names the replacement, with a batch or not (a
+    /// refused file can replace another and withdraw it).
     ///
     /// # Errors
     /// A query failure.
@@ -207,9 +213,11 @@ impl<'c> Snapshot<'c> {
         let row = self.tx.query_one(
             "SELECT max(f.available_ns), coalesce(bool_or(f.availability = 'estimated'), false)
                FROM ingestion.file_versions f
-               JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
-              WHERE b.batch_id <= $2
-                AND f.feed_id IN (SELECT feed_id FROM ref.event_series WHERE series_id = ANY($1::bigint[]))",
+              WHERE f.feed_id IN (SELECT feed_id FROM ref.event_series WHERE series_id = ANY($1::bigint[]))
+                AND (EXISTS (SELECT 1 FROM ingestion.batches b
+                              WHERE b.file_version_id = f.file_version_id AND b.batch_id <= $2)
+                     OR EXISTS (SELECT 1 FROM ingestion.replacements r
+                                 WHERE r.replacement_id = f.file_version_id AND r.effective_batch <= $2))",
             &[&ids, &upto.get()],
         )?;
         Ok(FeedAvailability {
@@ -321,29 +329,34 @@ impl<'c> Snapshot<'c> {
             .collect()
     }
 
-    /// What decides whether each of `ids` counts: its availability, whether it is the first
-    /// version of its logical file with a batch, and the reviews naming it. Versions without a
-    /// batch are left out.
+    /// What decides whether each of `ids` counts, and every version linked to one of them by
+    /// reviews, either way and however far: its availability, whether it has a batch and is the
+    /// first version of its logical file with one, and the reviews naming it.
     ///
     /// # Errors
     /// A query failure, or a stored availability or id outside its domain.
     pub fn versions(&mut self, ids: &[FileVersionId]) -> Result<Vec<VersionRecord>, ReadError> {
         let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
         let rows = self.tx.query(
-            "SELECT f.file_version_id, f.available_ns, f.availability, f.rule_name, f.rule_version,
-                    NOT EXISTS (SELECT 1 FROM ingestion.file_versions o
-                                  JOIN ingestion.batches ob ON ob.file_version_id = o.file_version_id
-                                 WHERE o.feed_id = f.feed_id AND o.logical_name = f.logical_name
-                                   AND ob.batch_id < b.batch_id),
-                    rp.previous_id, rp.effective_batch,
-                    rb.replacement_id, rb.effective_batch,
-                    rf.available_ns, rf.availability, rf.rule_name, rf.rule_version
+            "WITH RECURSIVE chain(id) AS (
+                 SELECT unnest($1::bigint[])
+                 UNION
+                 SELECT CASE WHEN r.previous_id = c.id THEN r.replacement_id ELSE r.previous_id END
+                   FROM chain c JOIN ingestion.replacements r
+                     ON r.previous_id = c.id OR r.replacement_id = c.id)
+             SELECT f.file_version_id, f.available_ns, f.availability, f.rule_name, f.rule_version,
+                    b.batch_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM ingestion.file_versions o
+                          JOIN ingestion.batches ob ON ob.file_version_id = o.file_version_id
+                         WHERE o.feed_id = f.feed_id AND o.logical_name = f.logical_name
+                           AND ob.batch_id < b.batch_id),
+                    rp.previous_id, rp.effective_batch, rp.sequence,
+                    rb.replacement_id, rb.effective_batch, rb.sequence
                FROM ingestion.file_versions f
-               JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
+               LEFT JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
                LEFT JOIN ingestion.replacements rp ON rp.replacement_id = f.file_version_id
                LEFT JOIN ingestion.replacements rb ON rb.previous_id = f.file_version_id
-               LEFT JOIN ingestion.file_versions rf ON rf.file_version_id = rb.replacement_id
-              WHERE f.file_version_id = ANY($1::bigint[])",
+              WHERE f.file_version_id IN (SELECT id FROM chain)",
             &[&ids],
         )?;
         rows.iter().map(version).collect()
@@ -407,41 +420,38 @@ fn effective(batch: i64) -> Result<Option<BatchId>, ReadError> {
     })
 }
 
+/// A review as stored, from the columns of its other version, effective batch and sequence.
+fn review(
+    row: &Row,
+    first: usize,
+    link: impl FnOnce(FileVersionId) -> (FileVersionId, FileVersionId),
+) -> Result<Option<Review>, ReadError> {
+    let other: Option<i64> = row.try_get(first)?;
+    let batch: Option<i64> = row.try_get(first.saturating_add(1))?;
+    let sequence: Option<i64> = row.try_get(first.saturating_add(2))?;
+    match (other, batch, sequence) {
+        (Some(other), Some(batch), Some(sequence)) => {
+            let (previous, replacement) = link(FileVersionId::new(other)?);
+            Ok(Some(Review {
+                previous,
+                replacement,
+                effective: effective(batch)?,
+                sequence: u64::try_from(sequence).map_err(|_| stored("review sequence"))?,
+            }))
+        }
+        (None, None, None) => Ok(None),
+        _ => Err(stored("review")),
+    }
+}
+
 /// A row of [`Snapshot::versions`].
 fn version(row: &Row) -> Result<VersionRecord, ReadError> {
     let id = FileVersionId::new(row.try_get(0)?)?;
-    let available = availability(row, 1)?;
-    let replaces = match (
-        row.try_get::<_, Option<i64>>(6)?,
-        row.try_get::<_, Option<i64>>(7)?,
-    ) {
-        (Some(previous), Some(batch)) => Some(Review {
-            previous: FileVersionId::new(previous)?,
-            replacement: id,
-            effective: effective(batch)?,
-            replacement_available: available,
-        }),
-        (None, None) => None,
-        (Some(_), None) | (None, Some(_)) => return Err(stored("review")),
-    };
-    let replaced_by = match (
-        row.try_get::<_, Option<i64>>(8)?,
-        row.try_get::<_, Option<i64>>(9)?,
-    ) {
-        (Some(replacement), Some(batch)) => Some(Review {
-            previous: id,
-            replacement: FileVersionId::new(replacement)?,
-            effective: effective(batch)?,
-            replacement_available: availability(row, 10)?,
-        }),
-        (None, None) => None,
-        (Some(_), None) | (None, Some(_)) => return Err(stored("review")),
-    };
     Ok(VersionRecord {
         id,
-        available,
+        available: availability(row, 1)?,
         first_of_file: row.try_get(5)?,
-        replaces,
-        replaced_by,
+        replaces: review(row, 6, |previous| (previous, id))?,
+        replaced_by: review(row, 9, |replacement| (id, replacement))?,
     })
 }

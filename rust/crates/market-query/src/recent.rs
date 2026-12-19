@@ -1,18 +1,18 @@
 //! Route A: requests answered from the recent store (`docs/DESIGN.md`, section 8).
 //!
 //! Each request reads in one snapshot of its own (read-only, REPEATABLE READ): the heads, the
-//! rows and the reviews are of the same committed state, so the batch an answer names is the
+//! rows and the reviews are of the same committed state, so the revision an answer names is the
 //! one its rows are as of.
 //!
 //! Trade bars come from the serving tables when they hold exactly the answer: as of the visible
-//! head Q, with every review that counts by Q applied by the projector, and a knowledge cutoff
-//! that admits every version committed in the series' feeds. Otherwise, and for every other
+//! revision, with every review that counts by Q applied by the projector, and a knowledge cutoff
+//! that admits every version committed or reviewed in the series' feeds. Otherwise, and for every other
 //! answer, the rows are read and the answer computed ([`crate::compute`]). Both give the same
 //! bars; the answer says which was read.
 
 use market_core::{BatchId, FileVersionId, QuoteEvent, TradeEvent};
 use market_engine::bars::minute_of;
-use market_engine::knowledge::{Knowledge, Recorded, VersionRecord};
+use market_engine::knowledge::{Knowledge, Recorded, Revision, VersionRecord};
 use market_store::recent::{ReadError, ReportClock, Snapshot};
 use postgres::Client;
 
@@ -73,9 +73,9 @@ impl<'c> RecentStore<'c> {
         resolution: Resolution,
     ) -> Result<Answer<Vec<TradeBarRow>>, QueryError<ReadError>> {
         request.check_trade_bars(resolution)?;
-        self.answer(request, |snapshot, upto, projected| {
-            if !served(snapshot, request, upto, projected)? {
-                let bars = compute::trade_bars(snapshot, request, resolution, upto)?;
+        self.answer(request, |snapshot, revision, visible| {
+            if !served(snapshot, request, revision, visible)? {
+                let bars = compute::trade_bars(snapshot, request, resolution, revision)?;
                 return Ok((Read::Events, bars));
             }
             let range = (request.range.start(), request.range.end());
@@ -102,8 +102,8 @@ impl<'c> RecentStore<'c> {
         request: &Request,
     ) -> Result<Answer<Vec<QuoteBarRow>>, QueryError<ReadError>> {
         request.check_aligned(Resolution::MINUTE)?;
-        self.answer(request, |snapshot, upto, _| {
-            Ok((Read::Events, compute::quote_bars(snapshot, request, upto)?))
+        self.answer(request, |snapshot, revision, _| {
+            Ok((Read::Events, compute::quote_bars(snapshot, request, revision)?))
         })
     }
 
@@ -112,8 +112,8 @@ impl<'c> RecentStore<'c> {
     /// # Errors
     /// See [`QueryError`].
     pub fn trades(&mut self, request: &Request) -> Result<Answer<Vec<TradeRow>>, QueryError<ReadError>> {
-        self.answer(request, |snapshot, upto, _| {
-            Ok((Read::Events, compute::trades(snapshot, request, upto)?))
+        self.answer(request, |snapshot, revision, _| {
+            Ok((Read::Events, compute::trades(snapshot, request, revision)?))
         })
     }
 
@@ -122,18 +122,18 @@ impl<'c> RecentStore<'c> {
     /// # Errors
     /// See [`QueryError`].
     pub fn quotes(&mut self, request: &Request) -> Result<Answer<Vec<QuoteRow>>, QueryError<ReadError>> {
-        self.answer(request, |snapshot, upto, _| {
-            Ok((Read::Events, compute::quotes(snapshot, request, upto)?))
+        self.answer(request, |snapshot, revision, _| {
+            Ok((Read::Events, compute::quotes(snapshot, request, revision)?))
         })
     }
 
-    /// Opens a snapshot, checks the series exist, finds the batch to answer as of, and runs
-    /// `body` with it and Q. Before any batch is visible, an unpinned request has an empty
-    /// answer.
+    /// Opens a snapshot, checks the series exist, finds the revision to answer as of, and runs
+    /// `body` with it and the visible revision (Q and the reviews recorded). Before any batch is
+    /// visible, an unpinned request has an empty answer.
     fn answer<T: Default>(
         &mut self,
         request: &Request,
-        body: impl FnOnce(&mut Snapshot<'_>, BatchId, BatchId) -> Result<(Read, T), QueryError<ReadError>>,
+        body: impl FnOnce(&mut Snapshot<'_>, Revision, Revision) -> Result<(Read, T), QueryError<ReadError>>,
     ) -> Result<Answer<T>, QueryError<ReadError>> {
         let mut snapshot = Snapshot::open(self.client)?;
         let series = request.series.to_vec();
@@ -141,8 +141,12 @@ impl<'c> RecentStore<'c> {
         if let Some(unknown) = series.iter().find(|series| !feeds.contains_key(series)) {
             return Err(QueryError::UnknownSeries(*unknown));
         }
-        let projected = snapshot.heads()?.projected;
-        let (upto, visible) = match (request.version, projected) {
+        let heads = snapshot.heads()?;
+        let visible = heads.projected.map(|batch| Revision {
+            batch,
+            reviews: heads.reviewed,
+        });
+        let (revision, visible) = match (request.version, visible) {
             (Version::Visible, None) => {
                 snapshot.close()?;
                 return Ok(Answer {
@@ -152,37 +156,42 @@ impl<'c> RecentStore<'c> {
                 });
             }
             (Version::Visible, Some(visible)) => (visible, visible),
-            (Version::Batch(requested), Some(visible)) if requested <= visible => (requested, visible),
-            (Version::Batch(requested), visible) => {
+            (Version::Pinned(requested), Some(visible))
+                if requested.batch <= visible.batch && requested.reviews <= visible.reviews =>
+            {
+                (requested, visible)
+            }
+            (Version::Pinned(requested), visible) => {
                 return Err(QueryError::NotVisible { requested, visible });
             }
         };
-        let (read, data) = body(&mut snapshot, upto, visible)?;
+        let (read, data) = body(&mut snapshot, revision, visible)?;
         snapshot.close()?;
         Ok(Answer {
-            revision: Some(upto),
+            revision: Some(revision),
             read,
             data,
         })
     }
 }
 
-/// Whether the serving tables hold exactly the answer as of `upto`: it is Q, the projector has
-/// applied every review that counts by it, and the cutoff admits every version committed by it
-/// in the series' feeds (so no correction or version is unknown at the cutoff).
+/// Whether the serving tables hold exactly the answer as of `revision`: it is the visible one,
+/// the projector has applied every review that counts by Q, and the cutoff admits every version
+/// committed or reviewed by then in the series' feeds (so no correction or version is unknown at
+/// the cutoff).
 fn served(
     snapshot: &mut Snapshot<'_>,
     request: &Request,
-    upto: BatchId,
-    projected: BatchId,
+    revision: Revision,
+    visible: Revision,
 ) -> Result<bool, ReadError> {
-    if upto != projected || snapshot.reviews_pending(upto)? {
+    if revision != visible || snapshot.reviews_pending(revision.batch)? {
         return Ok(false);
     }
     match request.knowledge {
         Knowledge::Latest => Ok(true),
         Knowledge::Cutoff(_) => {
-            let available = snapshot.feed_availability(&request.series.to_vec(), upto)?;
+            let available = snapshot.feed_availability(&request.series.to_vec(), revision.batch)?;
             Ok(request
                 .knowledge
                 .admits_all(available.latest, available.any_estimated))

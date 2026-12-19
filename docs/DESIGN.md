@@ -280,9 +280,11 @@ never silently mixed with an arbitrary newer tail.
 
 **Decided** for the knowledge cutoff: a row counts when its file version was available by the
 cutoff; an estimated availability is admitted or excluded as the request says. Corrections are
-resolved over the rows that count. A reviewed replacement takes over from its own availability:
-before it, the version it replaces is what could be used. A request's version is a batch up to
-Q, and the answer names it, so pinning it repeats the answer.
+resolved over the rows that count. The reviews that count link a file's versions into a chain,
+which counts its last version available by the cutoff: before a replacement was available, the
+version it replaces is what could be used. A request's version is a revision, a batch up to Q
+and the number of reviews recorded (a review can count from the batch it was recorded at); the
+answer names it, so pinning it repeats the answer.
 
 ## 9. The archive: publish, verify, then evict
 

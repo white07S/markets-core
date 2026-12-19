@@ -183,14 +183,19 @@ linked to instruments.
 read are of the same committed state. `Snapshot::open(&mut client)?` starts it and
 `close()` ends it. It reads the heads; the feed of each series; trade reports by series and
 time (execution or publication), with every report of their chains; quotes by series and
-distribution time; for each file version its availability and method, whether it is the first
-of its logical file, and the reviews that name it; whether a review counts that the projector
-has not applied; and the served trade minutes. It decides nothing: which versions count at a
+distribution time; for each file version and every version linked to it by reviews (refused
+ones included) its availability and method, whether it is the first of its logical file with a
+batch, and the reviews that name it; whether a review counts that the projector has not
+applied; and the served trade minutes. It decides nothing: which versions count at a
 knowledge cutoff is `market_engine::knowledge`'s rule. Reports are found through
 `market.trade_lifecycle`, so a read as of a batch after Q finds nothing of that batch.
 
 Migration 6 indexes `market.trade_lifecycle` by series and execution time for every status:
-as of an earlier batch or a cutoff, a report may be effective that is no longer.
+as of an earlier batch or a cutoff, a report may be effective that is no longer. It also
+numbers reviews: inserting into `ingestion.replacements` takes the `ingestion.heads` row,
+increments `reviewed` and gives the review that `sequence` (existing reviews are numbered in
+order of effective batch). A revision (batch, reviews) therefore names one state for good, even
+when a later review counts from the same batch.
 
 ## Tests
 

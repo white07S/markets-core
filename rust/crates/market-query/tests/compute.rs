@@ -23,7 +23,7 @@ use market_core::{
     TradeEvent, UtcNanos,
 };
 use market_engine::bars::bar_time;
-use market_engine::knowledge::{Recorded, Review, VersionRecord};
+use market_engine::knowledge::{Recorded, Review, Revision, VersionRecord};
 use market_engine::lifecycle::TradeStatus::{self, Cancellation, Cancelled, Effective};
 use market_query::{
     Basis, Cutoff, Estimates, Knowledge, QueryError, Request, RequestError, Resolution, SeriesSet, Source,
@@ -39,6 +39,14 @@ fn series(id: i64) -> SeriesId {
 
 fn id(value: i64) -> FileVersionId {
     FileVersionId::new(value).unwrap()
+}
+
+/// Batch `value` with the one review of [`store`] recorded.
+fn rev(value: i64) -> Revision {
+    Revision {
+        batch: batch(value),
+        reviews: 1,
+    }
 }
 
 fn batch(value: i64) -> BatchId {
@@ -123,13 +131,9 @@ impl Source for Memory {
             .collect())
     }
 
-    fn versions(&mut self, ids: &[FileVersionId]) -> Result<Vec<VersionRecord>, Infallible> {
-        Ok(self
-            .versions
-            .iter()
-            .filter(|version| ids.contains(&version.id))
-            .copied()
-            .collect())
+    /// Every version: a superset of the chains of `ids`.
+    fn versions(&mut self, _ids: &[FileVersionId]) -> Result<Vec<VersionRecord>, Infallible> {
+        Ok(self.versions.clone())
     }
 }
 
@@ -190,7 +194,7 @@ fn store() -> Memory {
         previous: id(1),
         replacement: id(4),
         effective: Some(batch(4)),
-        replacement_available: observed(300),
+        sequence: 1,
     };
     memory.versions = vec![
         VersionRecord {
@@ -228,7 +232,7 @@ fn request(of: i64, basis: Basis, knowledge: Knowledge) -> Request {
 }
 
 fn effective(memory: &mut Memory, knowledge: Knowledge, upto: i64) -> Vec<String> {
-    let rows = compute::trades(memory, &request(TRADES, Basis::Effective, knowledge), batch(upto)).unwrap();
+    let rows = compute::trades(memory, &request(TRADES, Basis::Effective, knowledge), rev(upto)).unwrap();
     if let Knowledge::Cutoff(cutoff) = knowledge {
         for row in &rows {
             assert!(
@@ -268,7 +272,7 @@ fn a_cutoff_returns_only_what_was_available() {
 fn reports_as_published_carry_their_status_at_the_cutoff() {
     let mut memory = store();
     let statuses = |memory: &mut Memory, knowledge| -> Vec<(i64, TradeStatus)> {
-        compute::trades(memory, &request(TRADES, Basis::AsPublished, knowledge), batch(3))
+        compute::trades(memory, &request(TRADES, Basis::AsPublished, knowledge), rev(3))
             .unwrap()
             .iter()
             .map(|row| {
@@ -315,7 +319,7 @@ fn trade_bars_roll_up_what_counts() {
     let mut memory = store();
     let mut request = request(TRADES, Basis::Effective, cutoff(150, Estimates::Admit));
     request.range = TimeRange::new(at(0), at(300)).unwrap();
-    let minutes = compute::trade_bars(&mut memory, &request, Resolution::MINUTE, batch(3)).unwrap();
+    let minutes = compute::trade_bars(&mut memory, &request, Resolution::MINUTE, rev(3)).unwrap();
     assert_eq!(
         minutes
             .iter()
@@ -323,7 +327,7 @@ fn trade_bars_roll_up_what_counts() {
             .collect::<Vec<_>>(),
         [(0, 2), (1, 1)]
     );
-    let five = compute::trade_bars(&mut memory, &request, Resolution::minutes(5).unwrap(), batch(3)).unwrap();
+    let five = compute::trade_bars(&mut memory, &request, Resolution::minutes(5).unwrap(), rev(3)).unwrap();
     assert_eq!(five.len(), 1);
     let bar = &five[0].bar;
     let prices = bar.prices.unwrap();
@@ -349,7 +353,7 @@ fn trade_bars_roll_up_what_counts() {
         ..request.clone()
     };
     assert!(matches!(
-        compute::trade_bars(&mut memory, &unaligned, Resolution::MINUTE, batch(3)),
+        compute::trade_bars(&mut memory, &unaligned, Resolution::MINUTE, rev(3)),
         Err(QueryError::Request(RequestError::Unaligned))
     ));
     let published = Request {
@@ -357,7 +361,7 @@ fn trade_bars_roll_up_what_counts() {
         ..request
     };
     assert!(matches!(
-        compute::trade_bars(&mut memory, &published, Resolution::MINUTE, batch(3)),
+        compute::trade_bars(&mut memory, &published, Resolution::MINUTE, rev(3)),
         Err(QueryError::Request(RequestError::TradeBarsAreEffective))
     ));
 }
@@ -366,7 +370,7 @@ fn trade_bars_roll_up_what_counts() {
 fn quotes_follow_the_cutoff() {
     let mut memory = store();
     let quotes = |memory: &mut Memory, knowledge| {
-        compute::quotes(memory, &request(QUOTES, Basis::Effective, knowledge), batch(5))
+        compute::quotes(memory, &request(QUOTES, Basis::Effective, knowledge), rev(5))
             .unwrap()
             .len()
     };
@@ -375,12 +379,12 @@ fn quotes_follow_the_cutoff() {
     assert_eq!(quotes(&mut memory, cutoff(100, Estimates::Admit)), 2);
     let mut request = request(QUOTES, Basis::Effective, cutoff(100, Estimates::Admit));
     request.range = TimeRange::new(at(0), at(60)).unwrap();
-    let bars = compute::quote_bars(&mut memory, &request, batch(5)).unwrap();
+    let bars = compute::quote_bars(&mut memory, &request, rev(5)).unwrap();
     assert_eq!(bars.len(), 1);
     assert_eq!(bars[0].bar.updates, 2);
     // A batch before the quotes' has none.
     assert!(
-        compute::quote_bars(&mut memory, &request, batch(4))
+        compute::quote_bars(&mut memory, &request, rev(4))
             .unwrap()
             .is_empty()
     );
@@ -409,5 +413,75 @@ fn requests_are_checked_when_built() {
     assert_eq!(
         fifteen.bar_of(UtcNanos::from_nanos(-1)),
         Some(UtcNanos::from_nanos(-15 * MINUTE))
+    );
+}
+
+/// A revision answered before a review was recorded gives the same answer after it, although
+/// the review counts from that revision's batch.
+#[test]
+fn a_pinned_revision_ignores_a_later_review() {
+    let mut memory = store();
+    let before = Revision {
+        batch: batch(4),
+        reviews: 0,
+    };
+    let request = request(TRADES, Basis::Effective, Knowledge::Latest);
+    let prices = |memory: &mut Memory, at| -> Vec<String> {
+        compute::trades(memory, &request, at)
+            .unwrap()
+            .iter()
+            .map(price)
+            .collect()
+    };
+    assert_eq!(prices(&mut memory, before), ["10.5", "11", "12"]);
+    assert_eq!(prices(&mut memory, rev(4)), ["99", "12"]);
+}
+
+/// Three reviewed versions of one file, each with the same trade and no transaction id, the
+/// middle one's availability estimated: excluding estimates counts the trade once.
+#[test]
+fn a_replacement_chain_counts_once_without_estimates() {
+    let mut memory = Memory::default();
+    let mut versions = Vec::new();
+    for (version, available) in [(6, observed(100)), (7, estimated(200)), (8, observed(300))] {
+        memory.reports.push(Recorded {
+            event: trade(
+                id(version),
+                &report(1, None, Lifecycle::New, (10, 11), "10", "100"),
+            ),
+            series: series(TRADES),
+            batch: batch(version),
+        });
+        versions.push(VersionRecord {
+            first_of_file: version == 6,
+            ..first(version, available)
+        });
+    }
+    for (index, sequence) in [(1, 1), (2, 2)] {
+        let review = Review {
+            previous: versions[index - 1].id,
+            replacement: versions[index].id,
+            effective: None,
+            sequence,
+        };
+        versions[index - 1].replaced_by = Some(review);
+        versions[index].replaces = Some(review);
+    }
+    memory.versions = versions;
+    let at = Revision {
+        batch: batch(8),
+        reviews: 2,
+    };
+    let rows = compute::trades(
+        &mut memory,
+        &request(TRADES, Basis::Effective, cutoff(400, Estimates::Exclude)),
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.report.fields().source.file_version.get())
+            .collect::<Vec<_>>(),
+        [8]
     );
 }

@@ -39,12 +39,15 @@ no stable API: a minor version may change any public item, and the entry says ho
   range, a basis (effective trades by execution time, or reports as published), a knowledge
   cutoff and a version. A cutoff returns only rows whose file was available by it (estimated
   availability admitted or excluded on request), with corrections resolved over those rows; an
-  answer names the batch it is as of, and pinning that batch gives the same answer later.
+  answer names the revision it is as of (its last batch and the reviews recorded), and pinning
+  it gives the same answer later. Under a cutoff each replacement chain counts its last version
+  available by then.
   `RecentStore` gives trade bars (rolled up from minutes), quote minute bars, trade reports and
   quotes; trade bars come from the serving tables when they hold exactly the answer. A
   `Source` trait leaves room for the archive. The rules are in `market_engine::knowledge`, the
   reads in `market_store::recent`. Store migration 6 indexes `market.trade_lifecycle` by series
-  and execution time.
+  and execution time, and numbers reviews (`ingestion.replacements.sequence`, counted in
+  `ingestion.heads.reviewed`).
 
 - `markets-bench`: `generate` fills a database of its own with synthetic days (N days of M
   instruments, through the collector's path; it refuses a database holding other files), and

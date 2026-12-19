@@ -40,7 +40,8 @@ pub trait Source {
         upto: BatchId,
     ) -> Result<Vec<Recorded<QuoteEvent>>, Self::Error>;
 
-    /// What decides whether each of `ids`, all committed, counts.
+    /// What decides whether each of `ids` counts, and the same for every version linked to one
+    /// of them by reviews, in either direction and however far, with a batch or not.
     ///
     /// # Errors
     /// The source could not be read.

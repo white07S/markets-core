@@ -4,9 +4,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use market_core::{BatchId, SeriesId, UtcNanos};
+use market_core::{SeriesId, UtcNanos};
 use market_engine::bars::{DAY_NS, MINUTE_NS};
-use market_engine::knowledge::Knowledge;
+use market_engine::knowledge::{Knowledge, Revision};
 
 /// The most series one request may name.
 pub const MAX_SERIES: usize = 1_000;
@@ -129,14 +129,15 @@ pub enum Basis {
     AsPublished,
 }
 
-/// As of which batch to answer.
+/// As of which revision to answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Version {
-    /// The visible head Q when the request is read. The answer names it, so a later request can
-    /// pin it.
+    /// The visible head Q and the reviews recorded when the request is read. The answer names
+    /// that revision, so a later request can pin it.
     Visible,
-    /// A batch up to Q: the answer is the same whenever it is asked.
-    Batch(BatchId),
+    /// A revision an answer named, or any batch up to Q with at most the reviews recorded: the
+    /// answer is the same whenever it is asked.
+    Pinned(Revision),
 }
 
 /// One request.
@@ -150,7 +151,7 @@ pub struct Request {
     pub basis: Basis,
     /// What may be known of the market.
     pub knowledge: Knowledge,
-    /// As of which batch.
+    /// As of which revision.
     pub version: Version,
 }
 

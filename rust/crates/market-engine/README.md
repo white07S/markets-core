@@ -53,17 +53,21 @@ below bid), each held until the series' next quote or the end of the minute.
 
 ## Point-in-time knowledge
 
-An answer is as of a batch `upto` (the system's knowledge) and under a `Knowledge`: `Latest`,
-or a `Cutoff { at, estimates }` (the market's). A cutoff admits a row when its file version's
+An answer is as of a `Revision` (the system's knowledge: the last batch included and the number
+of reviews of replaced files recorded by then) and under a `Knowledge`: `Latest`, or a
+`Cutoff { at, estimates }` (the market's). A cutoff admits a row when its file version's
 `available_at` is not after `at`. An availability estimated by `dmd-minute-plus-delay` may be
 early, since a later listing cannot be excluded: `Estimates::Admit` takes the estimate as the
 availability, `Estimates::Exclude` admits only observed ones.
 
-`VersionRecord::counts(upto, &knowledge)` decides whether a version's rows count. One version
-of a logical file counts at a time, as the projector keeps it: the first committed, until a
-review that counts by `upto` names its replacement. Under a cutoff, a review is in force only
-once its replacement was available; before that the version it replaces is what could be used.
-With `Latest` this is the projector's rule.
+`knowledge::counted(&versions, revision, &knowledge)` gives the versions whose rows count. A
+review counts at a revision when it was recorded by then and counts from a batch it includes;
+the reviews that count link the versions of a logical file into chains. Each chain counts at
+most one version: its last that was available, where the start of a chain is eligible only as
+the first version of its file (a later one is held until reviewed). Before a replacement was
+available, the version it replaces is what could be used; a version left out never lets two of
+one file count. With `Latest` this is the projector's rule. The caller gives every version of
+the chains concerned; one missing is an error.
 
 `knowledge::statuses(&reports)` resolves every chain (feed and transaction id) among the
 reports given with `echo-tid-chain` v1. Given only the reports that count, a correction

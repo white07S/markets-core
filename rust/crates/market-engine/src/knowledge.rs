@@ -3,8 +3,8 @@
 //!
 //! An answer has two clocks (see `docs/DESIGN.md`, sections 3 and 8):
 //!
-//! - **the system's**: the batches committed up to a head `upto`, and the reviews of replaced
-//!   files that count by then. Pinning `upto` makes an answer reproducible.
+//! - **the system's**: a [`Revision`], the batches committed up to a head and the reviews of
+//!   replaced files recorded by then. Pinning it makes an answer reproducible.
 //! - **the market's**: the knowledge cutoff, an instant. A row counts only when its file version
 //!   was available (`available_at`) by then, so a decision at time t never sees a row it could
 //!   not have used. Corrections are resolved over the rows that count, so a cancellation
@@ -12,16 +12,17 @@
 //!
 //! **Versions.** One version of a logical file counts at a time, as the projector keeps it: the
 //! first version committed counts; a later one is held until a review names it the replacement
-//! of another, which it then withdraws. Here a review is in force when it counts by `upto` and
-//! its replacement was available by the cutoff: before that the version it replaces is what
-//! could be used. With no cutoff this is the projector's rule, so its serving tables at head Q
-//! equal an answer computed here as of Q.
+//! of another, which it then withdraws. Here the reviews that count link versions into chains,
+//! and each chain counts its last version available by the cutoff ([`counted`]): before a
+//! replacement was available, the version it replaces is what could be used. With no cutoff
+//! this is the projector's rule, so its serving tables equal an answer computed here.
 //!
 //! **Estimates.** An availability estimated by a rule (`dmd-minute-plus-delay`) is when the file
 //! should have been listed; a later listing cannot be excluded. [`Estimates`] says whether a
 //! cutoff admits such a row by its estimate or only rows whose availability was observed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use market_core::{AvailableAt, BatchId, FeedId, FileVersionId, SeriesId, TradeEvent, UtcNanos};
 
@@ -89,6 +90,17 @@ impl Knowledge {
     }
 }
 
+/// The state an answer is as of: the batches committed up to `batch`, and the first `reviews`
+/// reviews recorded. A review recorded while the ingestion head is at a batch counts from that
+/// batch, so the batch alone does not fix which reviews an answer saw; the pair does, forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Revision {
+    /// The last batch included.
+    pub batch: BatchId,
+    /// How many reviews were recorded, in the order they committed.
+    pub reviews: u64,
+}
+
 /// A review: `replacement` replaces `previous`, two versions of one logical file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Review {
@@ -98,30 +110,32 @@ pub struct Review {
     pub replacement: FileVersionId,
     /// The batch from which the review counts; `None` when it counts from the start.
     pub effective: Option<BatchId>,
-    /// When the replacement became available.
-    pub replacement_available: AvailableAt,
+    /// Its place in the order reviews were recorded, from 1.
+    pub sequence: u64,
 }
 
 impl Review {
-    /// Whether the review counts as of `upto`, under `knowledge`.
+    /// Whether the review counts as of `revision`: it was recorded by then and counts from a
+    /// batch it includes.
     #[must_use]
-    pub const fn in_force(&self, upto: BatchId, knowledge: &Knowledge) -> bool {
-        let counted = match self.effective {
-            Some(effective) => effective.get() <= upto.get(),
+    pub const fn counts_at(&self, revision: Revision) -> bool {
+        let from_batch = match self.effective {
+            Some(effective) => effective.get() <= revision.batch.get(),
             None => true,
         };
-        counted && knowledge.admits(self.replacement_available)
+        from_batch && self.sequence <= revision.reviews
     }
 }
 
-/// What decides whether a committed file version counts.
+/// What decides whether a file version counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionRecord {
     /// The version.
     pub id: FileVersionId,
     /// When it became available.
     pub available: AvailableAt,
-    /// Whether no other version of its logical file was committed in an earlier batch.
+    /// Whether it has a batch and no other version of its logical file was committed in an
+    /// earlier one.
     pub first_of_file: bool,
     /// The review naming it the replacement of another version, if any.
     pub replaces: Option<Review>,
@@ -129,17 +143,76 @@ pub struct VersionRecord {
     pub replaced_by: Option<Review>,
 }
 
-impl VersionRecord {
-    /// Whether the version's rows count as of `upto` under `knowledge`: it was available, it is
-    /// the first of its file or a replacement in force, and no review in force replaces it.
-    #[must_use]
-    pub fn counts(&self, upto: BatchId, knowledge: &Knowledge) -> bool {
-        let in_force =
-            |review: &Option<Review>| review.is_some_and(|review| review.in_force(upto, knowledge));
-        knowledge.admits(self.available)
-            && (self.first_of_file || in_force(&self.replaces))
-            && !in_force(&self.replaced_by)
+/// A version a replacement chain needs was not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingVersion(pub FileVersionId);
+
+impl fmt::Display for MissingVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "file version {} of a replacement chain was not read",
+            self.0.get()
+        )
     }
+}
+
+impl std::error::Error for MissingVersion {}
+
+/// The versions among `versions` whose rows count as of `revision` under `knowledge`, with
+/// their availability.
+///
+/// The reviews that count at `revision` link the versions of a logical file into chains, each
+/// starting at a version no counted review replaces. A chain counts one version at most: its
+/// last version that is eligible and was available, where every version after the start is
+/// eligible (a reviewed replacement) and the start is eligible when it is the first of its file
+/// (a later version is held until a review names it). Before a replacement was available, the
+/// version it replaces is what could be used; and a version left out (an estimate excluded)
+/// never lets two versions of one file count. With [`Knowledge::Latest`] each chain counts its
+/// last eligible version, which is the projector's rule.
+///
+/// `versions` must hold every version of the chains of the ones asked about.
+///
+/// # Errors
+/// [`MissingVersion`] when a chain leads to a version not given.
+pub fn counted(
+    versions: &[VersionRecord],
+    revision: Revision,
+    knowledge: &Knowledge,
+) -> Result<BTreeMap<FileVersionId, AvailableAt>, MissingVersion> {
+    let by_id: BTreeMap<FileVersionId, &VersionRecord> =
+        versions.iter().map(|version| (version.id, version)).collect();
+    let counts = |review: &Option<Review>| review.filter(|review| review.counts_at(revision));
+    let mut counted = BTreeMap::new();
+    for start in versions {
+        if counts(&start.replaces).is_some() {
+            continue;
+        }
+        let mut chosen = None;
+        let mut visited = BTreeSet::new();
+        let mut current = Some(*start);
+        while let Some(version) = current {
+            if !visited.insert(version.id) {
+                break;
+            }
+            let eligible = version.id != start.id || start.first_of_file;
+            if eligible && knowledge.admits(version.available) {
+                chosen = Some(version);
+            }
+            current = match counts(&version.replaced_by) {
+                Some(review) => Some(
+                    **by_id
+                        .get(&review.replacement)
+                        .ok_or(MissingVersion(review.replacement))?,
+                ),
+                None => None,
+            };
+        }
+        if let Some(version) = chosen {
+            counted.insert(version.id, version.available);
+        }
+    }
+    Ok(counted)
 }
 
 /// An event as recorded: its series and the batch that committed it.
