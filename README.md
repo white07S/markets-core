@@ -418,6 +418,10 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `archive.duckdb_threads` | integer, 1 to 64 | `2` | threads DuckDB may use for a release | `4` |
 | `archive.duckdb_memory_mib` | integer, 64 to 1048576 | `1024` | MiB of memory DuckDB may use before it spills to `archive.work_dir` | `2048` |
 | `archive.process_memory_mib` | integer, 256 to 1048576 | `3072` | MiB of data memory the whole `markets-archive` process may allocate (`RLIMIT_DATA`), above `archive.duckdb_memory_mib`, since DuckDB's setting does not bound every allocation | `4096` |
+| `evict.url` | string | unset | the database login that evicts (the `markets_evict` role), as `database.url` and in the same database; unset, `database.url` | `"postgresql://markets_evict@db.example.com:5432/markets?sslmode=require"` |
+| `evict.password_env` | string | unset | the environment variable that holds that login's password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `evict.url` is unset) | `"MARKETS_EVICT_PASSWORD"` |
+| `evict.keep_days` | integer, 1 to 36500 | required | whole UTC days of event rows `markets-evict` keeps in the store, today included; an older day is evicted once verified releases hold every row of it | `60` |
+| `evict.lock_timeout_seconds` | integer, 1 to 600 | `5` | how long `markets-evict` waits for readers and writers of the store to let it drop a day; while it waits, new ones wait behind it | `10` |
 | `retention.days` | integer, 1 to 36500 | unset | drop rows, their day summaries and per-minute aggregates older than this many whole UTC days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |

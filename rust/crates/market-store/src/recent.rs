@@ -3,6 +3,12 @@
 //! chains, quotes, and the served trade minutes. Rows are read for a range of batches, so that a
 //! caller can read the batches up to the release head B elsewhere.
 //!
+//! Eviction (`markets-evict`) drops the event rows of batches up to the release head B, day by
+//! day. A snapshot reads how far it has gone (`ingestion.evictions`) and refuses to read rows of
+//! a batch up to there: the archive holds them. It takes its lock on `ingestion.heads` before
+//! anything else, so that it never starts in a state an eviction is about to drop (an eviction
+//! holds that row exclusively, migration 8).
+//!
 //! These reads decide nothing: which versions count at a knowledge cutoff, how chains resolve
 //! and how bars are built belong to `market-engine`; routing and the request model to
 //! `market-query`. Every function filters only by what the schema keys on (series, time, batch).
@@ -30,6 +36,9 @@ pub enum ReadError {
     Stored(String),
     /// An id read from the store is outside its domain.
     Id(IdError),
+    /// The event rows of batches up to this one may have been evicted: read them from the
+    /// archive's release.
+    Evicted(BatchId),
 }
 
 impl From<postgres::Error> for ReadError {
@@ -50,7 +59,9 @@ impl From<ProjectError> for ReadError {
             ProjectError::Database(error) => Self::Database(error),
             ProjectError::Id(error) => Self::Id(error),
             ProjectError::Stored(what) => Self::Stored(what),
-            other @ (ProjectError::Bar(_) | ProjectError::HeadMoved) => Self::Stored(other.to_string()),
+            other @ (ProjectError::Bar(_) | ProjectError::HeadMoved | ProjectError::Evicted(_)) => {
+                Self::Stored(other.to_string())
+            }
         }
     }
 }
@@ -61,6 +72,11 @@ impl fmt::Display for ReadError {
             Self::Database(error) => write!(f, "reading the recent store: {error}"),
             Self::Stored(what) => write!(f, "reading the recent store: a stored {what} is invalid"),
             Self::Id(error) => write!(f, "reading the recent store: {error}"),
+            Self::Evicted(batch) => write!(
+                f,
+                "reading the recent store: the event rows of batches up to {} have been evicted; read them from the archive",
+                batch.get()
+            ),
         }
     }
 }
@@ -70,7 +86,7 @@ impl std::error::Error for ReadError {
         match self {
             Self::Database(error) => Some(error),
             Self::Id(error) => Some(error),
-            Self::Stored(_) => None,
+            Self::Stored(_) | Self::Evicted(_) => None,
         }
     }
 }
@@ -116,6 +132,8 @@ pub struct FeedAvailability {
 pub struct Snapshot<'c> {
     tx: Transaction<'c>,
     keys: SeriesKeys,
+    /// The last batch whose event rows the store may no longer hold, if any was evicted.
+    evicted: Option<BatchId>,
 }
 
 impl<'c> Snapshot<'c> {
@@ -124,15 +142,40 @@ impl<'c> Snapshot<'c> {
     /// # Errors
     /// [`ReadError::Database`] when the transaction cannot start.
     pub fn open(client: &'c mut Client) -> Result<Self, ReadError> {
-        let tx = client
+        let mut tx = client
             .build_transaction()
             .isolation_level(IsolationLevel::RepeatableRead)
             .read_only(true)
             .start()?;
+        // The lock comes before the snapshot: LOCK takes none, the first query after it does.
+        // An eviction holding the heads exclusively has then either committed (and the snapshot
+        // sees what it recorded) or not begun to drop anything.
+        tx.batch_execute("LOCK TABLE ingestion.heads IN ACCESS SHARE MODE")?;
+        let evicted = tx
+            .query_one("SELECT max(through_batch) FROM ingestion.evictions", &[])?
+            .try_get::<_, Option<i64>>(0)?
+            .map(BatchId::new)
+            .transpose()?;
         Ok(Self {
             tx,
             keys: SeriesKeys::default(),
+            evicted,
         })
+    }
+
+    /// The last batch whose event rows may have been evicted: rows of batches up to it are read
+    /// from the archive, never from here. Absent before the first eviction.
+    #[must_use]
+    pub const fn evicted(&self) -> Option<BatchId> {
+        self.evicted
+    }
+
+    /// Refuses a read of batches after `after` when some of them may have been evicted.
+    fn holds(&self, after: Option<BatchId>) -> Result<(), ReadError> {
+        match self.evicted {
+            Some(evicted) if after < Some(evicted) => Err(ReadError::Evicted(evicted)),
+            Some(_) | None => Ok(()),
+        }
     }
 
     /// Ends the snapshot.
@@ -240,7 +283,8 @@ impl<'c> Snapshot<'c> {
     /// must not go past Q.
     ///
     /// # Errors
-    /// A query failure, or a stored row that does not rebuild.
+    /// A query failure, or a stored row that does not rebuild; [`ReadError::Evicted`] when the
+    /// batches include one whose rows may have been evicted.
     pub fn reports(
         &mut self,
         series: &[SeriesId],
@@ -265,7 +309,8 @@ impl<'c> Snapshot<'c> {
     /// `chains`, whatever its series and time. Held and replaced versions included.
     ///
     /// # Errors
-    /// A query failure, or a stored row that does not rebuild.
+    /// A query failure, or a stored row that does not rebuild; [`ReadError::Evicted`] when the
+    /// batches include one whose rows may have been evicted.
     pub fn chain_reports(
         &mut self,
         chains: &[(FeedId, TransactionId)],
@@ -288,6 +333,7 @@ impl<'c> Snapshot<'c> {
         (after, upto): (Option<BatchId>, BatchId),
         params: &[&(dyn postgres::types::ToSql + Sync)],
     ) -> Result<Vec<Recorded<TradeEvent>>, ReadError> {
+        self.holds(after)?;
         let join = "t.feed_id = l.feed_id AND t.chunk_time = l.chunk_time
                     AND t.file_version_id = l.file_version_id AND t.line = l.line";
         let sql = format!(
@@ -326,13 +372,15 @@ impl<'c> Snapshot<'c> {
     /// distributed in `[start, end)`, kept on time or late. Held and replaced versions included.
     ///
     /// # Errors
-    /// A query failure, or a stored row that does not rebuild.
+    /// A query failure, or a stored row that does not rebuild; [`ReadError::Evicted`] when the
+    /// batches include one whose rows may have been evicted.
     pub fn quotes(
         &mut self,
         series: &[SeriesId],
         (start, end): (UtcNanos, UtcNanos),
         (after, upto): (Option<BatchId>, BatchId),
     ) -> Result<Vec<Recorded<QuoteEvent>>, ReadError> {
+        self.holds(after)?;
         // The chunk clock is the distribution time floored to microseconds: it narrows the
         // chunks, the nanoseconds decide.
         let sql = format!(

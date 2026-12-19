@@ -344,6 +344,48 @@ class ArchiveSettings:
     process_memory_mib: int
 
 
+class Evict(_Section):
+    url: Line | None = Field(
+        default=None,
+        description="the database login that evicts (the `markets_evict` role), as `database.url` and "
+        "in the same database; unset, `database.url`",
+        examples=["postgresql://markets_evict@db.example.com:5432/markets?sslmode=require"],
+    )
+    password_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds that login's password; unset, libpq "
+        "looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `evict.url` is unset)",
+        examples=["MARKETS_EVICT_PASSWORD"],
+    )
+    keep_days: int = Field(
+        ge=1,
+        le=36500,
+        description="whole UTC days of event rows `markets-evict` keeps in the store, today included; "
+        "an older day is evicted once verified releases hold every row of it",
+        examples=[60],
+    )
+    lock_timeout_seconds: int = Field(
+        default=5,
+        ge=1,
+        le=600,
+        description="how long `markets-evict` waits for readers and writers of the store to let it "
+        "drop a day; while it waits, new ones wait behind it",
+        examples=[10],
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _no_secret(cls, url: str | None) -> str | None:
+        return None if url is None else _conninfo(url, "evict.password_env")
+
+
+@dataclass(frozen=True)
+class EvictSettings:
+    database_url: str = field(repr=False)  # may hold the password
+    keep_days: int
+    lock_timeout_seconds: int
+
+
 class Retention(_Section):
     days: int | None = Field(
         default=None,
@@ -408,6 +450,7 @@ class ConfigFile(_Section):
     originals: Originals = Originals()
     s3: S3 | None = None
     archive: Archive | None = None
+    evict: Evict | None = None
     retention: Retention = Retention()
     api: Api = Api()
     names: Names = Names()
@@ -435,10 +478,15 @@ class Settings:
     theme_css: Path | None
     s3: S3Settings | None = None
     archive: ArchiveSettings | None = None
+    evict: EvictSettings | None = None
 
     def secrets(self) -> Sequence[str]:
         """The secret values held, for the logs to hide."""
-        urls = (self.database_url, self.archive.database_url if self.archive else "")
+        urls = (
+            self.database_url,
+            self.archive.database_url if self.archive else "",
+            self.evict.database_url if self.evict else "",
+        )
         passwords = [conninfo_to_dict(url).get("password") or "" for url in urls if url]
         values = [s for s in (*passwords, self.openfigi_key) if s]
         if self.s3:
@@ -515,6 +563,23 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         if s3 is None:
             raise SettingsError("archive: needs the [s3] section, the bucket it publishes to")
         archive = _archive(config.archive, config.database.url, password, secret, local)
+    evict = None
+    if config.evict:
+        if archive is None:
+            raise SettingsError("evict: needs the [archive] section, whose releases it checks")
+        url, evict_password = _login(
+            config.evict.url,
+            config.evict.password_env,
+            "evict.password_env",
+            config.database.url,
+            password,
+            secret,
+        )
+        evict = EvictSettings(
+            database_url=make_conninfo(url, password=evict_password) if evict_password else url,
+            keep_days=config.evict.keep_days,
+            lock_timeout_seconds=config.evict.lock_timeout_seconds,
+        )
     theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
         raise SettingsError(f"api.theme_css: no file at {theme}")
@@ -525,6 +590,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         originals_dir=local("originals.dir", config.originals.dir),
         s3=s3,
         archive=archive,
+        evict=evict,
         feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
         recheck_days=config.collector.recheck_days,
@@ -541,14 +607,19 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
     )
 
 
+def _login(
+    url: str | None, password_env: str | None, key: str, database_url: str, password: str, secret
+) -> tuple[str, str]:
+    """A program's own login: without a URL, the database's, and its password unless it names one."""
+    if url is None:
+        return database_url, password if password_env is None else secret(key, password_env)
+    return url, secret(key, password_env)
+
+
 def _archive(archive: Archive, database_url: str, password: str, secret, local) -> ArchiveSettings:
-    """Without its own login, the archive uses the database's, and its password unless it names one."""
-    if archive.url is None:
-        url = database_url
-        if archive.password_env is not None:
-            password = secret("archive.password_env", archive.password_env)
-    else:
-        url, password = archive.url, secret("archive.password_env", archive.password_env)
+    url, password = _login(
+        archive.url, archive.password_env, "archive.password_env", database_url, password, secret
+    )
     return ArchiveSettings(
         database_url=make_conninfo(url, password=password) if password else url,
         catalog_schema=archive.catalog_schema,

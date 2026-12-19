@@ -10,12 +10,22 @@ from markdown_it import MarkdownIt
 from psycopg.conninfo import conninfo_to_dict
 
 from markets_core.feeds import BY_ID, FEEDS
-from markets_core.settings import ROOT, ArchiveSettings, ConfigFile, S3Settings, Settings, SettingsError, load
+from markets_core.settings import (
+    ROOT,
+    ArchiveSettings,
+    ConfigFile,
+    EvictSettings,
+    S3Settings,
+    Settings,
+    SettingsError,
+    load,
+)
 
 EXAMPLES = ROOT / "examples"
 SECRETS = {
     "MARKETS_DATABASE_PASSWORD": "example-password",
     "MARKETS_ARCHIVE_PASSWORD": "example-archive-password",
+    "MARKETS_EVICT_PASSWORD": "example-evict-password",
     "OPENFIGI_API_KEY": "example-key",
     "S3_ACCESS_KEY_ID": "example-access",
     "S3_SECRET_ACCESS_KEY": "example-secret",
@@ -96,7 +106,10 @@ def test_the_full_example_sets_every_option():
             duckdb_memory_mib=2048,
             process_memory_mib=4096,
         ),
+        evict=EvictSettings(database_url=s.evict.database_url, keep_days=60, lock_timeout_seconds=10),
     )
+    assert conninfo_to_dict(s.evict.database_url)["user"] == "markets_evict"
+    assert conninfo_to_dict(s.evict.database_url)["password"] == "example-evict-password"
     assert conninfo_to_dict(s.archive.database_url)["user"] == "markets_archive"
     assert conninfo_to_dict(s.archive.database_url)["password"] == "example-archive-password"
     assert conninfo_to_dict(s.database_url)["password"] == "example-password"
@@ -421,6 +434,39 @@ def test_the_archive_uses_the_database_login_unless_it_names_its_own(tmp_path):
     ],
 )
 def test_a_bad_archive_section_is_refused(tmp_path, text, message):
+    with pytest.raises(SettingsError, match=re.escape(message)) as refused:
+        load(write(tmp_path, DB + text), SECRETS)
+    assert "hunter2" not in str(refused.value)
+
+
+def test_eviction_uses_the_database_login_unless_it_names_its_own(tmp_path):
+    text = '[database]\nurl = "postgresql:///m"\npassword_env = "MARKETS_DATABASE_PASSWORD"\n' + S3_SECTION
+    s = load(write(tmp_path, text + "[archive]\n[evict]\nkeep_days = 30\n"), SECRETS)
+    assert s.evict == EvictSettings(s.database_url, keep_days=30, lock_timeout_seconds=5)
+    s = load(
+        write(
+            tmp_path, text + "[archive]\n[evict]\nkeep_days = 30\npassword_env = 'MARKETS_EVICT_PASSWORD'\n"
+        ),
+        SECRETS,
+    )
+    assert conninfo_to_dict(s.evict.database_url) == {"dbname": "m", "password": "example-evict-password"}
+    assert "example-evict-password" in s.secrets()
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        (S3_SECTION + "[evict]\nkeep_days = 30\n", "evict: needs the [archive] section"),
+        (S3_SECTION + "[archive]\n[evict]\n", "evict.keep_days: required"),
+        (S3_SECTION + "[archive]\n[evict]\nkeep_days = 0\n", "evict.keep_days"),
+        (S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nlock_timeout_seconds = 0\n", "evict.lock_timeout"),
+        (
+            S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nurl = 'postgresql://a:hunter2@h/m'\n",
+            "give the password through evict.password_env",
+        ),
+    ],
+)
+def test_a_bad_evict_section_is_refused(tmp_path, text, message):
     with pytest.raises(SettingsError, match=re.escape(message)) as refused:
         load(write(tmp_path, DB + text), SECRETS)
     assert "hunter2" not in str(refused.value)

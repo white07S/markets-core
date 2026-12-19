@@ -320,6 +320,21 @@ def digests(
     return {series: (n, int(total)) for series, n, total in rows}
 
 
+def file_digests(
+    con: duckdb.DuckDBPyConnection, table: Table, path: str, first: int, last: int, day: int
+) -> tuple[int, dict[int, tuple[int, int]]]:
+    """All rows of one Parquet file of the table, and those of batches `first` to `last` on one
+    UTC day per series with their digest, as `digests` and `postgres_digest_query` take it."""
+    digest = _row_hash((c.duckdb_text() for c in table.columns), "0x", "({})::BIGINT")
+    total = con.execute("SELECT count(*) FROM read_parquet(?)", [path]).fetchone()
+    rows = con.execute(
+        f"SELECT series_id, count(*), sum({digest}) FROM read_parquet(?)"
+        " WHERE batch_id BETWEEN ? AND ? AND chunk_time >= ? AND chunk_time < ? GROUP BY 1",
+        [path, first, last, *day_bounds(day)],
+    ).fetchall()
+    return (total[0] if total else 0), {series: (n, int(sum_)) for series, n, sum_ in rows}
+
+
 def rows(con: duckdb.DuckDBPyConnection, table: Table, snapshot: int, first: int, last: int) -> int:
     """All rows of batches `first` to `last` in the catalog's snapshot."""
     row = con.execute(

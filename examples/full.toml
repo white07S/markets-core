@@ -61,6 +61,17 @@ duckdb_threads = 4
 duckdb_memory_mib = 2048
 process_memory_mib = 4096
 
+[evict]
+# The login that evicts (the markets_evict role), in the same database as [database];
+# database.url when left out.
+url = "postgresql://markets_evict@db.example.com:5432/markets?sslmode=require"
+password_env = "MARKETS_EVICT_PASSWORD"
+# Whole UTC days of event rows kept in the store, today included; older days go once verified
+# releases hold every row of them.
+keep_days = 60
+# How long to wait for readers and writers of the store before giving up on a day.
+lock_timeout_seconds = 10
+
 [retention]
 # Drop rows, their day summaries and per-minute aggregates older than this many whole UTC days
 # (1 to 36500); leave out to keep everything.

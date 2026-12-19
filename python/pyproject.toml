@@ -25,6 +25,7 @@ originals-check = "markets_core.uploads:main"
 markets-rebuild = "markets_core.serving:main"
 markets-bench = "markets_core.bench:main"
 markets-archive = "markets_core.archive:main"
+markets-evict = "markets_core.evict:main"
 
 [dependency-groups]
 dev = [

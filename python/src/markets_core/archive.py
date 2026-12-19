@@ -235,9 +235,14 @@ def _verify(
     pg: psycopg.Connection, con: duckdb.DuckDBPyConnection, bucket: Bucket, snapshot: int, info: dict
 ) -> None:
     """Every object as uploaded, then every UTC day and series of every table with the same
-    rows and digest in the snapshot as in PostgreSQL. Raises Refused on the first difference."""
+    rows and digest in the snapshot as in PostgreSQL. Raises Refused on the first difference.
+
+    A day whose rows of the release `markets-evict` has dropped is compared with what the store
+    recorded of its file instead (object, length, SHA-256 and rows): the file was verified
+    against the rows just before they were dropped."""
     release = Release(info["first"], info["last"])
     tables = {table.name: table for table in lake.TABLES}
+    evicted = _evicted(pg, release)
     for f in info["files"]:
         try:
             bucket.verify(f["key"], f["sha256"], f["bytes"], f["md5"], legacy=False)
@@ -252,10 +257,24 @@ def _verify(
     for table in lake.TABLES:
         # One day at a time, so memory holds one day's series. A day with a file but no rows in
         # the store is compared too.
-        filed = {f["day"] for f in info["files"] if f["table"] == table.name}
+        filed = {f["day"]: f for f in info["files"] if f["table"] == table.name}
         days = set(_days(pg, table, release)) | {_day_number(day) for day in filed}
-        total = 0
+        total = gone = 0
         for day in sorted(days):
+            if day in evicted:
+                f = filed.get(_day(day))
+                if f is None or evicted[day].get(table.name) != (
+                    f["key"],
+                    f["rows"],
+                    f["bytes"],
+                    f["sha256"],
+                ):
+                    raise Refused(
+                        f"release {release.id} failed verification: its {table.name} file of {_day(day)},"
+                        " whose rows were evicted, is not the one the store recorded"
+                    )
+                gone += f["rows"]
+                continue
             expected = _expected(pg, table, release, day)
             total += sum(n for n, _ in expected.values())
             try:
@@ -273,12 +292,27 @@ def _verify(
             lake.rows(con, table, snapshot, release.first, release.last),
             _total(pg, table, release),
         )
-        if not rows == total == stored:
+        if not rows - gone == total == stored:
             raise Refused(
                 f"release {release.id} failed verification: {table.name} holds {rows} rows, the store"
-                f" {stored}, the days compared {total}"
+                f" {stored}, the days compared {total}, the days evicted {gone}"
             )
     log.info("release %s verified: snapshot %d, %d files", release.id, snapshot, len(info["files"]))
+
+
+def _evicted(pg: psycopg.Connection, release: Release) -> dict[int, dict[str, tuple]]:
+    """The days whose rows of the release were evicted, with each table's file as the store
+    recorded it (object, rows, length, SHA-256)."""
+    found: dict[int, dict[str, tuple]] = {}
+    rows = pg.execute(
+        "SELECT f.day, f.table_name, f.object_key, f.rows, f.bytes, f.sha256 FROM ingestion.release_files f"
+        " WHERE f.last_batch = %s AND EXISTS (SELECT 1 FROM ingestion.evictions e"
+        " WHERE e.day = f.day AND e.through_batch >= %s)",
+        [release.last, release.last],
+    ).fetchall()
+    for day, table, *recorded in rows:
+        found.setdefault(day, {})[table] = tuple(recorded)
+    return found
 
 
 def _point(

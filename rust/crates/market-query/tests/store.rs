@@ -30,7 +30,7 @@ use common::{Result, Scratch, at, feed, price, quote, report, trade};
 use market_archive::{Lake, LakeError};
 use market_core::{
     Availability, AvailableAt, BatchId, EstimateRule, Event, FileName, FileVersion, FileVersionKey,
-    Lifecycle, ReceivedAt, SeriesId, Sha256,
+    Lifecycle, ReceivedAt, SeriesId, Sha256, UtcNanos,
 };
 use market_engine::lifecycle::TradeStatus::{Cancellation, Cancelled, Effective};
 use market_query::{
@@ -38,8 +38,8 @@ use market_query::{
     RouteError, SeriesSet, Store, StoreError, TimeRange, Version, compute,
 };
 use market_store::ledger::{self, Commit, Content, File, Opened, Row};
-use market_store::projector;
-use market_store::recent::{ReportClock, Snapshot};
+use market_store::projector::{self, ProjectError};
+use market_store::recent::{ReadError, ReportClock, Snapshot};
 use postgres::Client;
 
 const DATABASE: &str = "markets_query_test";
@@ -893,5 +893,146 @@ fn the_archive_answers_once_released_rows_are_evicted() -> Result {
         ),
         "{refused:?}"
     );
+    Ok(())
+}
+
+/// UTC day of the scenario (days since 1970-01-01): every event row of it falls there.
+fn scenario_day() -> i32 {
+    i32::try_from(at(0).nanos().div_euclid(86_400 * common::SECOND)).unwrap()
+}
+
+/// Evicts the scenario's day through the eviction role, as `markets-evict` does once it has
+/// verified the release files: `Ok` with the rows dropped per table, or the store's refusal.
+fn evict(session: &mut Client, through: i64) -> std::result::Result<Vec<(String, i64)>, postgres::Error> {
+    let mut tx = session.transaction()?;
+    let dropped = tx
+        .query(
+            "SELECT evicted_table, evicted_rows FROM market.evict_day($1, $2)",
+            &[&scenario_day(), &through],
+        )?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    tx.commit()?;
+    Ok(dropped)
+}
+
+/// Eviction through the store (`market.evict_day`, migration 8) drops a day only once every row
+/// of it is in a recorded release up to B; until then it refuses and drops nothing. Once the day
+/// is gone, every answer through the archive is the one the store gave while it held the rows;
+/// the recent store alone refuses rather than answer without them; a reader's open snapshot
+/// holds the eviction back; and a later batch that would recompute the day is not projected.
+#[test]
+fn evicting_a_day_changes_no_answer_read_through_the_archive() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create("markets_query_evict_test")? else {
+        return Ok(());
+    };
+    let (trades, book) = archived_scenario(&scratch)?;
+    let mut admin = scratch.admin()?;
+    let mut reader = scratch.session("markets_read")?;
+    let mut evictor = scratch.session("markets_evict")?;
+    let asked = sweep(trades, book);
+    let expected: Vec<String> = asked
+        .iter()
+        .map(|asked| answers(&mut Store::new(&mut reader), asked).map_err(|error| error.to_string()))
+        .collect::<std::result::Result<_, _>>()?;
+    let rows = |admin: &mut Client| -> Result<i64> {
+        Ok(admin
+            .query_one(
+                "SELECT (SELECT count(*) FROM market.quote_events) + (SELECT count(*) FROM market.trade_reports)
+                      + (SELECT count(*) FROM market.late_events)",
+                &[],
+            )?
+            .try_get(0)?)
+    };
+    let stored = rows(&mut admin)?;
+    assert!(stored > 0);
+    let refusal = postgres::error::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
+
+    // Not before B is recorded at all, and not while a row of the day is after B.
+    assert_eq!(evict(&mut evictor, 1).unwrap_err().code(), Some(&refusal));
+    let mut bucket = Bucket::default();
+    for last in 1..=6_i64 {
+        publish(&mut admin, &mut bucket, (last, last))?;
+        admin.execute("UPDATE ingestion.heads SET verified = $1", &[&last])?;
+        if last < 6 {
+            let refused = evict(&mut evictor, last).unwrap_err();
+            assert_eq!(refused.code(), Some(&refusal), "B = {last}: {refused:?}");
+            assert_eq!(rows(&mut admin)?, stored, "B = {last}: nothing dropped");
+        }
+    }
+    // B named wrongly is refused.
+    assert_eq!(evict(&mut evictor, 5).unwrap_err().code(), Some(&refusal));
+
+    // A reader's snapshot holds the eviction back until it ends.
+    let mut early = scratch.session("markets_read")?;
+    let snapshot = Snapshot::open(&mut early)?;
+    evictor.batch_execute("SET lock_timeout = '200ms'")?;
+    let waited = evict(&mut evictor, 6).unwrap_err();
+    assert_eq!(
+        waited.code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "{waited:?}"
+    );
+    snapshot.close()?;
+    assert_eq!(rows(&mut admin)?, stored);
+
+    let dropped = evict(&mut evictor, 6)?;
+    assert_eq!(dropped.iter().map(|(_, n)| n).sum::<i64>(), stored, "{dropped:?}");
+    assert_eq!(rows(&mut admin)?, 0);
+    let recorded: (i32, i64) = {
+        let row = admin.query_one("SELECT day, through_batch FROM ingestion.evictions", &[])?;
+        (row.try_get(0)?, row.try_get(1)?)
+    };
+    assert_eq!(recorded, (scenario_day(), 6));
+
+    // Every answer through the archive is unchanged.
+    let mut lake = Lake::new(scratch.session("markets_read")?, bucket.clone());
+    for (asked, expected) in asked.iter().zip(&expected) {
+        let mut store = Store::with_archive(&mut reader, &mut lake);
+        assert_eq!(
+            answers(&mut store, asked).map_err(|error| error.to_string())?,
+            *expected,
+            "{asked:?}"
+        );
+    }
+    // The recent store alone no longer holds batches up to 6: it says so instead of answering.
+    let visible = request(
+        trades,
+        (-300, 300),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    );
+    let refused = Store::new(&mut reader).trades(&visible);
+    assert!(
+        matches!(
+            refused,
+            Err(QueryError::Source(RouteError::Recent(ReadError::Evicted(through)))) if through == batch(6)
+        ),
+        "{refused:?}"
+    );
+
+    // A cancellation of T1 published later the same day: projecting it would resolve T1's chain
+    // over reports the store no longer holds, so the projector refuses and Q stays.
+    let mut writer = scratch.session("markets_ingest")?;
+    let late = version(&mut writer, "trades-4", 0, observed(500))?;
+    let events = trades_of(
+        &late,
+        &[report(1, Some("T1"), Lifecycle::Cancel, (10, 450), "10.5", "100")],
+    );
+    commit(&mut writer, &late, &events)?;
+    let refused = projector::project_next(&mut writer);
+    assert!(
+        matches!(refused, Err(ProjectError::Evicted(day)) if day == UtcNanos::from_nanos(i64::from(scenario_day()) * 86_400 * common::SECOND)),
+        "{refused:?}"
+    );
+    let q: Option<i64> = admin
+        .query_one("SELECT projected FROM ingestion.heads", &[])?
+        .try_get(0)?;
+    assert_eq!(q, Some(6));
+    // Its row is after B: the day is not evicted again until a release holds it.
+    assert_eq!(evict(&mut evictor, 6).unwrap_err().code(), Some(&refusal));
     Ok(())
 }

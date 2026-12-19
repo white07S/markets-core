@@ -103,6 +103,13 @@ class Bucket:
             for obj in page.get("Contents", [])
         }
 
+    def download(self, key: str, path: Path) -> None:
+        """Write the object's bytes to `path`, a chunk at a time."""
+        body = self.client.get_object(Bucket=self.name, Key=key)["Body"]
+        with path.open("wb") as out:
+            while chunk := body.read(1 << 20):
+                out.write(chunk)
+
     def read(self, key: str) -> bytes:
         return self.client.get_object(Bucket=self.name, Key=key)["Body"].read()
 

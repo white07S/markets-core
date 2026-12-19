@@ -452,15 +452,57 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
             refused(tx, record, denied)?;
             refused(tx, "UPDATE ingestion.heads SET verified = 1", denied)?;
         }
+        // Chunks are dropped only through market.evict_day (migration 8), by the eviction role.
+        refused(tx, drop_quote, denied)?;
         if role == "markets_evict" {
-            assert_eq!(tx.query(drop_quote, &[])?.len(), 1);
-            check(tx, "SELECT count(*) = 0 FROM market.quote_events")?;
+            evict(tx)?;
         } else {
-            refused(tx, drop_quote, denied)?;
+            refused(tx, EVICT_QUOTE_DAY, denied)?;
             check(tx, "SELECT count(*) = 1 FROM market.quote_events")?;
         }
         tx.batch_execute("RESET ROLE")?;
     }
+    Ok(())
+}
+
+/// The quote of 1969-12-31 (UTC day -1) is batch 1's, of the release ending at 1 (B), recorded
+/// with no file: eviction refuses the day until the release records the file holding it.
+const EVICT_QUOTE_DAY: &str = "SELECT * FROM market.evict_day(-1, 1)";
+
+fn evict(tx: &mut Transaction<'_>) -> Result {
+    let refusal = &SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
+    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    // B is batch 1, not 2.
+    refused(tx, "SELECT * FROM market.evict_day(-1, 2)", refusal)?;
+    tx.batch_execute(
+        "RESET ROLE;
+         INSERT INTO ingestion.release_files (last_batch, table_name, day, object_key, rows, bytes, sha256)
+             VALUES (1, 'quote_events', -1, 'archive/data/quote_events/example.parquet', 1, 10, repeat('0', 64));
+         SET LOCAL ROLE markets_evict",
+    )?;
+    let dropped: Vec<(String, i64)> = tx
+        .query(EVICT_QUOTE_DAY, &[])?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            ("quote_events".to_owned(), 1),
+            ("trade_reports".to_owned(), 0),
+            ("late_events".to_owned(), 0)
+        ]
+    );
+    check(tx, "SELECT count(*) = 0 FROM market.quote_events")?;
+    check(
+        tx,
+        "SELECT (day, through_batch, quote_rows, trade_rows, late_rows) = (-1, 1, 1, 0, 0)
+           FROM ingestion.evictions",
+    )?;
+    // Nothing is left to evict on that day; the trades of 1 January have no file yet.
+    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    refused(tx, "SELECT * FROM market.evict_day(0, 1)", refusal)?;
+    check(tx, "SELECT count(*) = 2 FROM market.trade_reports")?;
     Ok(())
 }
 
