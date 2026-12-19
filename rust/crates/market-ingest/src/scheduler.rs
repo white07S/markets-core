@@ -29,7 +29,7 @@
 //!
 //! Time comes from a [`Clock`]; this module reads no clock and starts no runtime.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -253,6 +253,10 @@ pub struct Scheduler<'a, A, L, C> {
     limits: Limits,
     queue: ByteQueue<Item>,
     discovered: Mutex<BTreeMap<FeedId, UtcNanos>>,
+    /// When this run first saw each listed file in a catalogue response, so a download retried
+    /// at a later round keeps the first time. Forgotten with the catalogue's own entry, so it
+    /// stays the size of the catalogue; a restart starts it afresh.
+    first_listed: Mutex<HashMap<(usize, FileDate, FileName), UtcNanos>>,
     /// Held for the length of a run: one run at a time.
     running: Mutex<()>,
 }
@@ -320,6 +324,7 @@ where
                 bytes: limits.queue_bytes.get(),
             }),
             discovered: Mutex::default(),
+            first_listed: Mutex::default(),
             running: Mutex::new(()),
         }
     }
@@ -355,6 +360,7 @@ where
         let _running = lock(&self.running);
         let queue = &self.queue;
         lock(&self.discovered).clear();
+        lock(&self.first_listed).clear();
         queue.reopen();
         let report = Mutex::new(Report::default());
         let again: Mutex<Vec<Again>> = Mutex::new(Vec::new());
@@ -375,9 +381,13 @@ where
                     break;
                 }
                 let snapshot = {
+                    // The queue first: a worker records a file's outcome before it releases the
+                    // file, so a queue seen empty here has every outcome in the report below.
+                    let usage = queue.usage();
                     let mut report = lock(&report);
                     report.rounds = report.rounds.saturating_add(1);
-                    let snapshot = with_usage(report.clone(), queue);
+                    let mut snapshot = report.clone();
+                    snapshot.queue = usage;
                     report.failures.clear();
                     snapshot
                 };
@@ -529,6 +539,8 @@ where
             // Forget what the feed no longer lists, so the set stays the size of its catalogue.
             let listed: HashSet<(FileDate, &FileName)> = listings.iter().map(|l| (l.date, &l.name)).collect();
             lock(queued).retain(|(source, date, name)| *source != index || listed.contains(&(*date, name)));
+            lock(&self.first_listed)
+                .retain(|(source, date, name), _| *source != index || listed.contains(&(*date, name)));
             for listing in listings {
                 let key = (index, listing.date, listing.name.clone());
                 if lock(queued).contains(&key) {
@@ -545,13 +557,16 @@ where
                             source: index,
                             found,
                             received: None,
-                            listed: Some(discovered_at),
+                            listed: Some(self.first_listed(&key, discovered_at)),
                         };
                         // Taken on by this run from here: queued now, or retried each round.
                         lock(queued).insert(key);
                         self.requeue(again_item, queue, report, again);
                     }
-                    Ok(None) => work.push((index, listing, discovered_at)),
+                    Ok(None) => {
+                        let first = self.first_listed(&key, discovered_at);
+                        work.push((index, listing, first));
+                    }
                     Err(error) => Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error),
                 }
             }
@@ -576,6 +591,11 @@ where
                 });
             }
         });
+    }
+
+    /// The time this run first saw `key` listed, `now` if this is the first time.
+    fn first_listed(&self, key: &(usize, FileDate, FileName), now: UtcNanos) -> UtcNanos {
+        *lock(&self.first_listed).entry(key.clone()).or_insert(now)
     }
 
     /// Downloads, keeps and queues one file; true once it is queued.

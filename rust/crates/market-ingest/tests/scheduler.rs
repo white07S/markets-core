@@ -43,6 +43,8 @@ fn file(minute: u32) -> (Listing, Vec<u8>) {
 struct Feed {
     files: Mutex<Vec<(Listing, Vec<u8>)>>,
     fetches: Mutex<usize>,
+    /// Fetches to fail before the next one succeeds.
+    failing: Mutex<usize>,
     fetched: Condvar,
     feed: market_ingest::Feed,
 }
@@ -52,6 +54,7 @@ impl Feed {
         Self {
             files: Mutex::new(minutes.into_iter().map(file).collect()),
             fetches: Mutex::new(0),
+            failing: Mutex::new(0),
             fetched: Condvar::new(),
             feed: dmd_feed("lse-pre").unwrap().feed().unwrap(),
         }
@@ -96,6 +99,12 @@ impl FeedAdapter for &Feed {
     fn fetch(&self, listing: &Listing) -> Result<Vec<u8>, Gone> {
         *self.fetches.lock().unwrap() += 1;
         self.fetched.notify_all();
+        let mut failing = self.failing.lock().unwrap();
+        if *failing > 0 {
+            *failing -= 1;
+            return Err(Gone);
+        }
+        drop(failing);
         let files = self.files.lock().unwrap();
         files
             .iter()
@@ -336,6 +345,41 @@ fn every_listed_file_is_landed_parsed_and_committed_once_at_the_clocks_time() {
     );
     assert_eq!(feed.fetches(), fetches, "a kept file is not downloaded again");
     assert_each_committed_once(&ledger, 0..6);
+}
+
+/// A clock moved by the test.
+struct Stepped(Mutex<i64>);
+
+impl Clock for Stepped {
+    fn now(&self) -> UtcNanos {
+        UtcNanos::from_nanos(*self.0.lock().unwrap())
+    }
+}
+
+#[test]
+fn a_download_retried_keeps_the_time_the_file_was_first_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    *feed.failing.lock().unwrap() = 1;
+    let ledger = FakeLedger::new(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = Stepped(Mutex::new(NOW));
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    // Five minutes between rounds: the first round lists the file and fails to download it.
+    let report = scheduler.run(|report| {
+        *clock.0.lock().unwrap() += 300_000_000_000;
+        report.rounds < 2
+    });
+    assert_eq!((report.landed, report.committed), (1, 1), "{report:?}");
+    assert_eq!(
+        ledger.listed(),
+        vec![Some(UtcNanos::from_nanos(NOW))],
+        "listed at the first round's catalogue read, not the retry's"
+    );
 }
 
 #[test]
