@@ -89,8 +89,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 6",
-            "Pending(6)",
+            "DELETE FROM ingestion.schema_version WHERE version = 7",
+            "Pending(7)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
