@@ -593,7 +593,7 @@ fn version_with(
 fn review_of(writer: &mut Client, name: &str, previous: &FileVersion, replacement: &FileVersion) -> Result {
     writer.execute(
         "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)
-         VALUES ('example', $1, $2, $3, 0)",
+         VALUES ('example', $1::text, $2, $3, 0)",
         &[&name, &previous.id.get(), &replacement.id.get()],
     )?;
     Ok(())
