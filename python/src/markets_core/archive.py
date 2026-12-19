@@ -13,10 +13,13 @@ The catalog is copied under `archive/catalog/<release>/` for the release B names
 another is published, and for each new one; `--restore-catalog` loads the newest copy of a
 release that checks out into an empty schema.
 
+The store records which backup that is (`ingestion.catalog_backups`, store migration 10).
+
 With `archive.retain_days`, each run then puts every recorded release file not yet retained under
 S3 Object Lock: its bytes are checked against the store's record, that exact object version is
 retained and the version, mode and end recorded (store migration 9). `markets-evict` evicts only
-days whose files are so retained.
+days whose files are so retained. A release is kept for as long as the store records it: each run
+extends the retention of a recorded version once less than half of `archive.retain_days` is left.
 """
 
 import argparse
@@ -98,44 +101,66 @@ def run(
 
 
 def _retain_recorded(pg: psycopg.Connection, bucket: Bucket, archive: ArchiveSettings, now: datetime) -> None:
-    """Put every recorded release file without a retained version under S3 Object Lock, and record
-    the version, mode and end of retention (store migration 9) for `markets-evict`. Each file's
-    bytes are read and checked against the store's record first, and the version retained is the
-    one S3 states those bytes for. The eviction role cannot write this record."""
+    """Keep every recorded release file under S3 Object Lock for as long as the store records it.
+
+    A file without a retained version gets one: its bytes are read and checked against the
+    store's record, and the version S3 states those bytes for is retained for
+    `archive.retain_days` and recorded (version, mode, end; store migration 9) for
+    `markets-evict`, which the eviction role cannot write. A recorded version whose retention has
+    less than half of `archive.retain_days` left is read and checked the same way, and its
+    retention extended to `archive.retain_days` from now: once a day is evicted, that version is
+    the only copy of its rows, so it is never let go."""
     if archive.retain_days is None:
+        retained = pg.execute("SELECT count(*) FROM ingestion.release_files WHERE version_id IS NOT NULL")
+        if retained.fetchone()[0]:
+            raise Refused(
+                "release files are under Object Lock retention, which only archive.retain_days extends:"
+                " set it again, or their retention lapses"
+            )
         log.info("archive.retain_days is unset: release files are not retained, and nothing can be evicted")
         return
     until = (now + timedelta(days=archive.retain_days)).replace(microsecond=0)
+    renew_before = now + timedelta(days=archive.retain_days / 2)
     files = pg.execute(
-        "SELECT object_key, bytes, sha256 FROM ingestion.release_files WHERE version_id IS NULL ORDER BY 1"
+        "SELECT object_key, bytes, sha256, version_id FROM ingestion.release_files"
+        " WHERE version_id IS NULL OR retained_until_ns < %s ORDER BY 1",
+        [_nanos(renew_before)],
     ).fetchall()
     folder = archive.work_dir / "retain"
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
     try:
-        for key, size, sha256 in files:
+        for key, size, sha256, recorded in files:
             path = folder / "object"
-            bucket.download(key, path)
+            bucket.download(key, path, recorded)
             found, md5 = file_digests(path)
             if (path.stat().st_size, found) != (size, sha256):
-                raise Refused(f"{key} is not the file the release recorded; it is not retained")
+                which = f"version {recorded} of {key}" if recorded else key
+                raise Refused(f"{which} is not the file the release recorded; it is not retained")
             try:
                 version, mode, retained = bucket.protect(
-                    key, sha256, size, md5, archive.retention_mode, until
+                    key, sha256, size, md5, archive.retention_mode, until, recorded
                 )
             except ClientError as error:
                 raise Refused(
                     f"{key} could not be put under Object Lock retention (the bucket must have versioning"
                     f" and Object Lock enabled): {error}"
                 ) from None
+            if recorded is not None and version != recorded:
+                raise Refused(f"{key}: S3 retained version {version}, not the recorded {recorded}")
             pg.execute(
                 "UPDATE ingestion.release_files SET version_id = %s, lock_mode = %s, retained_until_ns = %s"
                 " WHERE object_key = %s",
-                [version, mode, int(retained.timestamp()) * 1_000_000_000, key],
+                [version, mode, _nanos(retained), key],
             )
             log.info("%s: version %s retained (%s) until %s", key, version, mode, retained)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def _nanos(at: datetime) -> int:
+    """Whole seconds since 1970 of `at`, in nanoseconds: S3 states retention to the second."""
+    return int(at.timestamp()) * 1_000_000_000
 
 
 def _heads(pg: psycopg.Connection) -> tuple[int, int]:
@@ -359,7 +384,7 @@ def _evicted(pg: psycopg.Connection, release: Release) -> dict[int, dict[str, tu
     rows = pg.execute(
         "SELECT f.day, f.table_name, f.object_key, f.rows, f.bytes, f.sha256 FROM ingestion.release_files f"
         " WHERE f.last_batch = %s AND EXISTS (SELECT 1 FROM ingestion.evictions e"
-        " WHERE e.day = f.day AND e.through_batch >= %s)",
+        " WHERE e.day = f.day AND e.through_batch >= %s AND e.restored_ns IS NULL)",
         [release.last, release.last],
     ).fetchall()
     for day, table, *recorded in rows:
@@ -480,12 +505,17 @@ def _backup(
     """Copy every table of the catalog, columns and rows, from one snapshot of the database, to
     a folder of its own under the release, manifest last. A release is backed up when one of its
     manifests checks out with every file it lists and records this release's contents; a damaged
-    attempt, or one of another release under the same id, is left and a new one made."""
+    attempt, or one of another release under the same id, is left and a new one made. The store
+    records the backup's manifest (`ingestion.catalog_backups`): `markets-evict` evicts only while
+    the release B names has one, and checks it out again."""
     latest = lake.latest_release(con)
     if latest is None or latest[1]["release"] != release.id:
         raise Refused(f"the catalog's newest release is not {release.id}; it cannot be backed up as that")
     contents = _release_sha256(latest[1])
-    if _backups(bucket, release.id, contents):
+    found = _backups(bucket, release.id, contents)
+    if found:
+        key, sha256, _ = found[0]
+        _record_backup(pg, release, key, sha256)
         return
     prefix = f"{CATALOG_PREFIX}{release.id}/{now.astimezone(UTC):%Y%m%dT%H%M%S%fZ}/"
     folder = archive.work_dir / "catalog"
@@ -519,38 +549,52 @@ def _backup(
     sha256, _ = file_digests(manifest)
     bucket.upload(f"{prefix}manifest.json", manifest, sha256, manifest.stat().st_size, put_at=now)
     shutil.rmtree(folder)
+    _record_backup(pg, release, f"{prefix}manifest.json", sha256)
     log.info("catalog backed up for release %s: %d tables, under %s", release.id, len(entries), prefix)
 
 
-def _backups(bucket: Bucket, release_id: str, contents: str | None = None) -> list[dict]:
-    """The release's backups whose manifest and files check out, newest first; with `contents`,
-    only those of the release with that digest."""
+def _record_backup(pg: psycopg.Connection, release: Release, key: str, sha256: str) -> None:
+    """Record `key` (its SHA-256 `sha256`) as the release's catalog backup, unless it is already."""
+    pg.execute(
+        "INSERT INTO ingestion.catalog_backups AS b (last_batch, manifest_key, manifest_sha256)"
+        " VALUES (%s, %s, %s) ON CONFLICT (last_batch) DO UPDATE"
+        " SET manifest_key = excluded.manifest_key, manifest_sha256 = excluded.manifest_sha256,"
+        " recorded_ns = (extract(epoch FROM clock_timestamp()) * 1000000)::bigint * 1000"
+        " WHERE (b.manifest_key, b.manifest_sha256) IS DISTINCT FROM (excluded.manifest_key, excluded.manifest_sha256)",
+        [release.last, key, sha256],
+    )
+
+
+def _backups(bucket: Bucket, release_id: str, contents: str | None = None) -> list[tuple[str, str, dict]]:
+    """The release's backups whose manifest and files check out, newest first, each as its
+    manifest's key, the manifest's SHA-256 and the manifest; with `contents`, only those of the
+    release with that digest."""
     found = []
     keys = bucket.keys_under(f"{CATALOG_PREFIX}{release_id}/")
     for key in sorted((k for k in keys if k.endswith("/manifest.json")), reverse=True):
         try:
-            manifest = _checked_manifest(bucket, key, release_id)
+            sha256, manifest = checked_manifest(bucket, key, release_id)
         except (OSError, ValueError, KeyError, BotoCoreError, ClientError) as error:
             log.warning("catalog backup %s does not check out: %s", key, error)
             continue
         if contents is None or manifest.get("release_sha256") == contents:
-            found.append(manifest)
+            found.append((key, sha256, manifest))
     return found
 
 
-def _checked_manifest(bucket: Bucket, key: str, release_id: str) -> dict:
-    """The manifest at `key`, if its bytes are those its upload recorded (x-amz-meta-sha256,
-    length, ETag) and every file it lists is in the bucket as listed."""
+def checked_manifest(bucket: Bucket, key: str, release_id: str) -> tuple[str, dict]:
+    """The SHA-256 of the manifest at `key` and the manifest, if its bytes are those its upload
+    recorded (x-amz-meta-sha256, length, ETag) and every file it lists is in the bucket as
+    listed."""
     data = bucket.read(key)
-    bucket.verify(
-        key, hashlib.sha256(data).hexdigest(), len(data), hashlib.md5(data).hexdigest(), legacy=False
-    )
+    sha256 = hashlib.sha256(data).hexdigest()
+    bucket.verify(key, sha256, len(data), hashlib.md5(data).hexdigest(), legacy=False)
     manifest = json.loads(data)
     if manifest["release"] != release_id:
         raise ValueError(f"names release {manifest['release']}")
     for table in manifest["tables"]:
         bucket.verify(table["key"], table["sha256"], table["bytes"], table["md5"], legacy=False)
-    return manifest
+    return sha256, manifest
 
 
 def restore_catalog(settings: Settings, release_id: str) -> None:
@@ -565,7 +609,7 @@ def restore_catalog(settings: Settings, release_id: str) -> None:
     with psycopg.connect(archive.database_url, autocommit=True) as pg, pg.cursor() as cur:
         if _catalog_tables(cur, archive.catalog_schema):
             raise Refused(f"schema {archive.catalog_schema} already holds tables; restore into an empty one")
-    for manifest in _backups(bucket, release_id):
+    for _, _, manifest in _backups(bucket, release_id):
         _load_backup(archive, bucket, manifest)
         try:
             _check_restored(archive, s3, bucket)

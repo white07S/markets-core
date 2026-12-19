@@ -112,6 +112,7 @@ def test_the_full_example_sets_every_option():
             database_url=s.evict.database_url,
             keep_days=60,
             lock_timeout_seconds=10,
+            overlap_days=14,
         ),
     )
     assert conninfo_to_dict(s.evict.database_url)["user"] == "markets_evict"
@@ -472,7 +473,7 @@ def test_a_bad_archive_section_is_refused(tmp_path, text, message):
 def test_eviction_uses_the_database_login_unless_it_names_its_own(tmp_path):
     text = '[database]\nurl = "postgresql:///m"\npassword_env = "MARKETS_DATABASE_PASSWORD"\n' + S3_SECTION
     s = load(write(tmp_path, text + "[archive]\n[evict]\nkeep_days = 30\n"), SECRETS)
-    assert s.evict == EvictSettings(s.database_url, keep_days=30, lock_timeout_seconds=5)
+    assert s.evict == EvictSettings(s.database_url, keep_days=30, lock_timeout_seconds=5, overlap_days=7)
     assert (s.archive.retain_days, s.archive.retention_mode) == (None, "governance")
     s = load(
         write(
@@ -497,6 +498,8 @@ def test_eviction_uses_the_database_login_unless_it_names_its_own(tmp_path):
             S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nlock_timeout_seconds = 0\n",
             "evict.lock_timeout",
         ),
+        # The overlap period can be shortened to a day, never switched off.
+        (S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\noverlap_days = 0\n", "evict.overlap_days"),
         (
             S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nurl = 'postgresql://a:hunter2@h/m'\n",
             "give the password through evict.password_env",

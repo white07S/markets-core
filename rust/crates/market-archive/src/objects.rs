@@ -5,23 +5,26 @@ use std::time::Duration;
 
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
-/// The objects of a bucket, read by key.
+/// The objects of a bucket, read by key and version.
 pub trait Objects {
     /// Why an object could not be read.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// The bytes of the object `key`.
+    /// The bytes of version `version` of the object `key`, or of its current version when
+    /// `version` is `None`. A version is what the release recorded as retained: a newer
+    /// version or a delete marker above it must not change what is read.
     ///
     /// # Errors
-    /// The object does not exist, is longer than `limit` bytes, or could not be read.
-    fn get(&mut self, key: &str, limit: u64) -> Result<Vec<u8>, Self::Error>;
+    /// The object or that version does not exist, is longer than `limit` bytes, or could not
+    /// be read.
+    fn get(&mut self, key: &str, version: Option<&str>, limit: u64) -> Result<Vec<u8>, Self::Error>;
 }
 
 /// How long a signed request stays valid: long enough for one object's download to start.
 const SIGNED_FOR: Duration = Duration::from_secs(300);
 
 /// An S3-compatible bucket, addressed by path (`<endpoint>/<bucket>/<key>`), read with signed
-/// GET requests (AWS Signature Version 4).
+/// GET requests (AWS Signature Version 4), of one version (`?versionId=`) when asked.
 pub struct S3 {
     bucket: Bucket,
     credentials: Credentials,
@@ -104,11 +107,12 @@ impl S3 {
 impl Objects for S3 {
     type Error = S3Error;
 
-    fn get(&mut self, key: &str, limit: u64) -> Result<Vec<u8>, S3Error> {
-        let url = self
-            .bucket
-            .get_object(Some(&self.credentials), key)
-            .sign(SIGNED_FOR);
+    fn get(&mut self, key: &str, version: Option<&str>, limit: u64) -> Result<Vec<u8>, S3Error> {
+        let mut action = self.bucket.get_object(Some(&self.credentials), key);
+        if let Some(version) = version {
+            action.query_mut().insert("versionId", version);
+        }
+        let url = action.sign(SIGNED_FOR);
         let mut response = self
             .agent
             .get(url.as_str())

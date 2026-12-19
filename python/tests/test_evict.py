@@ -4,6 +4,7 @@ publishes it, with the store and fixtures of test_archive.py. `markets-evict` lo
 server that cannot be reached is a failure.
 """
 
+import hashlib
 import json
 import logging
 import sys
@@ -48,7 +49,7 @@ def configured(
         # The eviction role, and nothing more.
         f"[evict]\nurl = {json.dumps(make_conninfo(url, options=f'-c role={role}') if role else url)}\n"
         + ("password_env = 'ARCHIVE_TEST_PASSWORD'\n" if password else "")
-        + f"keep_days = 1\nlock_timeout_seconds = {lock_timeout_seconds}\n"
+        + f"keep_days = 1\noverlap_days = 1\nlock_timeout_seconds = {lock_timeout_seconds}\n"
     )
     return load(path, env)
 
@@ -57,6 +58,15 @@ def configured(
 def settings(tmp_path, store_url, s3, monkeypatch):
     monkeypatch.setattr("time.sleep", lambda seconds: None)
     return configured(tmp_path, store_url, s3)
+
+
+def publish(settings, now, **kwargs):
+    """markets-archive's run, after which every release recorded is made older than the overlap
+    period (`evict.overlap_days`, a day here) by the store's clock."""
+    release = archive.run(settings, now, **kwargs)
+    with store(settings) as c:
+        c.execute("UPDATE ingestion.releases SET recorded_ns = recorded_ns - 2 * %s", [DAY_NS])
+    return release
 
 
 def rows(settings) -> dict[str, list[tuple[int, int]]]:
@@ -77,7 +87,7 @@ def evictions(settings) -> list[tuple]:
 
 def test_the_dry_run_lists_what_would_go_and_why_and_drops_nothing(settings):
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     before = rows(settings)
     said = []
     outcomes = evict.run(settings, LATER, dry_run=True, report=lambda o: said.extend(o.lines()))
@@ -103,7 +113,7 @@ def test_only_released_and_verified_days_are_evicted(settings):
     with pytest.raises(archive.Refused, match="within evict.keep_days"):
         evict.run(settings, LATER, day=date(2026, 1, 8))
 
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     before = rows(settings)
     outcomes = evict.run(settings, LATER)
     assert [(o.day, o.action) for o in outcomes] == [(JAN[5], "evicted"), (JAN[6], "evicted")]
@@ -116,7 +126,7 @@ def test_only_released_and_verified_days_are_evicted(settings):
     assert rows(settings)["quote_events"] == [(3, 1)]
 
     # Once released, it goes too; the releases' catalog can still be restored and verified.
-    assert archive.run(settings, LATER) == archive.Release(3, 3)
+    assert publish(settings, LATER) == archive.Release(3, 3)
     assert [(o.day, o.action) for o in evict.run(settings, LATER + timedelta(days=1))] == [
         (JAN[7], "evicted")
     ]
@@ -125,12 +135,12 @@ def test_only_released_and_verified_days_are_evicted(settings):
         c.execute("DROP SCHEMA lake CASCADE")
     archive.restore_catalog(settings, "000000000003-000000000003")
     # Rows that land on an evicted day again, once a release holds them, go too. (The projector
-    # does not take in a correction to an evicted day yet, ProjectError::Evicted: these are
-    # written straight into the store, Q included.)
+    # stops on a correction to an evicted day until the day is restored, as tested below: these
+    # are written straight into the store, Q included.)
     with store(settings) as c:
         series = c.execute("SELECT min(series_id) FROM ref.event_series").fetchone()[0]
         add_batch(c, 4, JAN_5 + 4 * DAY_NS, trades=[(series, JAN_5 + 9, "98", [], None)])
-    assert archive.run(settings, LATER + timedelta(days=2)) == archive.Release(4, 4)
+    assert publish(settings, LATER + timedelta(days=2)) == archive.Release(4, 4)
     [again] = evict.run(settings, LATER + timedelta(days=2))
     assert (again.day, again.action, again.rows["trade_reports"]) == (JAN[5], "evicted", 1)
     assert (JAN[5], 4, 0, 1, 0) in evictions(settings)
@@ -138,7 +148,7 @@ def test_only_released_and_verified_days_are_evicted(settings):
 
 def test_a_release_whose_verification_fails_later_blocks_eviction(settings, s3):
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     before = rows(settings)
     [key] = [k for k in s3.store.objects if k.startswith("archive/data/quote_events/2026-01-05/")]
     recorded = s3.store.objects[key]
@@ -165,8 +175,9 @@ def test_a_release_whose_verification_fails_later_blocks_eviction(settings, s3):
 
 def test_releases_not_yet_recorded_in_the_store_block_eviction_until_back_filled(settings):
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     with store(settings) as c:
+        c.execute("DELETE FROM ingestion.catalog_backups")
         c.execute("DELETE FROM ingestion.release_files")
         c.execute("DELETE FROM ingestion.releases")
     before = rows(settings)
@@ -174,7 +185,7 @@ def test_releases_not_yet_recorded_in_the_store_block_eviction_until_back_filled
         evict.run(settings, LATER, day=date(2026, 1, 5))
     assert rows(settings) == before
     # markets-archive records them, verified against the rows still in the store.
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     assert [o.action for o in evict.run(settings, LATER)] == ["evicted", "evicted"]
 
 
@@ -203,7 +214,7 @@ def test_a_crash_mid_eviction_leaves_the_day_whole(tmp_path, store_url, s3):
     recorded and committed: the day is whole again, and the next run evicts it."""
     settings = configured(tmp_path, store_url, s3, lock_timeout_seconds=60)
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     before = rows(settings)
     failed = []
 
@@ -233,7 +244,7 @@ def test_an_open_reader_holds_the_drop_back(tmp_path, store_url, s3):
     ends, the eviction waits, and gives up after evict.lock_timeout_seconds."""
     settings = configured(tmp_path, store_url, s3, lock_timeout_seconds=1)
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     before = rows(settings)
     with store(settings) as reader, reader.transaction():
         reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -267,7 +278,7 @@ def test_a_correction_committed_while_the_drop_waits_for_its_lock_is_kept(tmp_pa
     isolation is REPEATABLE READ (whose snapshot would predate the lock)."""
     settings = configured(tmp_path, store_url, s3, lock_timeout_seconds=60)
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     with store(settings) as c:
         c.execute(
             f"ALTER DATABASE {test_archive.DATABASE} SET default_transaction_isolation = 'repeatable read'"
@@ -302,7 +313,7 @@ def test_without_a_retained_version_a_day_is_kept_dry_run_or_not(settings, s3):
     three_batches(settings)
     s3.store.object_lock = False
     with pytest.raises(archive.Refused, match="Object Lock"):
-        archive.run(settings, NOW)
+        publish(settings, NOW)
     before = rows(settings)
     assert set(recorded_versions(settings).values()) == {(None, None, None)}
     real = [(o.day, o.action, o.reason) for o in evict.run(settings, LATER)]
@@ -314,7 +325,7 @@ def test_without_a_retained_version_a_day_is_kept_dry_run_or_not(settings, s3):
 
 def test_the_archive_retains_the_version_it_verified_and_eviction_reads_that_one(settings, s3):
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     versions = recorded_versions(settings)
     soon = datetime.now(UTC) + timedelta(days=29)
     for key, (version, mode, until) in versions.items():
@@ -338,7 +349,7 @@ def test_a_retained_version_whose_bytes_changed_blocks_eviction(settings, s3):
     """Verification and retention are of the same version: when the retained version is not the
     release's bytes, a correct newer version above it does not let the day go."""
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     versions = recorded_versions(settings)
     [quotes] = [k for k in versions if k.startswith("archive/data/quote_events/2026-01-05/")]
     retained = s3.store.get(quotes, versions[quotes][0])
@@ -357,14 +368,14 @@ def test_compliance_is_applied_over_an_existing_governance_retention(tmp_path, s
     archive turns them to compliance, keeping the longer end, and eviction requires it."""
     longer = configured(tmp_path, store_url, s3, retain="retain_days = 60\n")
     three_batches(longer)
-    archive.run(longer, NOW)
+    publish(longer, NOW)
     first = recorded_versions(longer)
     with store(longer) as c:
         c.execute(
             "UPDATE ingestion.release_files SET version_id = NULL, lock_mode = NULL, retained_until_ns = NULL"
         )
     strict = configured(tmp_path, store_url, s3, retain="retain_days = 30\nretention_mode = 'compliance'\n")
-    archive.run(strict, NOW)
+    publish(strict, NOW)
     second = recorded_versions(strict)
     for key, (version, mode, until) in second.items():
         assert (version, mode) == (first[key][0], "COMPLIANCE") and until >= first[key][2], key
@@ -380,7 +391,7 @@ def test_compliance_is_applied_over_an_existing_governance_retention(tmp_path, s
 def test_only_the_eviction_role_may_evict(tmp_path, store_url, s3):
     settings = configured(tmp_path, store_url, s3, role=None)  # the store's owner, a superuser
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     before = rows(settings)
     with pytest.raises(archive.Refused, match="markets_evict role only"):
         evict.run(settings, LATER)
@@ -391,7 +402,7 @@ def test_a_dry_run_sees_what_the_drop_would(settings, monkeypatch):
     """A correction to the day is committed while the files are verified: the dry run says the
     day is kept, as the real run would."""
     three_batches(settings)
-    archive.run(settings, NOW)
+    publish(settings, NOW)
     series = series_of(settings)
     verify = evict._verify
 
@@ -441,3 +452,298 @@ def test_the_report_never_shows_a_credential(tmp_path, monkeypatch, capsys):
         root.setLevel(level)
     out, err = capsys.readouterr()
     assert "InvalidAccessKeyId" in out and access_key not in out + err
+
+
+# Eviction's preconditions (overlap, catalog backup, open defects) and the way back (restore).
+
+
+def day_rows(settings, day: int) -> dict[str, dict[int, tuple[int, int]]]:
+    """Every row of the UTC day in the store, as rows and their digest per series and table, of
+    every batch: what a restore must bring back exactly."""
+    start, end = lake.day_bounds(day)
+    with store(settings) as c:
+        return {
+            t.name: {
+                series: (n, int(digest))
+                for series, n, digest in c.execute(
+                    lake.postgres_digest_query(t), {"first": 1, "last": 10**9, "start": start, "end": end}
+                ).fetchall()
+            }
+            for t in lake.TABLES
+        }
+
+
+def test_a_day_stays_until_its_releases_have_been_verified_for_the_overlap_period(settings):
+    three_batches(settings)
+    archive.run(settings, NOW)  # recorded just now, by the store's clock
+    before = rows(settings)
+    real = [(o.day, o.action, o.reason) for o in evict.run(settings, LATER)]
+    dry = [(o.day, o.action, o.reason) for o in evict.run(settings, LATER, dry_run=True)]
+    assert real == dry and [a for _, a, _ in real] == ["kept", "kept"]
+    assert (
+        "release 000000000001-000000000002, which holds rows of the day, was verified less than the"
+        in real[0][2]
+    )
+    assert rows(settings) == before and evictions(settings) == []
+    with store(settings) as c:
+        c.execute("UPDATE ingestion.releases SET recorded_ns = recorded_ns - 2 * %s", [DAY_NS])
+    assert [o.action for o in evict.run(settings, LATER)] == ["evicted", "evicted"]
+
+
+def test_without_a_catalog_backup_that_checks_out_no_day_goes(settings, s3):
+    three_batches(settings)
+    publish(settings, NOW)
+    with store(settings) as c:
+        [(key, sha256)] = c.execute(
+            "SELECT manifest_key, manifest_sha256 FROM ingestion.catalog_backups WHERE last_batch = 2"
+        ).fetchall()
+    # The backup the store records is the one markets-archive uploaded for the release B names.
+    assert key.startswith("archive/catalog/000000000001-000000000002/") and key.endswith("/manifest.json")
+    assert hashlib.sha256(s3.store.objects[key].body).hexdigest() == sha256
+    before = rows(settings)
+
+    # A file the manifest lists is damaged: the run stops.
+    table = next(
+        k for k in sorted(s3.store.objects) if k.startswith(key.removesuffix("manifest.json")) and k != key
+    )
+    good = s3.store.objects[table].body
+    s3.store.objects[table].body = good + b"x"
+    for dry_run in (True, False):
+        with pytest.raises(
+            archive.Refused, match="catalog backup of release 000000000001-000000000002 .* does not check out"
+        ):
+            evict.run(settings, LATER, dry_run=dry_run)
+    s3.store.objects[table].body = good
+    # The store records another manifest than the one in S3.
+    with store(settings) as c:
+        c.execute("UPDATE ingestion.catalog_backups SET manifest_sha256 = %s", ["0" * 64])
+    with pytest.raises(archive.Refused, match="is not the manifest the store recorded"):
+        evict.run(settings, LATER)
+    # None is recorded: every day stays, and the store refuses the drop itself.
+    with store(settings) as c:
+        c.execute("DELETE FROM ingestion.catalog_backups")
+    kept = evict.run(settings, LATER)
+    assert [o.action for o in kept] == ["kept", "kept"]
+    assert "no catalog backup of release 000000000001-000000000002, which B names" in kept[0].reason
+    monkeypatched = evict._backup_hold
+    try:
+        evict._backup_hold = lambda pg, bucket: None
+        [held] = evict.run(settings, LATER, day=date(2026, 1, 5))
+    finally:
+        evict._backup_hold = monkeypatched
+    assert held.action == "kept" and "no catalog backup of the release B names (batch 2)" in held.reason
+    assert rows(settings) == before and evictions(settings) == []
+    # The next archive run records the backup it finds in S3 again.
+    publish(settings, NOW)
+    assert [o.action for o in evict.run(settings, LATER)] == ["evicted", "evicted"]
+
+
+@pytest.mark.parametrize(
+    "defect, says, resolve, both",
+    [
+        (
+            (
+                "INSERT INTO ingestion.unresolved_identifiers (file_version_id, line, reason)"
+                " SELECT file_version_id, 1, 'no_candidate' FROM ingestion.batches WHERE batch_id = 1"
+            ),
+            "has an unresolved identifier on a row of the day",
+            "UPDATE ingestion.unresolved_identifiers SET resolved_ns = 1",
+            False,
+        ),
+        (
+            # A newer version of batch 1's logical file waits for its review.
+            (
+                "INSERT INTO ingestion.file_versions (feed_id, logical_name, sha256, header, received_ns,"
+                " available_ns, availability) SELECT feed_id, logical_name, sha256('newer'), header, received_ns + 1,"
+                " available_ns, availability FROM ingestion.file_versions WHERE file_version_id ="
+                " (SELECT file_version_id FROM ingestion.batches WHERE batch_id = 1);"
+                " INSERT INTO market.uncounted_versions SELECT max(file_version_id), 'held', 2 FROM ingestion.file_versions"
+            ),
+            "is held for review, and its logical file has rows on the day",
+            "DELETE FROM market.uncounted_versions",
+            True,  # batch 1's file has a trade on 6 January too
+        ),
+        (
+            (
+                "INSERT INTO ingestion.feed_coverage (feed_id, starts_at, ends_at, status)"
+                " VALUES ('example-feed', '2026-01-05 09:00 UTC', '2026-01-05 10:00 UTC', 'gap')"
+            ),
+            "the coverage of feed example-feed from 2026-01-05 09:00:00 is gap",
+            "UPDATE ingestion.feed_coverage SET status = 'seen'",
+            False,
+        ),
+    ],
+)
+def test_an_open_reconciliation_defect_keeps_its_day(settings, defect, says, resolve, both):
+    three_batches(settings)
+    publish(settings, NOW)
+    with store(settings) as c:
+        c.execute(defect)
+    before = rows(settings)
+    real = evict.run(settings, LATER, day=date(2026, 1, 5))
+    dry = evict.run(settings, LATER, day=date(2026, 1, 5), dry_run=True)
+    assert [(o.action, o.reason) for o in real] == [(o.action, o.reason) for o in dry]
+    assert real[0].action == "kept" and says in real[0].reason, real[0].reason
+    assert rows(settings) == before
+    # A day it does not touch goes.
+    other = "kept" if both else "evicted"
+    assert [(o.day, o.action) for o in evict.run(settings, LATER)] == [(JAN[5], "kept"), (JAN[6], other)]
+    with store(settings) as c:
+        c.execute(resolve)
+    resolved = [(JAN[5], "evicted")] + ([(JAN[6], "evicted")] if both else [])
+    assert [(o.day, o.action) for o in evict.run(settings, LATER)] == resolved
+
+
+def test_a_restored_day_is_the_day_it_was_and_can_be_evicted_again(settings):
+    three_batches(settings)
+    publish(settings, NOW)
+    before = {day: day_rows(settings, JAN[day]) for day in (5, 6)}
+    evict.run(settings, LATER)
+    assert day_rows(settings, JAN[5]) != before[5]
+
+    # A dry run checks everything and puts nothing back.
+    said = []
+    dry = evict.restore(settings, date(2026, 1, 5), dry_run=True, report=lambda o: said.extend(o.lines()))
+    assert dry.action == "would restore" and dry.rows == {
+        "quote_events": 3,
+        "trade_reports": 1,
+        "late_events": 0,
+    }
+    assert day_rows(settings, JAN[5]) == {t.name: {} for t in lake.TABLES}
+    assert "2026-01-05: would restore 3 quote_events, 1 trade_reports, 0 late_events rows" in said
+    assert any(line.startswith("  checked: the day's evictions reach batch 2") for line in said)
+
+    restored = evict.restore(settings, date(2026, 1, 5))
+    assert (restored.action, restored.rows) == ("restored", dry.rows)
+    assert day_rows(settings, JAN[5]) == before[5]
+    assert day_rows(settings, JAN[6]) == {t.name: {} for t in lake.TABLES}
+    with store(settings) as c:
+        marked = c.execute(
+            "SELECT day, through_batch, restored_ns IS NOT NULL, restored_at_batch FROM ingestion.evictions"
+            " ORDER BY day"
+        ).fetchall()
+    assert marked == [(JAN[5], 2, True, 3), (JAN[6], 2, False, None)]
+    with pytest.raises(archive.Refused, match="2026-01-05: the day is not evicted"):
+        evict.restore(settings, date(2026, 1, 5))
+    with pytest.raises(archive.Refused, match="2026-01-07: the day is not evicted"):
+        evict.restore(settings, date(2026, 1, 7))
+
+    # Until the projector has passed the batches ingested when it was restored, the day stays.
+    with store(settings) as c:
+        c.execute("UPDATE ingestion.heads SET projected = 2")
+    [kept] = evict.run(settings, LATER)
+    assert (kept.day, kept.action) == (JAN[5], "kept")
+    assert "restored when batch 3 was the last ingested, and the projector is at batch 2" in kept.reason
+    with store(settings) as c:
+        c.execute("UPDATE ingestion.heads SET projected = 3")
+    [again] = evict.run(settings, LATER)
+    assert (again.day, again.action, again.rows) == (JAN[5], "evicted", dry.rows)
+    assert sorted(e[:2] for e in evictions(settings)) == [(JAN[5], 2), (JAN[5], 2), (JAN[6], 2)]
+
+
+def test_a_correction_to_an_evicted_day_is_restored_with_it_and_released_before_it_goes_again(settings):
+    a, _ = three_batches(settings)
+    publish(settings, NOW)
+    evict.run(settings, LATER)
+    # A correction to 5 January, after its eviction: the projector would stop on it.
+    with store(settings) as c:
+        add_batch(c, 4, JAN_5 + 4 * DAY_NS, quotes=[(a, JAN_5 + 3, "101.4", "1")])
+    evict.restore(settings, date(2026, 1, 5))
+    with_correction = day_rows(settings, JAN[5])
+    assert sum(n for n, _ in with_correction["quote_events"].values()) == 4
+    [kept] = evict.run(settings, LATER + timedelta(days=2), day=date(2026, 1, 5))
+    assert kept.action == "kept" and "rows of batch 4, after B (batch 2)" in kept.reason
+    # Once a release holds the correction, the day goes again, and comes back whole: its rows
+    # are in the files of two releases.
+    assert publish(settings, LATER + timedelta(days=2)) == archive.Release(3, 4)
+    evicted = evict.run(settings, LATER + timedelta(days=2))
+    assert [(o.day, o.action) for o in evicted] == [(JAN[5], "evicted"), (JAN[7], "evicted")]
+    assert evicted[0].head == 4 and {f.release for f in evicted[0].files} == {
+        "000000000001-000000000002",
+        "000000000003-000000000004",
+    }
+    restored = evict.restore(settings, date(2026, 1, 5))
+    assert {f.release for f in restored.files} == {"000000000001-000000000002", "000000000003-000000000004"}
+    assert day_rows(settings, JAN[5]) == with_correction
+
+
+def test_a_restore_puts_nothing_back_unless_every_file_checks_out(tmp_path, store_url, s3):
+    settings = configured(tmp_path, store_url, s3, lock_timeout_seconds=1)
+    three_batches(settings)
+    publish(settings, NOW)
+    evict.run(settings, LATER)
+    versions = recorded_versions(settings)
+    [trades] = [k for k in versions if k.startswith("archive/data/trade_reports/2026-01-05/")]
+    retained = s3.store.get(trades, versions[trades][0])
+    good = retained.body
+    empty = {t.name: {} for t in lake.TABLES}
+
+    # The retained version's bytes changed; a newer, correct version above it does not help.
+    retained.body = good[:-1] + bytes([good[-1] ^ 1])
+    evict.Bucket(settings.s3).client.put_object(
+        Bucket=BUCKET, Key=trades, Body=good, Metadata=retained.metadata
+    )
+    with pytest.raises(archive.Refused, match="SHA-256"):
+        evict.restore(settings, date(2026, 1, 5))
+    retained.body = good
+    assert day_rows(settings, JAN[5]) == empty
+    # A reader holds the store: nothing is restored, and saying so is a failure to retry.
+    with store(settings) as reader, reader.transaction():
+        reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        reader.execute("LOCK TABLE ingestion.heads IN ACCESS SHARE MODE")
+        with pytest.raises(archive.Refused, match="nothing was restored, run it again"):
+            evict.restore(settings, date(2026, 1, 5))
+    assert day_rows(settings, JAN[5]) == empty
+    # A row of the evicted batches that the store holds on the day (none should be) is not
+    # restored over.
+    stray = (
+        "INSERT INTO market.quote_events (chunk_time, batch_id, feed_id, series_id, file_version_id, line,"
+        " raw_line, received_ns, distributed_ns) SELECT market.floor_micros(%(at)s), 1, v.feed_id,"
+        " (SELECT min(series_id) FROM ref.event_series), v.file_version_id, 99, 'stray', v.received_ns, %(at)s"
+        " FROM ingestion.batches b JOIN ingestion.file_versions v ON v.file_version_id = b.file_version_id"
+        " WHERE b.batch_id = 1"
+    )
+    with store(settings) as c:
+        c.execute(stray, {"at": JAN_5 + 50})
+    with pytest.raises(archive.Refused, match="the store refused: market.quote_events holds rows of batch 1"):
+        evict.restore(settings, date(2026, 1, 5))
+    with store(settings) as c:
+        c.execute("DELETE FROM market.quote_events WHERE line = 99")
+    assert day_rows(settings, JAN[5]) == empty
+    assert evict.restore(settings, date(2026, 1, 5)).action == "restored"
+    # Only the eviction role restores.
+    owner = configured(tmp_path, store_url, s3, role=None)
+    with pytest.raises(archive.Refused, match="markets_evict role only"):
+        evict.restore(owner, date(2026, 1, 5))
+
+
+def test_the_archive_extends_retention_before_half_of_it_is_left(settings, s3):
+    """A release is kept for good: each run extends the retained version's retention to
+    archive.retain_days (30 here) from now once less than half of it is left, never another
+    version's."""
+    three_batches(settings)
+    start = datetime.now(UTC)
+    publish(settings, NOW, clock=lambda: start)
+    first = recorded_versions(settings)
+    publish(settings, NOW, clock=lambda: start + timedelta(days=10))
+    assert recorded_versions(settings) == first
+    # A newer version above a retained one is never what gets retained.
+    [quotes] = [k for k in first if k.startswith("archive/data/quote_events/2026-01-05/")]
+    evict.Bucket(settings.s3).client.put_object(Bucket=BUCKET, Key=quotes, Body=b"newer", Metadata={})
+    later = start + timedelta(days=16)
+    publish(settings, NOW, clock=lambda: later)
+    extended = recorded_versions(settings)
+    for key, (version, mode, until) in extended.items():
+        assert (version, mode) == first[key][:2], key
+        assert until == int((later + timedelta(days=30)).timestamp()) * 1_000_000_000, key
+        assert int(s3.store.get(key, version).retain_until.timestamp()) * 10**9 == until
+    assert s3.store.objects[quotes].retain_until is None
+
+
+def test_retained_files_need_archive_retain_days(tmp_path, store_url, s3):
+    settings = configured(tmp_path, store_url, s3)
+    three_batches(settings)
+    publish(settings, NOW)
+    unset = configured(tmp_path, store_url, s3, retain="")
+    with pytest.raises(archive.Refused, match="only archive.retain_days extends"):
+        archive.run(unset, NOW)

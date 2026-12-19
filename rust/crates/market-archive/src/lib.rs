@@ -11,8 +11,10 @@
 //!   report's batch, its table, its UTC day), and every located report must be found.
 //! - **Quotes** are found by distribution time: the quote files of the days in the range, and the
 //!   late-event files whose quotes' distribution times, recorded in the manifest, meet it.
-//! - Every object is checked against the manifest's length and SHA-256 before it is read, and
-//!   its rows are rebuilt into events by the store's own rules (`market_store::release`).
+//! - Every object is fetched in the version `markets-archive` recorded as retained (once it
+//!   has), so a newer version or a delete marker under its key changes nothing; it is checked
+//!   against the manifest's length and SHA-256 before it is read, and its rows are rebuilt into
+//!   events by the store's own rules (`market_store::release`).
 //!
 //! A release reads with the archive's own connection to the store (`markets_read`); what it
 //! reads there (the manifest, where reports are, file versions and series keys) does not change
@@ -173,7 +175,7 @@ impl<O: Objects> Release<'_, O> {
         let bytes = self
             .lake
             .objects
-            .get(&file.key, file.bytes)
+            .get(&file.key, file.version.as_deref(), file.bytes)
             .map_err(|error| LakeError::Object {
                 key: key.clone(),
                 error: Box::new(error),

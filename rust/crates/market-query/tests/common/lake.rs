@@ -208,9 +208,12 @@ fn parquet(columns: &[(&str, Kind)], rows: &[Vec<Cell>]) -> Result<Vec<u8>> {
     Ok(writer.into_inner()?)
 }
 
-/// A bucket held in memory.
+/// A versioned bucket held in memory: each key's current object, and every version by key and id.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Bucket(pub(crate) BTreeMap<String, Vec<u8>>);
+pub(crate) struct Bucket {
+    pub(crate) current: BTreeMap<String, Vec<u8>>,
+    pub(crate) versions: BTreeMap<(String, String), Vec<u8>>,
+}
 
 /// No object under that key.
 #[derive(Debug)]
@@ -227,8 +230,17 @@ impl std::error::Error for NoObject {}
 impl Objects for Bucket {
     type Error = NoObject;
 
-    fn get(&mut self, key: &str, limit: u64) -> std::result::Result<Vec<u8>, NoObject> {
-        let bytes = self.0.get(key).ok_or(NoObject)?;
+    fn get(
+        &mut self,
+        key: &str,
+        version: Option<&str>,
+        limit: u64,
+    ) -> std::result::Result<Vec<u8>, NoObject> {
+        let bytes = match version {
+            Some(version) => self.versions.get(&(key.to_owned(), version.to_owned())),
+            None => self.current.get(key),
+        }
+        .ok_or(NoObject)?;
         if u64::try_from(bytes.len()).unwrap() > limit {
             return Err(NoObject);
         }
@@ -241,7 +253,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Publishes batches `first` to `last` into `bucket` and records the release in the store, as
-/// `markets-archive` does before it moves B (which the caller does).
+/// `markets-archive` does before it moves B (which the caller does): each file's object as its
+/// version `v1`, and the release recorded two days ago (past an overlap period of a day) with a
+/// catalog backup.
 pub(crate) fn publish(admin: &mut Client, bucket: &mut Bucket, (first, last): (i64, i64)) -> Result {
     let id = format!("{first:012}-{last:012}");
     let mut files = Vec::new();
@@ -301,13 +315,22 @@ pub(crate) fn publish(admin: &mut Client, bucket: &mut Bucket, (first, last): (i
                 hex(&Sha256::digest(&bytes)),
                 bounds,
             ));
-            bucket.0.insert(key, bytes);
+            bucket
+                .versions
+                .insert((key.clone(), "v1".to_owned()), bytes.clone());
+            bucket.current.insert(key, bytes);
         }
     }
     let mut tx = admin.transaction()?;
     tx.execute(
-        "INSERT INTO ingestion.releases (last_batch, first_batch, release_id) VALUES ($1, $2, $3)",
+        "INSERT INTO ingestion.releases (last_batch, first_batch, release_id, recorded_ns)
+         VALUES ($1, $2, $3, (extract(epoch FROM now()) * 1e9)::bigint - 2 * 86400000000000)",
         &[&last, &first, &id],
+    )?;
+    tx.execute(
+        "INSERT INTO ingestion.catalog_backups (last_batch, manifest_key, manifest_sha256)
+         VALUES ($1, 'archive/catalog/' || $2 || '/manifest.json', repeat('0', 64))",
+        &[&last, &id],
     )?;
     for (table, day, key, rows, bytes, sha256, (low, high)) in files {
         tx.execute(

@@ -866,8 +866,28 @@ fn the_archive_answers_once_released_rows_are_evicted() -> Result {
     assert!(Store::new(&mut reader).trades(&visible)?.data.is_empty());
 
     // An object that is not the one recorded is refused, and so is a missing one.
+    // The version recorded is read: a newer version over every key, or a delete marker hiding
+    // it, changes no answer.
+    let mut replaced = bucket.clone();
+    for bytes in replaced.current.values_mut() {
+        bytes.clear();
+        bytes.extend_from_slice(b"a newer version");
+    }
+    let mut hidden = bucket.clone();
+    hidden.current.clear();
+    for objects in [replaced, hidden] {
+        let mut lake = Lake::new(scratch.session("markets_read")?, objects);
+        for (asked, expected) in asked.iter().zip(&expected) {
+            let mut store = Store::with_archive(&mut reader, &mut lake);
+            assert_eq!(
+                answers(&mut store, asked).map_err(|error| error.to_string())?,
+                *expected,
+                "{asked:?}"
+            );
+        }
+    }
     let mut changed = bucket.clone();
-    for bytes in changed.0.values_mut() {
+    for bytes in changed.versions.values_mut() {
         if let Some(last) = bytes.last_mut() {
             *last ^= 1;
         }
@@ -907,7 +927,7 @@ fn evict(session: &mut Client, through: i64) -> std::result::Result<Vec<(String,
     let mut tx = session.transaction()?;
     let dropped = tx
         .query(
-            "SELECT evicted_table, evicted_rows FROM market.evict_day($1, $2)",
+            "SELECT evicted_table, evicted_rows FROM market.evict_day($1, $2, 1)",
             &[&scenario_day(), &through],
         )?
         .iter()
@@ -986,6 +1006,14 @@ fn evicting_a_day_changes_no_answer_read_through_the_archive() -> Result {
     evictor.batch_execute("RESET default_transaction_isolation")?;
     assert_eq!(rows(&mut admin)?, stored);
 
+    // The day's rows as the release holds them, set aside to be restored below, as
+    // `markets-evict --restore` reads them back from the release files.
+    for table in TABLES {
+        admin.batch_execute(&format!(
+            "CREATE TABLE public.kept_{table} AS SELECT * FROM market.{table};
+             GRANT SELECT ON public.kept_{table} TO markets_evict"
+        ))?;
+    }
     let dropped = evict(&mut evictor, 6)?;
     assert_eq!(dropped.iter().map(|(_, n)| n).sum::<i64>(), stored, "{dropped:?}");
     assert_eq!(rows(&mut admin)?, 0);
@@ -1040,10 +1068,48 @@ fn evicting_a_day_changes_no_answer_read_through_the_archive() -> Result {
         .query_one("SELECT projected FROM ingestion.heads", &[])?
         .try_get(0)?;
     assert_eq!(q, Some(6));
+
+    // Restored (`market.restore_day`), the day takes the cancellation: the projector goes on,
+    // and the store's answers are those of the release with the newer batch.
+    let mut restore = evictor.transaction()?;
+    for table in TABLES {
+        let columns: String = admin
+            .query_one(
+                "SELECT string_agg(quote_ident(attname), ', ' ORDER BY attnum) FROM pg_attribute
+                  WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped",
+                &[&format!("market.{table}")],
+            )?
+            .try_get(0)?;
+        restore.batch_execute(&format!(
+            "INSERT INTO ingestion.restoring (table_name, {columns})
+             SELECT '{table}', {columns} FROM public.kept_{table}"
+        ))?;
+    }
+    let restored: i64 = restore
+        .query(
+            "SELECT restored_rows FROM market.restore_day($1)",
+            &[&scenario_day()],
+        )?
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .sum();
+    restore.commit()?;
+    assert_eq!(restored, stored);
+    assert_eq!(projector::project_pending(&mut writer)?, Some(batch(7)));
+    let mut lake = Lake::new(scratch.session("markets_read")?, bucket.clone());
+    for asked in &asked {
+        let recent = answers(&mut Store::new(&mut reader), asked).map_err(|error| error.to_string())?;
+        let mut store = Store::with_archive(&mut reader, &mut lake);
+        let released = answers(&mut store, asked).map_err(|error| error.to_string())?;
+        assert_eq!(recent, released, "{asked:?}");
+    }
     // Its row is after B: the day is not evicted again until a release holds it.
     assert_eq!(evict(&mut evictor, 6).unwrap_err().code(), Some(&refusal));
     Ok(())
 }
+
+/// The event tables, as `ingestion.restoring` and `markets-evict` name them.
+const TABLES: [&str; 3] = ["quote_events", "trade_reports", "late_events"];
 
 /// A late quote is kept by its receipt: evicting the day it was received also removes a quote
 /// distributed the day before, which is not evicted itself. Another quote for that minute must
@@ -1150,7 +1216,7 @@ fn a_projector_that_waited_for_an_eviction_sees_it() -> Result {
 
     // The eviction has dropped the day and holds the head, uncommitted.
     let mut eviction = evictor.transaction()?;
-    eviction.query("SELECT * FROM market.evict_day($1, 1)", &[&scenario_day()])?;
+    eviction.query("SELECT * FROM market.evict_day($1, 1, 1)", &[&scenario_day()])?;
     writer.batch_execute("SET default_transaction_isolation = 'repeatable read'")?;
     let projecting = std::thread::spawn(move || projector::project_next(&mut writer));
     let waiting = |admin: &mut Client| -> Result<bool> {

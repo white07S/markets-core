@@ -47,9 +47,12 @@ let mut lake = Lake::new(read_client, bucket); // read_client: markets_read, its
 let answer = Store::with_archive(&mut client, &mut lake).trades(&request)?;
 ```
 
-`Objects` is the port for fetching an object by key. `S3` implements it with signed GET
-requests, path-style (`<endpoint>/<bucket>/<key>`), using AWS Signature Version 4. An error
-never shows the signed URL.
+`Objects` is the port for fetching an object by key and version. `Lake` asks for the version
+`markets-archive` recorded as retained (`ingestion.release_files.version_id`) once there is one,
+so a newer version or a delete marker under the key changes nothing it reads; before that, the
+key's current version. `S3` implements it with signed GET requests, path-style
+(`<endpoint>/<bucket>/<key>`, with `?versionId=` when a version is asked for), using AWS
+Signature Version 4. An error never shows the signed URL.
 
 Errors (`LakeError`):
 
@@ -74,7 +77,8 @@ A request that meets any of them fails; it never answers from part of a release.
   released rows from the store, and checks that every answer is unchanged for every B. It
   covers trades on both bases, bars, quotes, four cutoffs and every pinned revision. It also
   checks that changed and missing objects are refused. Another test there evicts the day through
-  the store (`market.evict_day`) once the releases hold it, and checks every answer again.
+  the store (`market.evict_day`) once the releases hold it, and checks every answer again,
+  also when every key's current version has been replaced or hidden by a delete marker.
 - The drill `eviction_interrupted` ([docs/DRILLS.md](../../../docs/DRILLS.md)) reads through
   `Lake` and `S3` from an S3 stand-in, before and after `markets-evict` drops the day.
 

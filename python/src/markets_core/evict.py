@@ -7,7 +7,11 @@ A day is a candidate when it is older than `evict.keep_days` and a release recor
 1. **Plan**, from the store: B (the release head) and the releases up to it are recorded; every
    event row of the day is in a batch up to B; and each release's rows of the day are as many
    as its recorded file of the day holds, for each event table. A day with a row after B is
-   kept: a later release will hold it.
+   kept: a later release will hold it. So is a day the store holds back
+   (`market.eviction_hold`): a release holding rows of it was verified less than
+   `evict.overlap_days` ago, an open reconciliation defect touches it (a file version held for
+   review, an unresolved identifier, a period whose coverage is expected or a gap), or it was
+   restored and the projector has not caught up since.
 2. **Verify** the release files again, each one: the object is downloaded and must have the
    length and SHA-256 recorded, S3 must state the same (HEAD), its rows must be in the store's
    replay order, and per series its rows and their digest must be the store's rows of its
@@ -22,6 +26,10 @@ A day is a candidate when it is older than `evict.keep_days` and a release recor
    conditions once more, the recorded retention included, drops the day's chunks and records
    the eviction. A crash anywhere leaves the day whole or gone, never in part.
 
+Before any day, the catalog backup the store records for the release B names
+(`ingestion.catalog_backups`) must check out in S3, its manifest and every file it lists; without
+one recorded, every day is kept.
+
 What keeps the archive's copy is S3 Object Lock, which `markets-archive` puts on each file's
 verified version and records (`archive.retain_days`); the eviction role cannot write that record,
 and eviction neither sets nor relies on a retention of its own. A day whose files have no
@@ -33,6 +41,16 @@ with exit status 1: nothing more is evicted until it is resolved.
 
 The run refuses to start unless it is logged in with the `markets_evict` role alone: neither a
 superuser nor a member of the role that owns the event tables.
+
+`--restore DAY` is the way back, for a day whose rows the store needs again (a correction to it
+stops the projector, `ProjectError::Evicted`): each release file of the day is read in the version
+the archive retained and checked as in step 2 against its record, its rows are put back in one
+READ COMMITTED transaction under the same lock (`market.restore_day` checks they are as many per
+release as recorded, of the day and of the evictions' batches), and the rows then in the store are
+compared, series by series, with the files' before it commits. The day's evictions are marked
+restored; the projector goes on from the batch it refused. The day is evicted again, as any
+other, once a release holds every row of it and the projector has passed the batches ingested
+when it was restored. `--dry-run` rolls the restore back.
 
 Back-fill before the first eviction: a release can be recorded in the store (`markets-archive`
 does it for releases published before the store kept them) only while its rows are still in the
@@ -46,13 +64,15 @@ import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import duckdb
 import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
+from psycopg import sql
 
 from markets_core import lake, logs
-from markets_core.archive import HEAVY_JOB_LOCK, Refused, limit_memory
+from markets_core.archive import HEAVY_JOB_LOCK, Refused, checked_manifest, limit_memory
 from markets_core.s3 import Bucket, file_digests
 from markets_core.settings import ArchiveSettings, EvictSettings, Settings, load_or_exit
 
@@ -60,6 +80,7 @@ log = logging.getLogger("markets_core.evict")
 
 APPLICATION_NAME = "markets-evict"
 TABLES = {table.name: table for table in lake.TABLES}
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -104,7 +125,7 @@ class Outcome:
     """What happened to one day, and why."""
 
     day: int
-    action: str  # "evicted", "would evict", "kept" or "failed"
+    action: str  # "evicted", "would evict", "restored", "would restore", "kept" or "failed"
     reason: str
     rows: dict[str, int] = field(default_factory=dict)
     files: list[File] = field(default_factory=list)
@@ -115,7 +136,8 @@ class Outcome:
         if self.action in ("kept", "failed"):
             return [f"{when}: {self.action}: {self.reason}"]
         counts = ", ".join(f"{self.rows.get(name, 0)} {name}" for name in TABLES)
-        lines = [f"{when}: {self.action} {counts} rows", f"  safe: {self.reason}"]
+        label = "safe" if self.action in ("evicted", "would evict") else "checked"
+        lines = [f"{when}: {self.action} {counts} rows", f"  {label}: {self.reason}"]
         for f in self.files:
             lines.append(
                 f"  {f.table}: {f.rows} rows of batches {f.first}-{f.last} in release {f.release},"
@@ -162,7 +184,13 @@ def run(
             days = [asked]
         else:
             days = _candidates(pg, newest)
+        backup = _backup_hold(pg, bucket) if days else None
         for number in days:
+            if backup is not None:
+                outcome = Outcome(number, "kept", backup)
+                outcomes.append(outcome)
+                report(outcome)
+                continue
             # S3 must keep each version for a day at least beyond the drop, as the store does.
             outcome = _one_day(pg, bucket, archive, evict, number, dry_run, clock() + timedelta(days=1))
             outcomes.append(outcome)
@@ -187,11 +215,41 @@ def _check_role(pg: psycopg.Connection) -> None:
         )
 
 
+def _backup_hold(pg: psycopg.Connection, bucket: Bucket) -> str | None:
+    """Why every day stays for want of a catalog backup of the release B names, or None. The store
+    records which backup that is; its manifest must be the bytes recorded, and it and every file
+    it lists must check out in S3 (`markets-archive --restore-catalog` loads them). Raises Refused
+    when the recorded backup does not check out."""
+    row = pg.execute(
+        "SELECT r.release_id, b.manifest_key, b.manifest_sha256 FROM ingestion.heads h"
+        " JOIN ingestion.releases r ON r.last_batch = h.verified"
+        " LEFT JOIN ingestion.catalog_backups b ON b.last_batch = h.verified"
+    ).fetchone()
+    if row is None:
+        return None  # no release B names is recorded: each day's plan says why it is kept
+    release, key, sha256 = row
+    if key is None:
+        return f"no catalog backup of release {release}, which B names, is recorded; run markets-archive"
+    try:
+        found, _ = checked_manifest(bucket, key, release)
+    except (OSError, ValueError, KeyError, BotoCoreError, ClientError) as error:
+        raise Refused(
+            f"the catalog backup of release {release} ({key}) does not check out: {error}"
+        ) from None
+    if found != sha256:
+        raise Refused(
+            f"the catalog backup of release {release}: {key} is not the manifest the store recorded"
+        )
+    return None
+
+
 def _candidates(pg: psycopg.Connection, newest: int) -> list[int]:
-    """The days up to `newest` of which a release records a file whose rows are not evicted yet."""
+    """The days up to `newest` of which a release records a file whose rows are not evicted yet
+    (by an eviction in force: a restored day's rows are back)."""
     rows = pg.execute(
         "SELECT DISTINCT f.day FROM ingestion.release_files f WHERE f.day <= %s AND f.last_batch >"
-        " coalesce((SELECT max(e.through_batch) FROM ingestion.evictions e WHERE e.day = f.day), 0)"
+        " coalesce((SELECT max(e.through_batch) FROM ingestion.evictions e"
+        " WHERE e.day = f.day AND e.restored_ns IS NULL), 0)"
         " ORDER BY 1",
         [newest],
     ).fetchall()
@@ -208,7 +266,7 @@ def _one_day(
     retained_by: datetime,
 ) -> Outcome:
     try:
-        head, files, rows = _plan(pg, day)
+        head, files, rows = _plan(pg, day, evict.overlap_days)
         files = _verify(pg, bucket, archive, day, files)
         _check_retention(bucket, files, retained_by)
         dropped = _drop(pg, bucket, evict, day, (head, files, rows), retained_by, dry_run)
@@ -244,9 +302,10 @@ def _stored(pg: psycopg.Connection, table: str, day: int) -> list[tuple[int, int
     ).fetchall()
 
 
-def _plan(pg: psycopg.Connection, day: int) -> tuple[int, list[File], dict[str, int]]:
+def _plan(pg: psycopg.Connection, day: int, overlap_days: int) -> tuple[int, list[File], dict[str, int]]:
     """B, the release files that hold the day's rows, and the rows per table. Raises Keep for a
-    day that is not released yet, Refused for a store whose records do not hold together."""
+    day that is not released yet or that the store holds back (`market.eviction_hold`), Refused
+    for a store whose records do not hold together."""
     row = pg.execute("SELECT verified FROM ingestion.heads").fetchone()
     head = row[0] if row else None
     if head is None:
@@ -298,6 +357,9 @@ def _plan(pg: psycopg.Connection, day: int) -> tuple[int, list[File], dict[str, 
             )
     if not any(counts.values()):
         raise Keep("the store holds no event rows of the day")
+    hold = pg.execute("SELECT market.eviction_hold(%s, %s)", [day, overlap_days]).fetchone()[0]
+    if hold is not None:
+        raise Keep(hold)
     return head, files, counts
 
 
@@ -310,15 +372,9 @@ def _store_digests(pg: psycopg.Connection, f: File, day: int) -> dict[int, tuple
     return {series: (n, int(digest)) for series, n, digest in rows}
 
 
-def _verify(
-    pg: psycopg.Connection, bucket: Bucket, archive: ArchiveSettings, day: int, files: list[File]
-) -> list[File]:
-    """Each file as its release recorded it and as the store holds its rows; raises Refused on
-    the first difference. Returns the files with their MD5 and rows per series."""
-    folder = archive.work_dir / "evict"
-    shutil.rmtree(folder, ignore_errors=True)  # what an interrupted run left
-    folder.mkdir(parents=True)
-    con = duckdb.connect(
+def _duckdb(archive: ArchiveSettings, folder: Path) -> duckdb.DuckDBPyConnection:
+    """DuckDB for reading downloaded release files, with the archive's threads and memory."""
+    return duckdb.connect(
         config={
             "threads": archive.duckdb_threads,
             "memory_limit": f"{archive.duckdb_memory_mib}MiB",
@@ -327,32 +383,59 @@ def _verify(
             "autoload_known_extensions": False,
         }
     )
+
+
+def _fetch(bucket: Bucket, con: duckdb.DuckDBPyConnection, f: File, path: Path, day: int) -> File:
+    """Download the version of `f` the archive retained to `path` and check it against its
+    record: length and SHA-256, S3's HEAD of that version the same, rows in the store's replay
+    order, as many as recorded and all of the release's batches on `day`. Returns `f` with its
+    MD5 and its rows and their digest per series; raises Refused on the first difference."""
+    bucket.download(f.key, path, f.version_id)
+    sha256, md5 = file_digests(path)
+    size = path.stat().st_size
+    if (size, sha256) != (f.bytes, f.sha256):
+        raise Refused(
+            f"{f.key} has {size} bytes and SHA-256 {sha256}; release {f.release} recorded {f.bytes} bytes and {f.sha256}"
+        )
+    bucket.verify(f.key, f.sha256, f.bytes, md5, legacy=False, version_id=f.version_id)
+    table = TABLES[f.table]
+    misplaced = lake.out_of_order(con, table, str(path))
+    if misplaced:
+        raise Refused(f"{f.key} has {misplaced} rows out of replay order")
+    total, found = lake.file_digests(con, table, str(path), f.first, f.last, day)
+    held = sum(n for n, _ in found.values())
+    if not total == held == f.rows:
+        raise Refused(
+            f"{f.key} holds {total} rows, {held} of them of release {f.release}'s batches on this day;"
+            f" the release recorded {f.rows}"
+        )
+    return replace(f, md5=md5, series=found)
+
+
+def _verify(
+    pg: psycopg.Connection, bucket: Bucket, archive: ArchiveSettings, day: int, files: list[File]
+) -> list[File]:
+    """Each file as its release recorded it and as the store holds its rows; raises Refused on
+    the first difference. Returns the files with their MD5 and rows per series."""
+    folder = archive.work_dir / "evict"
+    shutil.rmtree(folder, ignore_errors=True)  # what an interrupted run left
+    folder.mkdir(parents=True)
+    con = _duckdb(archive, folder)
     verified = []
     try:
         for f in files:
             path = folder / f"{f.table}-{f.last}.parquet"
-            bucket.download(f.key, path, f.version_id)
-            sha256, md5 = file_digests(path)
-            size = path.stat().st_size
-            if (size, sha256) != (f.bytes, f.sha256):
-                raise Refused(
-                    f"{f.key} has {size} bytes and SHA-256 {sha256}; release {f.release} recorded"
-                    f" {f.bytes} bytes and {f.sha256}"
-                )
-            bucket.verify(f.key, f.sha256, f.bytes, md5, legacy=False, version_id=f.version_id)
-            table = TABLES[f.table]
-            misplaced = lake.out_of_order(con, table, str(path))
-            if misplaced:
-                raise Refused(f"{f.key} has {misplaced} rows out of replay order")
-            total, found = lake.file_digests(con, table, str(path), f.first, f.last, day)
+            fetched = _fetch(bucket, con, f, path, day)
             expected = _store_digests(pg, f, day)
-            differ = sorted(k for k in expected.keys() | found.keys() if expected.get(k) != found.get(k))
-            if differ or total != f.rows:
+            differ = sorted(
+                k for k in expected.keys() | fetched.series.keys() if expected.get(k) != fetched.series.get(k)
+            )
+            if differ:
                 raise Refused(
                     f"{f.key} differs from the store's rows of release {f.release} on this day"
-                    f" ({total} rows in the file, {f.rows} recorded; series {', '.join(map(str, differ[:5]))})"
+                    f" (series {', '.join(map(str, differ[:5]))})"
                 )
-            verified.append(replace(f, md5=md5, series=found))
+            verified.append(fetched)
             path.unlink()
     finally:
         con.close()
@@ -395,7 +478,7 @@ def _drop(
                 raise Keep(
                     f"B moved from batch {head} to {now} during the run; the day is checked again next run"
                 )
-            again, again_files, again_rows = _plan(pg, day)
+            again, again_files, again_rows = _plan(pg, day, evict.overlap_days)
             if (again, [f.recorded() for f in again_files], again_rows) != (
                 head,
                 [f.recorded() for f in files],
@@ -411,8 +494,8 @@ def _drop(
             _check_retention(bucket, files, retained_by)
             dropped = dict(
                 pg.execute(
-                    "SELECT evicted_table, evicted_rows FROM market.evict_day(%s, %s)",
-                    [day, head],
+                    "SELECT evicted_table, evicted_rows FROM market.evict_day(%s, %s, %s)",
+                    [day, head, evict.overlap_days],
                 ).fetchall()
             )
             if dry_run:
@@ -429,6 +512,160 @@ def _drop(
     return dropped
 
 
+def restore(
+    settings: Settings,
+    day: date,
+    *,
+    dry_run: bool = False,
+    report: Callable[[Outcome], None] = lambda outcome: None,
+) -> Outcome:
+    """Put the event rows of the evicted UTC day `day` back into the store from its releases'
+    files (or with `dry_run`, check everything and roll back). The outcome is passed to `report`;
+    raises Refused when the day cannot be restored, and nothing changes then."""
+    evict, archive, s3 = settings.evict, settings.archive, settings.s3
+    if evict is None or archive is None or s3 is None:
+        raise Refused("configure [evict], [archive] and [s3] to restore a day")
+    bucket = Bucket(s3)
+    number = _day_number(day)
+    with psycopg.connect(evict.database_url, autocommit=True, application_name=APPLICATION_NAME) as pg:
+        locked = pg.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", [HEAVY_JOB_LOCK])
+        if not locked.fetchone()[0]:
+            raise Refused("another heavy job holds the lock; run again when it has finished")
+        _check_role(pg)
+        outcome = _restore_day(pg, bucket, archive, evict, number, dry_run)
+    report(outcome)
+    if outcome.action == "failed":
+        raise Refused(f"{_iso(number)}: {outcome.reason}")
+    return outcome
+
+
+def _restore_day(
+    pg: psycopg.Connection,
+    bucket: Bucket,
+    archive: ArchiveSettings,
+    evict: EvictSettings,
+    day: int,
+    dry_run: bool,
+) -> Outcome:
+    folder = archive.work_dir / "restore"
+    shutil.rmtree(folder, ignore_errors=True)  # what an interrupted run left
+    folder.mkdir(parents=True)
+    con = _duckdb(archive, folder)
+    try:
+        through, files = _evicted_files(pg, day)
+        fetched = []
+        for f in files:
+            path = folder / f"{f.table}-{f.last}.parquet"
+            fetched.append((_fetch(bucket, con, f, path, day), path))
+        restored = _put_back(pg, con, evict, day, fetched, dry_run)
+    except Refused as refused:
+        return Outcome(day, "failed", str(refused))
+    except (OSError, BotoCoreError, ClientError, duckdb.Error) as error:
+        return Outcome(day, "failed", f"the release files could not be read: {error}")
+    finally:
+        con.close()
+        shutil.rmtree(folder, ignore_errors=True)
+    reason = (
+        f"the day's evictions reach batch {through}; every release file of the day up to it was read in the"
+        " version the archive retained and is as its release recorded it, and the rows now in the store are"
+        " those files' rows, series by series"
+    )
+    return Outcome(
+        day, "would restore" if dry_run else "restored", reason, restored, [f for f, _ in fetched], through
+    )
+
+
+def _evicted_files(pg: psycopg.Connection, day: int) -> tuple[int, list[File]]:
+    """The last batch the day's evictions in force reach, and the release files of the day up to
+    it, which hold every row of the day they dropped."""
+    row = pg.execute(
+        "SELECT max(through_batch) FROM ingestion.evictions WHERE day = %s AND restored_ns IS NULL", [day]
+    ).fetchone()
+    through = row[0] if row else None
+    if through is None:
+        raise Refused("the day is not evicted")
+    rows = pg.execute(
+        "SELECT r.first_batch, r.last_batch, r.release_id, f.table_name, f.object_key, f.rows, f.bytes,"
+        " f.sha256, f.version_id, f.lock_mode, f.retained_until_ns"
+        " FROM ingestion.release_files f JOIN ingestion.releases r ON r.last_batch = f.last_batch"
+        " WHERE f.day = %s AND f.last_batch <= %s AND f.rows > 0 ORDER BY f.last_batch, f.table_name",
+        [day, through],
+    ).fetchall()
+    files = []
+    for first, last, release, table, key, count, size, sha256, version, mode, until in rows:
+        if version is None:
+            raise Refused(f"{key} has no retained version recorded; the day cannot be restored from it")
+        retained = datetime.fromtimestamp(until // 1_000_000_000, UTC)
+        files.append(
+            File(first, last, release, table, key, count, size, sha256, "", {}, version, mode, retained)
+        )
+    if not files:
+        raise Refused(f"no release file of the day up to batch {through} is recorded")
+    return through, files
+
+
+def _put_back(
+    pg: psycopg.Connection,
+    con: duckdb.DuckDBPyConnection,
+    evict: EvictSettings,
+    day: int,
+    files: list[tuple[File, Path]],
+    dry_run: bool,
+) -> dict[str, int]:
+    """Stage the files' rows, have the store move them into their tables and mark the day
+    restored, and compare the rows then in the store with the files', all in one transaction;
+    a dry run rolls it back. Returns the rows restored per table."""
+    restored: dict[str, int] = {}
+    try:
+        with pg.transaction():
+            # As for a drop: each statement sees every commit before it, under the lock.
+            pg.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            pg.execute(f"SET LOCAL lock_timeout = '{int(evict.lock_timeout_seconds)}s'")
+            for f, path in files:
+                _stage(pg, con, f, path)
+            restored = dict(
+                pg.execute(
+                    "SELECT restored_table, restored_rows FROM market.restore_day(%s)", [day]
+                ).fetchall()
+            )
+            for f, _ in files:
+                if _store_digests(pg, f, day) != f.series:
+                    raise Refused(f"the rows restored from {f.key} are not the file's rows")
+            if dry_run:
+                raise psycopg.Rollback()
+    except psycopg.errors.LockNotAvailable:
+        raise Refused(
+            f"readers or writers held the store for evict.lock_timeout_seconds ({evict.lock_timeout_seconds}s);"
+            " nothing was restored, run it again"
+        ) from None
+    except psycopg.errors.ObjectNotInPrerequisiteState as refused:
+        raise Refused(f"the store refused: {refused.diag.message_primary}") from None
+    if not dry_run:
+        log.info("%s restored: %s", _iso(day), restored)
+    return restored
+
+
+def _stage(pg: psycopg.Connection, con: duckdb.DuckDBPyConnection, f: File, path: Path) -> None:
+    """Copy every row of the file into `ingestion.restoring`, for `market.restore_day`. Values
+    keep the text the archive wrote them as (amounts with their scale); times are read as whole
+    microseconds, as the store keeps them."""
+    columns = TABLES[f.table].columns
+    times = [i for i, c in enumerate(columns) if c.kind == "time"]
+    select = ", ".join(f"epoch_us({c.name})" if c.kind == "time" else c.name for c in columns)
+    names = sql.SQL(", ").join(sql.Identifier(name) for name in ("table_name", *(c.name for c in columns)))
+    rows = con.execute(f"SELECT {select} FROM read_parquet(?)", [str(path)])
+    with (
+        pg.cursor() as cur,
+        cur.copy(sql.SQL("COPY ingestion.restoring ({}) FROM STDIN").format(names)) as copy,
+    ):
+        while chunk := rows.fetchmany(10_000):
+            for row in chunk:
+                values = list(row)
+                for i in times:
+                    values[i] = EPOCH + timedelta(microseconds=values[i])
+                copy.write_row([f.table, *values])
+
+
 def _iso(day: int) -> str:
     return date.fromordinal(date(1970, 1, 1).toordinal() + day).isoformat()
 
@@ -441,8 +678,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Evict old UTC days of event rows from the store once verified releases hold them."
     )
-    parser.add_argument("--dry-run", action="store_true", help="plan and verify, drop nothing")
-    parser.add_argument("--day", type=date.fromisoformat, metavar="YYYY-MM-DD", help="only this UTC day")
+    parser.add_argument("--dry-run", action="store_true", help="plan and verify, drop or restore nothing")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--day", type=date.fromisoformat, metavar="YYYY-MM-DD", help="only this UTC day")
+    which.add_argument(
+        "--restore",
+        type=date.fromisoformat,
+        metavar="YYYY-MM-DD",
+        help="put this evicted UTC day's rows back into the store from its release files",
+    )
     args = parser.parse_args()
     settings = load_or_exit()
     logs.setup(settings.secrets())
@@ -457,6 +701,9 @@ def main() -> None:
         print(logs.redact("\n".join(outcome.lines()), secrets), flush=True)
 
     try:
+        if args.restore:
+            restore(settings, args.restore, dry_run=args.dry_run, report=report)
+            return
         outcomes = run(settings, datetime.now(UTC), dry_run=args.dry_run, day=args.day, report=report)
     except Refused as error:
         log.error("%s", error)

@@ -112,14 +112,21 @@ class Bucket:
         return head.get("ObjectLockMode"), head.get("ObjectLockRetainUntilDate")
 
     def protect(
-        self, key: str, digest: str, size: int, md5: str, mode: str, until: datetime
+        self,
+        key: str,
+        digest: str,
+        size: int,
+        md5: str,
+        mode: str,
+        until: datetime,
+        version_id: str | None = None,
     ) -> tuple[str, str, datetime]:
-        """Put the current version of the object, verified as `digest`, under Object Lock retention
-        until `until` at least, in `mode` (a version already under compliance stays so; a
-        retention is never shortened). Returns that version's id, mode and end of retention, as
-        S3 states them for that very version after the change. The bucket must have versioning
-        and Object Lock enabled."""
-        version = self.client.head_object(Bucket=self.name, Key=key).get("VersionId")
+        """Put one version of the object (`version_id`, else the current one), verified as `digest`,
+        under Object Lock retention until `until` at least, in `mode` (a version already under
+        compliance stays so; a retention is never shortened). Returns that version's id, mode and
+        end of retention, as S3 states them for that very version after the change. The bucket
+        must have versioning and Object Lock enabled."""
+        version = version_id or self.client.head_object(Bucket=self.name, Key=key).get("VersionId")
         if not version or version == "null":
             raise OSError(f"{key}: the bucket keeps no versions; enable versioning and Object Lock")
         self.verify(key, digest, size, md5, legacy=False, version_id=version)

@@ -392,8 +392,15 @@ file that has no retained version yet, checks its bytes against the store's reco
 exact version under retention and records the version, mode and end in
 `ingestion.release_files`. Only the publishing role can write that record. A day whose files
 have no recorded retained version is kept. On a versioned bucket a plain DELETE adds a delete
-marker, which hides the object from readers by key until it is removed; the retained version
-itself stays.
+marker, which hides the object by key; the retained version itself stays, and every reader
+(`markets-evict` and `market-archive`) reads that recorded version once there is one, never
+whatever the key's current version has become.
+
+**How long releases are kept:** for as long as the store records them, which is for good. Each
+`markets-archive` run extends the retention of every recorded version to `archive.retain_days`
+from the run once less than half of it is left, after checking its bytes against the record
+again. With retained files recorded, a run without `archive.retain_days` fails rather than let
+their retention lapse.
 
 Each day older than `evict.keep_days` that a release records a file of is taken in turn, oldest
 first, one UTC day at a time:
@@ -401,7 +408,21 @@ first, one UTC day at a time:
 1. **Plan**, from the store: B is set, the store records the releases up to it, every event row
    of the day (quotes, trade reports, late events) is in a batch up to B, and each release's rows
    of the day are as many as its recorded file of that day holds. A day with a row after B is
-   kept for a later run.
+   kept for a later run. So is a day the store holds back (`market.eviction_hold`):
+   - a release holding rows of it was verified less than `evict.overlap_days` ago (the store
+     records when, by its own clock), so a fault in a new release comes to light while the
+     store still has the rows;
+   - an open reconciliation defect touches it: a file version held for review whose logical
+     file has rows on the day, an unresolved identifier on a row of the day, or a period of
+     the day whose coverage (`ingestion.feed_coverage`) is `expected` or a `gap`. Trade chains
+     left orphan or unresolved do not hold a day: they may never resolve, and a later report
+     that resolves one is handled by a restore (below);
+   - it was restored, and the projector has not yet passed the batches ingested by then.
+
+   Before any day, the catalog backup of the release B names, which `markets-archive` records
+   in the store (`ingestion.catalog_backups`), must check out in S3: its manifest is the bytes
+   recorded, and it and every table file it lists are as uploaded. Without one recorded, every
+   day is kept; one that does not check out stops the run with exit status 1.
 2. **Verify** each of those files again, in the version the archive retained: download it,
    check its length and SHA-256 against the record and against what S3 states, check its replay
    order, and compare its rows and their digest, per series, with the store's rows of its
@@ -413,8 +434,9 @@ first, one UTC day at a time:
    has not moved, plan the day again and find it unchanged, compare the store's rows with what
    was verified, HEAD every retained version again for its digest and its retention, then drop
    the day's chunks and record the eviction (`ingestion.evictions`). The store checks the plan's
-   conditions once more itself before it drops anything, and refuses a day with a file that has
-   no recorded version retained for a day at least. A crash leaves the day whole or gone.
+   conditions once more itself before it drops anything (`market.evict_day`, the hold above
+   included), and refuses a day with a file that has no recorded version retained for a day at
+   least. A crash leaves the day whole or gone.
 
 `markets-evict --dry-run` runs the same checks, the last step included, then rolls the drop back;
 it lists each day with what would go and why it is safe, or why it is kept. `--day YYYY-MM-DD` takes one day only.
@@ -429,11 +451,32 @@ tables. Afterwards:
   evicted batch fails with `ReadError::Evicted` rather than answer without its rows.
 - A batch that would recompute an evicted day (a late correction to it, a quote of a minute
   whose late quotes were received on an evicted day, a review of one of its files) is not
-  projected: the projector stops there with `ProjectError::Evicted`, visible as
-  I − Q, because rebuilding a day's serving rows from the archive is not implemented yet. Keep
-  `evict.keep_days` beyond the time your feeds take to correct a day.
+  projected: the projector stops there with `ProjectError::Evicted`, visible as I − Q, until
+  the day is restored. Keep `evict.keep_days` beyond the time your feeds take to correct a day,
+  so that this stays rare.
 - `markets-archive --restore-catalog` still verifies a restored release: an evicted day of it is
   checked against the file the store recorded when the day was evicted.
+
+**Restoring a day.** `markets-evict --restore YYYY-MM-DD` puts an evicted day's event rows back
+into the store from the release files that hold them, so the projector can go on:
+
+1. Every release file of the day, up to the last batch its evictions reached, is downloaded in
+   the version the archive retained and checked as in step 2 against its record (length,
+   SHA-256, what S3 states, replay order, rows).
+2. In one READ COMMITTED transaction, under the same lock on the release head as a drop, its
+   rows are staged and `market.restore_day` moves them into the event tables: it refuses
+   unless the day is evicted, the store holds none of its rows up to that batch, and the staged
+   rows are of the day and as many per release and table as each recorded file holds. The rows
+   then in the store are compared, series by series, with the files' before it commits, and
+   the day's evictions are marked restored (`restored_ns`, and the ingestion head at that
+   moment).
+3. The projector then applies the batch it refused over the whole day. The day becomes a
+   candidate again: it is evicted once a release holds every row of it (the correction
+   included) and the projector has passed the batches ingested when it was restored.
+
+`--dry-run --restore` checks everything and rolls back. A restore that cannot proceed (a file
+that does not check out, a reader holding the store past `evict.lock_timeout_seconds`) exits
+with status 1 and changes nothing.
 
 **Before the first eviction:** let `markets-archive` record every release up to B in the store
 (a run does it for releases published before the store kept them). It verifies each one against
@@ -486,12 +529,13 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `archive.duckdb_threads` | integer, 1 to 64 | `2` | threads DuckDB may use for a release | `4` |
 | `archive.duckdb_memory_mib` | integer, 64 to 1048576 | `1024` | MiB of memory DuckDB may use before it spills to `archive.work_dir` | `2048` |
 | `archive.process_memory_mib` | integer, 256 to 1048576 | `3072` | MiB of data memory the whole `markets-archive` process may allocate (`RLIMIT_DATA`), above `archive.duckdb_memory_mib`, since DuckDB's setting does not bound every allocation | `4096` |
-| `archive.retain_days` | integer, 1 to 36500 | unset | days for which `markets-archive` puts the exact object version of each release file it has verified under S3 Object Lock retention, and records it; the bucket must have versioning and Object Lock enabled. `markets-evict` evicts only days whose files are so retained. Unset, no retention, and nothing can be evicted | `3650` |
+| `archive.retain_days` | integer, 1 to 36500 | unset | days for which `markets-archive` puts the exact object version of each release file it has verified under S3 Object Lock retention, and records it, and extends that retention to this many days from the run once less than half of it is left: a release is kept for as long as the store records it. The bucket must have versioning and Object Lock enabled. `markets-evict` evicts only days whose files are so retained. Unset, no retention, and nothing can be evicted | `3650` |
 | `archive.retention_mode` | string | `"governance"` | the Object Lock mode of that retention: `governance` (a user with the bypass permission can still delete) or `compliance` (nobody can until it ends); an object already under compliance stays so | `"compliance"` |
 | `evict.url` | string | unset | the database login that evicts (the `markets_evict` role), as `database.url` and in the same database; unset, `database.url` | `"postgresql://markets_evict@db.example.com:5432/markets?sslmode=require"` |
 | `evict.password_env` | string | unset | the environment variable that holds that login's password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `evict.url` is unset) | `"MARKETS_EVICT_PASSWORD"` |
 | `evict.keep_days` | integer, 1 to 36500 | required | whole UTC days of event rows `markets-evict` keeps in the store, today included; an older day is evicted once verified releases hold every row of it | `60` |
-| `evict.lock_timeout_seconds` | integer, 1 to 600 | `5` | how long `markets-evict` waits for readers and writers of the store to let it drop a day; while it waits, new ones wait behind it | `10` |
+| `evict.overlap_days` | integer, 1 to 36500 | `7` | days for which every release holding rows of a day must have been verified before `markets-evict` drops the day, so that the store still holds its rows while a fault of the release can come to light | `14` |
+| `evict.lock_timeout_seconds` | integer, 1 to 600 | `5` | how long `markets-evict` waits for readers and writers of the store to let it drop or restore a day; while it waits, new ones wait behind it | `10` |
 | `retention.days` | integer, 1 to 36500 | unset | drop rows, their day summaries and per-minute aggregates older than this many whole UTC days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |

@@ -55,8 +55,9 @@
 //! that would recompute anything of an evicted day (a minute, a chain whose report is gone, a
 //! withdrawn version's quotes, a latest quote found again) is refused with
 //! [`ProjectError::Evicted`] rather than projected over rows the store no longer holds: the
-//! projection stops there (visible as I − Q) until the day is rebuilt from the archive, which
-//! the projector does not do.
+//! projection stops there (visible as I − Q) until the day is restored from the archive
+//! (`markets-evict --restore`, `market.restore_day`, migration 10), which puts its rows back and
+//! marks its evictions restored; the same batch is then projected over the whole day.
 //!
 //! **Pending.** The summaries' `pending` flag marks results waiting on an archive rebuild; the
 //! projector writes none, so it is false. Unresolved and orphan corrections are kept in
@@ -137,8 +138,8 @@ impl fmt::Display for ProjectError {
             Self::HeadMoved => f.write_str("projector: the projection head moved during the batch"),
             Self::Evicted(day) => write!(
                 f,
-                "projector: the batch changes the UTC day starting at {} ns, whose event rows were evicted; \
-                 it cannot be recomputed from the store",
+                "projector: the batch changes the UTC day starting at {} ns since 1970, whose event rows were \
+                 evicted; it cannot be recomputed until that day is restored (markets-evict --restore YYYY-MM-DD)",
                 day.nanos()
             ),
         }
@@ -368,7 +369,7 @@ impl Evicted {
     fn read(tx: &mut Transaction<'_>) -> Result<Self, ProjectError> {
         let days = tx
             .query(
-                "SELECT DISTINCT day::bigint * $1 FROM ingestion.evictions",
+                "SELECT DISTINCT day::bigint * $1 FROM ingestion.evictions WHERE restored_ns IS NULL",
                 &[&DAY_NS],
             )?
             .iter()
@@ -380,7 +381,7 @@ impl Evicted {
                    FROM ingestion.evictions e
                    JOIN ingestion.release_files f
                      ON f.day = e.day AND f.table_name = 'late_events' AND f.last_batch <= e.through_batch
-                  WHERE f.quotes_first_ns IS NOT NULL",
+                  WHERE f.quotes_first_ns IS NOT NULL AND e.restored_ns IS NULL",
                 &[&DAY_NS],
             )?
             .iter()

@@ -65,7 +65,8 @@ duckdb_memory_mib = 2048
 process_memory_mib = 4096
 # Days for which the verified version of each release file is kept under S3 Object Lock
 # retention, and its mode (governance or compliance); the bucket must have versioning and Object
-# Lock enabled. Without it, nothing can be evicted.
+# Lock enabled. Each run extends it to this many days once less than half is left, so releases
+# are kept for good. Without it, nothing can be evicted.
 retain_days = 3650
 retention_mode = "compliance"
 
@@ -77,6 +78,8 @@ password_env = "MARKETS_EVICT_PASSWORD"
 # Whole UTC days of event rows kept in the store, today included; older days go once verified
 # releases hold every row of them.
 keep_days = 60
+# Days every release holding rows of a day must have been verified before the day goes (1 at least).
+overlap_days = 14
 # How long to wait for readers and writers of the store before giving up on a day.
 lock_timeout_seconds = 10
 

@@ -152,7 +152,10 @@ impl<'c> Snapshot<'c> {
         // sees what it recorded) or not begun to drop anything.
         tx.batch_execute("LOCK TABLE ingestion.heads IN ACCESS SHARE MODE")?;
         let evicted = tx
-            .query_one("SELECT max(through_batch) FROM ingestion.evictions", &[])?
+            .query_one(
+                "SELECT max(through_batch) FROM ingestion.evictions WHERE restored_ns IS NULL",
+                &[],
+            )?
             .try_get::<_, Option<i64>>(0)?
             .map(BatchId::new)
             .transpose()?;

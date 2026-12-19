@@ -72,6 +72,9 @@ pub struct ReleaseFile {
     pub bytes: u64,
     /// Its object's SHA-256.
     pub sha256: [u8; 32],
+    /// The version of its object `markets-archive` verified and put under Object Lock retention,
+    /// once it has: the version to read, whatever has been put or deleted under the key since.
+    pub version: Option<String>,
     /// The first and last distribution time of its quotes, for a late_events file that has any.
     pub quotes: Option<(UtcNanos, UtcNanos)>,
 }
@@ -113,7 +116,8 @@ pub fn manifest(client: &mut impl GenericClient, last: BatchId) -> Result<Option
     let by_last: BTreeMap<BatchId, (BatchId, BatchId)> =
         releases.iter().map(|&release| (release.1, release)).collect();
     let rows = client.query(
-        "SELECT last_batch, table_name, day::bigint, object_key, bytes, sha256, quotes_first_ns, quotes_last_ns
+        "SELECT last_batch, table_name, day::bigint, object_key, bytes, sha256, quotes_first_ns, quotes_last_ns,
+                version_id
            FROM ingestion.release_files WHERE last_batch <= $1 ORDER BY last_batch, table_name, day",
         &[&last.get()],
     )?;
@@ -139,6 +143,7 @@ pub fn manifest(client: &mut impl GenericClient, last: BatchId) -> Result<Option
                 key: row.try_get(3)?,
                 bytes: u64::try_from(row.try_get::<_, i64>(4)?).map_err(|_| stored("release file length"))?,
                 sha256: hex32(&sha256).ok_or_else(|| stored("release file digest"))?,
+                version: row.try_get(8)?,
                 quotes,
             })
         })

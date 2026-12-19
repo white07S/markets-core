@@ -41,6 +41,7 @@ ORDER = (
     "007_releases.sql",
     "008_projector_increments.sql",
     "009_eviction.sql",
+    "010_eviction_preconditions.sql",
 )
 BUCKET = "example-archive"
 SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
@@ -404,6 +405,7 @@ def published_before_migration_7(settings) -> tuple[list[tuple], list[tuple]]:
     before = recorded(settings)
     assert [r[:2] for r in before[0]] == [(1, 2), (3, 3)]
     with store(settings) as c:
+        c.execute("DELETE FROM ingestion.catalog_backups")
         c.execute("DELETE FROM ingestion.release_files")
         c.execute("DELETE FROM ingestion.releases")
     return before
@@ -645,6 +647,7 @@ def test_a_backup_of_other_contents_neither_counts_nor_restores(settings, s3):
     with store(settings) as c:
         c.execute("UPDATE market.trade_reports SET raw_line = 'taken again' WHERE batch_id = 2")
         c.execute("UPDATE ingestion.heads SET verified = NULL")
+        c.execute("DELETE FROM ingestion.catalog_backups")
         c.execute("DELETE FROM ingestion.release_files")
         c.execute("DELETE FROM ingestion.releases")
         c.execute("DROP SCHEMA lake CASCADE")

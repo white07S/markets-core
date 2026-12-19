@@ -55,15 +55,17 @@ cluster-wide role names and refuses pre-existing roles with those names.
 | `markets_read` | None |
 | `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads |
 | `markets_publish` | Advance the verified head |
-| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through)` (migration 9) |
+| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through, overlap_days)`, and restore one through `market.restore_day(day)` (migrations 9 and 10) |
 
 ## Evict a day
 
 Migration 9 lets the eviction role drop event chunks only through
-`market.evict_day(target_day, through)`, a function that runs as the owner (the
-role's earlier `market.drop_chunks` grant is revoked). `target_day` is a UTC day
-as days since 1970-01-01, `through` the release head B the caller verified
-against. The migration also adds to `ingestion.release_files` the object version
+`market.evict_day`, a function that runs as the owner (the role's earlier
+`market.drop_chunks` grant is revoked); migration 10 gives it its third argument
+and the checks of `market.eviction_hold`. `market.evict_day(target_day, through,
+overlap_days)`: `target_day` is a UTC day as days since 1970-01-01, `through`
+the release head B the caller verified against, `overlap_days` the overlap
+period (a day at least). The migration also adds to `ingestion.release_files` the object version
 `markets-archive` put under S3 Object Lock retention, its mode and when the
 retention ends (`version_id`, `lock_mode`, `retained_until_ns`); only
 `markets_publish` may write them. It runs only
@@ -79,7 +81,8 @@ it:
    for each table, each release's rows of the day are as many as the
    `ingestion.release_files` row of that release, table and day records, and
    every such file has a recorded version retained until a day from now at
-   least;
+   least, and `market.eviction_hold(target_day, overlap_days)` finds no reason
+   to keep the day (below);
 3. drops the day's chunks of the three tables, checks that no row of the day is
    left (a chunk not aligned to the day is refused), and records the day, B and
    the rows dropped per table in `ingestion.evictions`. It
@@ -88,8 +91,38 @@ it:
 It does not compare the rows with the archive's objects: that is the caller's
 part (`markets-evict` verifies every file again just before). The trade
 lifecycle, file versions, reviews and serving tables stay. The highest
-`through_batch` in `ingestion.evictions` is how far the store no longer holds
-every row of its batches. Every role may read `ingestion.evictions`.
+`through_batch` of the evictions in force (`restored_ns IS NULL`) is how far the
+store no longer holds every row of its batches. Every role may read
+`ingestion.evictions`.
+
+`market.eviction_hold(target_day, overlap_days)` (migration 10) returns why the
+day must stay, or NULL: the release B names has no catalog backup recorded
+(`ingestion.catalog_backups`, written by `markets_publish`); a release holding
+rows of the day was recorded (`ingestion.releases.recorded_ns`, set by the
+store's clock, never by the publisher) less than `overlap_days` ago; the day was
+restored and the projection head has not reached the ingestion head of that
+moment; or an open reconciliation defect touches it (a file version held for
+review whose logical file has rows on the day, an unresolved identifier on a
+row of the day, a period of the day whose coverage is `expected` or `gap`).
+
+## Restore a day
+
+`market.restore_day(target_day)` (migration 10) puts an evicted day's rows back.
+The caller (`markets-evict --restore`) first copies the rows of the day's release
+files, up to the highest `through_batch` of its evictions in force, into
+`ingestion.restoring` (every column of the event tables and the table each row
+belongs to; the eviction role may only insert there), in the same READ COMMITTED
+transaction. The function then takes the release head's lock as `evict_day`
+does, and refuses (SQLSTATE `55000`, nothing changed) unless the day is evicted,
+the store holds none of its rows up to that batch, and the staged rows are all
+of the day and of those batches, as many per release and table as the
+`ingestion.release_files` row records. It moves them into
+`market.quote_events`, `market.trade_reports` and `market.late_events`, empties
+the staging table, marks the day's evictions restored (`restored_ns`, and
+`restored_at_batch`, the ingestion head then) and returns the rows restored per
+table. The caller compares the rows then in the store with its files, series by
+series, before it commits. A restored day can be evicted again, under the same B
+too.
 
 ## Commit a file version
 
@@ -210,8 +243,9 @@ minute with late quotes received on an evicted day by the distribution times
 their release recorded, a chain with a report whose row is gone, the quotes of a
 withdrawn or released version there, a latest quote found again among older
 events) is refused with
-`ProjectError::Evicted(day)`: its rows are not in the store to recompute from,
-and rebuilding them from the archive is not implemented. Q stays before it.
+`ProjectError::Evicted(day)`: its rows are not in the store to recompute from.
+Q stays before it until the day is restored (`market.restore_day`); the next
+call then projects the batch over the whole day. Only evictions in force count.
 
 | Table | Rows |
 | --- | --- |

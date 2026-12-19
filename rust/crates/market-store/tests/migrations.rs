@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 8 AND min(version) = 2 AND max(version) = 9 FROM ingestion.schema_version",
+        "SELECT count(*) = 9 AND min(version) = 2 AND max(version) = 10 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -90,8 +90,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 9",
-            "Pending(9)",
+            "DELETE FROM ingestion.schema_version WHERE version = 10",
+            "Pending(10)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -301,6 +301,23 @@ fn check(tx: &mut Transaction<'_>, sql: &str) -> Result {
     Ok(())
 }
 
+/// `sql` fails with `code`, and its message says `says`.
+fn refused_saying(tx: &mut Transaction<'_>, sql: &str, code: &SqlState, says: &str) -> Result {
+    let mut attempt = tx.transaction()?;
+    let error = attempt
+        .batch_execute(sql)
+        .err()
+        .ok_or_else(|| format!("statement should have failed: {sql}"))?;
+    assert_eq!(error.code(), Some(code), "{sql}: {error:?}");
+    let message = error
+        .as_db_error()
+        .map(|e| e.message().to_owned())
+        .unwrap_or_default();
+    assert!(message.contains(says), "{sql}: {message:?} does not say {says:?}");
+    attempt.rollback()?;
+    Ok(())
+}
+
 fn refused(tx: &mut Transaction<'_>, sql: &str, code: &SqlState) -> Result {
     let mut attempt = tx.transaction()?;
     let error = attempt
@@ -439,6 +456,13 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
         }
         let record =
             "INSERT INTO ingestion.releases (last_batch, first_batch, release_id) VALUES (1, 1, 'r1')";
+        // The store, not the publisher, says when a release was recorded (migration 10).
+        refused(
+            tx,
+            "INSERT INTO ingestion.releases (last_batch, first_batch, release_id, recorded_ns)
+                 VALUES (1, 1, 'r1', 0)",
+            denied,
+        )?;
         if role == "markets_publish" {
             // B moves only to a release the store records (migration 7).
             refused(
@@ -458,6 +482,15 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
             evict(tx)?;
         } else {
             refused(tx, EVICT_QUOTE_DAY, denied)?;
+            refused(tx, "SELECT market.eviction_hold(-1, 1)", denied)?;
+            refused(tx, "SELECT * FROM market.restore_day(-1)", denied)?;
+            refused(
+                tx,
+                "INSERT INTO ingestion.restoring (table_name, chunk_time, batch_id, feed_id, series_id,
+                     file_version_id, line, raw_line, received_ns)
+                     VALUES ('quote_events', 'epoch', 1, 'example', 1, 1, 9, 'x', 1001)",
+                denied,
+            )?;
             check(tx, "SELECT count(*) = 1 FROM market.quote_events")?;
         }
         tx.batch_execute("RESET ROLE")?;
@@ -466,25 +499,146 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
 }
 
 /// The quote of 1969-12-31 (UTC day -1) is batch 1's, of the release ending at 1 (B), recorded
-/// with no file: eviction refuses the day until the release records the file holding it, and
-/// that file's version under retention.
-const EVICT_QUOTE_DAY: &str = "SELECT * FROM market.evict_day(-1, 1)";
+/// with no file: eviction refuses the day until the release B names has a catalog backup and has
+/// been verified for the overlap period, no open defect touches the day, and the release records
+/// the file holding it, and that file's version under retention.
+const EVICT_QUOTE_DAY: &str = "SELECT * FROM market.evict_day(-1, 1, 1)";
+
+/// Runs `sql` as `role`, then goes on as the eviction role.
+fn as_role(tx: &mut Transaction<'_>, role: &str, sql: &str) -> Result {
+    tx.batch_execute(&format!(
+        "RESET ROLE; SET LOCAL ROLE {role}; {sql}; RESET ROLE; SET LOCAL ROLE markets_evict"
+    ))?;
+    Ok(())
+}
+
+/// Runs `sql` as the store's owner, then goes on as the eviction role.
+fn as_owner(tx: &mut Transaction<'_>, sql: &str) -> Result {
+    tx.batch_execute(&format!("RESET ROLE; {sql}; SET LOCAL ROLE markets_evict"))?;
+    Ok(())
+}
+
+/// The columns of `market.quote_events`, as `ingestion.restoring` has them too.
+const QUOTE_COLUMNS: &str = "chunk_time, batch_id, feed_id, series_id, file_version_id, line, raw_line,
+    source_sequence, scheme, instrument, received_ns, distributed_ns, bid, bid_unit, bid_notation, bid_size,
+    offer, offer_unit, offer_notation, offer_size";
 
 fn evict(tx: &mut Transaction<'_>) -> Result {
     let refusal = &SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
     let denied = &SqlState::INSUFFICIENT_PRIVILEGE;
-    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    let stays = |reason: &str| format!("UTC day -1 stays: {reason}");
+    // The day's quote, as it was, for the restore below.
+    as_owner(
+        tx,
+        "CREATE TEMP TABLE kept ON COMMIT DROP AS SELECT * FROM market.quote_events WHERE chunk_time < 'epoch';
+         GRANT SELECT ON kept TO markets_evict",
+    )?;
+
+    // Only the publisher records a catalog backup, and the release B names has none yet.
+    let backup = "INSERT INTO ingestion.catalog_backups (last_batch, manifest_key, manifest_sha256)
+                      VALUES (1, 'archive/catalog/r1/manifest.json', repeat('0', 64))";
+    refused(tx, backup, denied)?;
+    refused_saying(
+        tx,
+        EVICT_QUOTE_DAY,
+        refusal,
+        &stays("no catalog backup of the release B names"),
+    )?;
+    as_role(tx, "markets_publish", backup)?;
+
+    // The release was recorded just now: the overlap period has not passed. Nobody but the store
+    // sets when, and an overlap period under a day is refused.
+    refused_saying(
+        tx,
+        EVICT_QUOTE_DAY,
+        refusal,
+        "was verified less than the overlap period (1 days) ago",
+    )?;
+    refused(tx, "UPDATE ingestion.releases SET recorded_ns = 0", denied)?;
+    refused(
+        tx,
+        "SELECT * FROM market.evict_day(-1, 1, 0)",
+        &SqlState::INVALID_PARAMETER_VALUE,
+    )?;
+    as_owner(
+        tx,
+        "UPDATE ingestion.releases SET recorded_ns = recorded_ns - 2 * 86400000000000",
+    )?;
+    refused_saying(
+        tx,
+        "SELECT * FROM market.evict_day(-1, 1, 3)",
+        refusal,
+        "overlap period (3 days)",
+    )?;
+    check(tx, "SELECT market.eviction_hold(-1, 1) IS NULL")?;
+
+    // Open reconciliation defects keep the day, each until it is resolved.
+    for (defect, says, resolved) in [
+        (
+            "INSERT INTO ingestion.feed_coverage (feed_id, starts_at, ends_at, status)
+                 VALUES ('example', '1969-12-31 23:00 UTC', '1970-01-01 01:00 UTC', 'gap')",
+            "the coverage of feed example from 1969-12-31 23:00:00 is gap",
+            "UPDATE ingestion.feed_coverage SET status = 'seen'",
+        ),
+        (
+            "INSERT INTO ingestion.unresolved_identifiers (file_version_id, line, reason)
+                 VALUES (1, 1, 'no_candidate')",
+            "file version 1 has an unresolved identifier on a row of the day",
+            "UPDATE ingestion.unresolved_identifiers SET resolved_ns = 1",
+        ),
+        (
+            "INSERT INTO market.uncounted_versions VALUES (1, 'held', 1)",
+            "file version 1 is held for review",
+            "DELETE FROM market.uncounted_versions",
+        ),
+    ] {
+        as_owner(tx, defect)?;
+        refused_saying(tx, EVICT_QUOTE_DAY, refusal, &stays(says))?;
+        check(
+            tx,
+            &format!(
+                "SELECT market.eviction_hold(-1, 1) LIKE '{}%'",
+                says.replace('\'', "''")
+            ),
+        )?;
+        as_owner(tx, resolved)?;
+        check(tx, "SELECT market.eviction_hold(-1, 1) IS NULL")?;
+    }
+    // An unresolved identifier, a held version or a gap of another day does not keep this one.
+    as_owner(
+        tx,
+        "INSERT INTO ingestion.unresolved_identifiers (file_version_id, line, reason) VALUES (1, 2, 'ambiguous');
+         INSERT INTO ingestion.feed_coverage (feed_id, starts_at, ends_at, status)
+             VALUES ('example', '1970-01-01 00:00 UTC', '1970-01-01 01:00 UTC', 'expected')",
+    )?;
+    check(tx, "SELECT market.eviction_hold(-1, 1) IS NULL")?;
+
     // B is batch 1, not 2.
-    refused(tx, "SELECT * FROM market.evict_day(-1, 2)", refusal)?;
-    tx.batch_execute(
-        "RESET ROLE;
-         INSERT INTO ingestion.release_files (last_batch, table_name, day, object_key, rows, bytes, sha256)
-             VALUES (1, 'quote_events', -1, 'archive/data/quote_events/example.parquet', 1, 10, repeat('0', 64));
-         SET LOCAL ROLE markets_evict",
+    refused_saying(
+        tx,
+        "SELECT * FROM market.evict_day(-1, 2, 1)",
+        refusal,
+        "B is batch 1, not 2",
+    )?;
+    refused_saying(
+        tx,
+        EVICT_QUOTE_DAY,
+        refusal,
+        "holds no file, so no rows, the store 1",
+    )?;
+    as_owner(
+        tx,
+        "INSERT INTO ingestion.release_files (last_batch, table_name, day, object_key, rows, bytes, sha256)
+             VALUES (1, 'quote_events', -1, 'archive/data/quote_events/example.parquet', 1, 10, repeat('0', 64))",
     )?;
     // The file has no version recorded under retention: nothing the caller says changes that,
     // since only the publisher may record it.
-    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    refused_saying(
+        tx,
+        EVICT_QUOTE_DAY,
+        refusal,
+        "no object version recorded under Object Lock",
+    )?;
     let retain = |days: i64| {
         format!(
             "UPDATE ingestion.release_files SET version_id = 'v1', lock_mode = 'GOVERNANCE',
@@ -494,40 +648,122 @@ fn evict(tx: &mut Transaction<'_>) -> Result {
     refused(tx, &retain(30), denied)?;
     check(tx, "SELECT count(*) = 1 FROM market.quote_events")?;
     // Retention ending within a day is not enough.
-    tx.batch_execute(&format!(
-        "RESET ROLE; SET LOCAL ROLE markets_publish; {}",
-        retain(0)
-    ))?;
-    tx.batch_execute("RESET ROLE; SET LOCAL ROLE markets_evict")?;
-    refused(tx, EVICT_QUOTE_DAY, refusal)?;
-    tx.batch_execute(&format!(
-        "RESET ROLE; SET LOCAL ROLE markets_publish; {}",
-        retain(30)
-    ))?;
-    tx.batch_execute("RESET ROLE; SET LOCAL ROLE markets_evict")?;
-    let dropped: Vec<(String, i64)> = tx
-        .query(EVICT_QUOTE_DAY, &[])?
-        .iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect();
-    assert_eq!(
-        dropped,
-        [
-            ("quote_events".to_owned(), 1),
-            ("trade_reports".to_owned(), 0),
-            ("late_events".to_owned(), 0)
-        ]
-    );
+    as_role(tx, "markets_publish", &retain(0))?;
+    refused_saying(
+        tx,
+        EVICT_QUOTE_DAY,
+        refusal,
+        "no object version recorded under Object Lock",
+    )?;
+    as_role(tx, "markets_publish", &retain(30))?;
+    let evicted = |tx: &mut Transaction<'_>| -> std::result::Result<Vec<(String, i64)>, postgres::Error> {
+        Ok(tx
+            .query(EVICT_QUOTE_DAY, &[])?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    };
+    let one_quote = [
+        ("quote_events".to_owned(), 1),
+        ("trade_reports".to_owned(), 0),
+        ("late_events".to_owned(), 0),
+    ];
+    assert_eq!(evicted(tx)?, one_quote);
     check(tx, "SELECT count(*) = 0 FROM market.quote_events")?;
     check(
         tx,
         "SELECT (day, through_batch, quote_rows, trade_rows, late_rows) = (-1, 1, 1, 0, 0)
+                AND restored_ns IS NULL
            FROM ingestion.evictions",
     )?;
     // Nothing is left to evict on that day; the trades of 1 January have no file yet.
     refused(tx, EVICT_QUOTE_DAY, refusal)?;
-    refused(tx, "SELECT * FROM market.evict_day(0, 1)", refusal)?;
+    refused(tx, "SELECT * FROM market.evict_day(0, 1, 1)", refusal)?;
     check(tx, "SELECT count(*) = 2 FROM market.trade_reports")?;
+
+    restore(tx, &one_quote)?;
+    // Restored, the day can be evicted again under the same B, once the projector has passed
+    // the batch that was the last ingested when it was restored.
+    as_owner(tx, "UPDATE ingestion.evictions SET restored_at_batch = 2")?;
+    refused_saying(
+        tx,
+        EVICT_QUOTE_DAY,
+        refusal,
+        &stays("the day was restored when batch 2 was the last ingested, and the projector is at batch 1"),
+    )?;
+    as_owner(tx, "UPDATE ingestion.evictions SET restored_at_batch = 1")?;
+    assert_eq!(evicted(tx)?, one_quote);
+    check(
+        tx,
+        "SELECT count(*) = 2 AND count(restored_ns) = 1 AND bool_and(day = -1 AND through_batch = 1)
+           FROM ingestion.evictions",
+    )?;
+    Ok(())
+}
+
+/// The quote of 1969-12-31 comes back as it was, only from rows of that day and of its release.
+fn restore(tx: &mut Transaction<'_>, one_quote: &[(String, i64)]) -> Result {
+    let refusal = &SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
+    let restore = "SELECT * FROM market.restore_day(-1)";
+    let stage = |select: &str| {
+        format!(
+            "INSERT INTO ingestion.restoring (table_name, {QUOTE_COLUMNS}) SELECT 'quote_events', {select}"
+        )
+    };
+    refused_saying(
+        tx,
+        "SELECT * FROM market.restore_day(0)",
+        refusal,
+        "UTC day 0 is not evicted",
+    )?;
+    refused_saying(
+        tx,
+        restore,
+        refusal,
+        "its file of market.quote_events for UTC day -1 holds 1 rows, 0 are staged",
+    )?;
+    // A row of another day, of a batch after the eviction's, or twice the day's row.
+    for (wrong, says) in [
+        (
+            "'epoch'::timestamptz, batch_id, feed_id, series_id, file_version_id, 9, raw_line, source_sequence,
+             scheme, instrument, received_ns, 0, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
+             offer_notation, offer_size FROM kept",
+            "a row staged for market.quote_events is not of UTC day -1 up to batch 1",
+        ),
+        (
+            &format!("{QUOTE_COLUMNS} FROM kept UNION ALL SELECT {QUOTE_COLUMNS} FROM kept"),
+            "holds 1 rows, 2 are staged",
+        ),
+    ] {
+        let mut attempt = tx.transaction()?;
+        attempt.batch_execute(&stage(wrong))?;
+        refused_saying(&mut attempt, restore, refusal, says)?;
+        attempt.rollback()?;
+    }
+    let mut attempt = tx.transaction()?;
+    attempt.batch_execute(&stage(&format!("{QUOTE_COLUMNS} FROM kept")))?;
+    let restored: Vec<(String, i64)> = attempt
+        .query(restore, &[])?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    attempt.commit()?;
+    assert_eq!(restored, one_quote);
+    check(
+        tx,
+        "SELECT NOT EXISTS (SELECT * FROM market.quote_events EXCEPT SELECT * FROM kept)
+            AND NOT EXISTS (SELECT * FROM kept EXCEPT SELECT * FROM market.quote_events)
+            AND (SELECT count(*) = 1 FROM market.quote_events)",
+    )?;
+    check(
+        tx,
+        "SELECT restored_ns IS NOT NULL AND restored_at_batch = 1 FROM ingestion.evictions",
+    )?;
+    tx.batch_execute("RESET ROLE")?;
+    check(tx, "SELECT NOT EXISTS (SELECT 1 FROM ingestion.restoring)")?;
+    tx.batch_execute("SET LOCAL ROLE markets_evict")?;
+    check(tx, "SELECT market.eviction_hold(-1, 1) IS NULL")?;
+    refused_saying(tx, restore, refusal, "UTC day -1 is not evicted")?;
     Ok(())
 }
 

@@ -354,9 +354,11 @@ class Archive(_Section):
         ge=1,
         le=36500,
         description="days for which `markets-archive` puts the exact object version of each release "
-        "file it has verified under S3 Object Lock retention, and records it; the bucket must have "
-        "versioning and Object Lock enabled. `markets-evict` evicts only days whose files are so "
-        "retained. Unset, no retention, and nothing can be evicted",
+        "file it has verified under S3 Object Lock retention, and records it, and extends that "
+        "retention to this many days from the run once less than half of it is left: a release "
+        "is kept for as long as the store records it. The bucket must have versioning and Object "
+        "Lock enabled. `markets-evict` evicts only days whose files are so retained. Unset, no "
+        "retention, and nothing can be evicted",
         examples=[3650],
     )
     retention_mode: str = Field(
@@ -412,12 +414,21 @@ class Evict(_Section):
         "an older day is evicted once verified releases hold every row of it",
         examples=[60],
     )
+    overlap_days: int = Field(
+        default=7,
+        ge=1,
+        le=36500,
+        description="days for which every release holding rows of a day must have been verified "
+        "before `markets-evict` drops the day, so that the store still holds its rows while a fault "
+        "of the release can come to light",
+        examples=[14],
+    )
     lock_timeout_seconds: int = Field(
         default=5,
         ge=1,
         le=600,
         description="how long `markets-evict` waits for readers and writers of the store to let it "
-        "drop a day; while it waits, new ones wait behind it",
+        "drop or restore a day; while it waits, new ones wait behind it",
         examples=[10],
     )
 
@@ -432,6 +443,7 @@ class EvictSettings:
     database_url: str = field(repr=False)  # may hold the password
     keep_days: int
     lock_timeout_seconds: int
+    overlap_days: int = 7
 
 
 class Retention(_Section):
@@ -635,6 +647,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
             database_url=_with(url, evict_password, ca),
             keep_days=config.evict.keep_days,
             lock_timeout_seconds=config.evict.lock_timeout_seconds,
+            overlap_days=config.evict.overlap_days,
         )
     theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
