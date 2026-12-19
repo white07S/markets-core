@@ -33,6 +33,16 @@ no stable API: a minor version may change any public item, and the entry says ho
   `ingestion.replacements` names it the replacement, which takes effect at once. Replaying from empty gives identical tables. Store migration 4 adds
   `market.trade_lifecycle`, `serving_v2.series_minute`, `line_digest` on trade reports and
   `effective_batch` on replacements.
+- Reference data: the guards are one check with one queue and one lock order, instead of a check
+  per row that locked as it went. Each row a transaction writes queues what it may have changed
+  (`ref.pending_check`, out of `ref_writer`'s reach); the check locks everything the queued
+  entries are validated under, in ascending order of lock id, then validates each entry once on
+  the rows as they stand. Two writers checking at commit no longer deadlock on these locks
+  (before, two transactions linking series to two listings in opposite orders could, and one was
+  refused). The checks keep their names, so `SET CONSTRAINTS ref.g90_check_series_link
+  IMMEDIATE` still runs that one early, and their error codes. Applying `sql/reference_data.sql`
+  replaces the per-row checks of an existing schema. Writing costs more: about a fifth more for
+  a bulk load checked at commit, about two thirds more when it is checked per statement.
 - The Python collector resumes correction checks after a restart, distinguishes unknown
   predecessor digests from confirmed changes and refuses symbolic links in original paths.
 - Chunks of quotes and trades go to the columnstore through a job of markets-core

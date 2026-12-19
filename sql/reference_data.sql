@@ -620,7 +620,7 @@ CREATE TABLE IF NOT EXISTS ref.series (
 
 -- What a series is: always an instrument, and a listing when it trades on a listed line. A
 -- series of off-venue reports (MIC XOFF) or of an unlisted instrument (XXXX) has no listing.
--- The guard ref.check_series_link holds every link to the feed's key.
+-- The guard ref.check_link holds every link to the feed's key.
 CREATE TABLE IF NOT EXISTS ref.series_link (
     series_id     bigint    NOT NULL REFERENCES ref.series,
     instrument_id bigint    NOT NULL REFERENCES ref.instrument,
@@ -661,14 +661,37 @@ CREATE TABLE IF NOT EXISTS ref.feed_convention (
 -- Guards: append-only history, decision times, evidence, and the rules a model cannot break.
 --
 -- Two BEFORE triggers only set values: a decision's or a backfill's recording stamp, and a
--- fact's `known` when left out. Every check is a constraint trigger, DEFERRABLE INITIALLY
--- DEFERRED, and so is every foreign key and overlap constraint: it runs at commit (or at the end
--- of each statement under SET CONSTRAINTS ALL IMMEDIATE) and sees every row the transaction
--- wrote, so rows may arrive in any order, in multi-row inserts or in data-modifying CTEs, and a
--- forward reference or a cycle is judged on the final state.
+-- fact's `known` when left out. Everything else is one check, ref.run_checks, run at commit (or
+-- at the end of each statement under SET CONSTRAINTS ALL IMMEDIATE). As a transaction writes,
+-- each row adds to the transaction's queue (ref.pending_check) what it may have changed: a
+-- decision, a fact as written, an ISIN, a listing, a venue, a feed's convention, a series link.
+-- The check takes the queue, locks everything it will read in one order, and validates each
+-- entry against the rows as they then stand, so rows may arrive in any order, in multi-row
+-- inserts or in data-modifying CTEs, and a forward reference or a cycle is judged on the final
+-- state. Foreign keys and overlap constraints are deferred to commit too.
 -- The guards hold for every writer that cannot disable triggers: ref_writer and its members
 -- (end of this file), never a table's owner or a superuser.
 -- ---------------------------------------------------------------------------------------------
+
+-- What the transaction `xact` wrote that the commit check must validate: `kind` names the check
+-- and `key`, with `valid` and `known` (typed, so that no date is read back from text; 'empty'
+-- where unused), what it validates (ref.row_entries); `row_seq` numbers the rows that queued
+-- entries, in the order they were written. Filled by ref.queue_check and emptied by
+-- ref.run_checks, both as this schema's owner: ref_writer cannot read or change it. Nothing in
+-- it outlives its transaction, so it is unlogged.
+CREATE SEQUENCE IF NOT EXISTS ref.pending_check_row;
+CREATE UNLOGGED TABLE IF NOT EXISTS ref.pending_check (
+    seq     bigint    GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    xact    xid8      NOT NULL,
+    row_seq bigint    NOT NULL,
+    kind    text      NOT NULL,
+    key     jsonb     NOT NULL,
+    valid   daterange NOT NULL DEFAULT 'empty',
+    known   tstzrange NOT NULL DEFAULT 'empty',
+    locked  boolean   NOT NULL DEFAULT false,   -- what it is validated under is locked
+    UNIQUE (xact, kind, key, valid, known)
+);
+CREATE INDEX IF NOT EXISTS pending_check_unlocked ON ref.pending_check (xact, row_seq) WHERE NOT locked;
 
 -- How a decision is published: `model` when it, or any decision it derives from through its
 -- basis, was a model's; otherwise its own method. Never `rule` for anything a model fed.
@@ -695,11 +718,11 @@ LANGUAGE sql STABLE AS $$
      WHERE r.method = 'model'
 $$;
 
--- Writes to `ref` run in READ COMMITTED. The checks that read what a concurrent writer may be
--- changing take a lock first (ref.lock_for_check) and then read with a new snapshot, which only
--- READ COMMITTED takes. REPEATABLE READ and SERIALIZABLE keep the snapshot from before the wait,
--- and SERIALIZABLE's own conflict detection protects only against writers that are SERIALIZABLE
--- too, so one such writer beside a READ COMMITTED one could pass against stale rows. Refused.
+-- Writes to `ref` run in READ COMMITTED. The commit check takes its locks first and then reads
+-- with a new snapshot, which only READ COMMITTED takes. REPEATABLE READ and SERIALIZABLE keep the
+-- snapshot from before the wait, and SERIALIZABLE's own conflict detection protects only against
+-- writers that are SERIALIZABLE too, so one such writer beside a READ COMMITTED one could pass
+-- against stale rows. Refused.
 CREATE OR REPLACE FUNCTION ref.require_read_committed() RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -707,17 +730,6 @@ BEGIN
         RAISE EXCEPTION USING ERRCODE = 'RD009',
             MESSAGE = format('writes to ref need READ COMMITTED, not %s', upper(current_setting('transaction_isolation')));
     END IF;
-END
-$$;
-
--- Serialises the checks over one listing, ISIN, venue or convention across transactions: the
--- lock is held to the end of the transaction, so a concurrent writer's check waits and then, in
--- READ COMMITTED, reads what this one committed.
-CREATE OR REPLACE FUNCTION ref.lock_for_check(p_key text) RETURNS void
-LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM ref.require_read_committed();
-    PERFORM pg_advisory_xact_lock(hashtextextended(p_key, 0));
 END
 $$;
 
@@ -731,7 +743,7 @@ END
 $$;
 
 -- A fact's only update closes its open `known` range, keeping its start; nothing else changes.
--- When it closes is checked at commit (ref.check_fact_time).
+-- When it closes is checked at commit (ref.check_fact).
 CREATE OR REPLACE FUNCTION ref.fact_before_update() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -768,7 +780,7 @@ $$;
 -- A decision or a backfill is stamped with the moment and the transaction that wrote it: the
 -- transaction's id and its start, since an id alone may come back on another server that a copy
 -- of this database is restored to. A decision left without decided_at is decided when recorded,
--- which is the only date it may have outside a declared backfill (ref.check_resolution).
+-- which is the only date it may have outside a declared backfill (ref.check_decision).
 CREATE OR REPLACE FUNCTION ref.resolution_stamp() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -812,15 +824,14 @@ BEGIN
 END
 $$;
 
--- At commit: a decision has evidence; it is later than what it supersedes (so a chain cannot
--- loop); it is dated when it was recorded, unless its transaction declared a backfill; and a
--- model does not link what a decision held as a contradiction stands against.
-CREATE OR REPLACE FUNCTION ref.check_resolution() RETURNS trigger
+-- A decision has evidence; it is later than what it supersedes (so a chain cannot loop); it is
+-- dated when it was recorded, unless its transaction declared a backfill; and a model does not
+-- link what a decision held as a contradiction stands against.
+CREATE OR REPLACE FUNCTION ref.check_decision(p_resolution_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE r ref.resolution; prior timestamptz; gap bigint;
 BEGIN
-    PERFORM ref.require_read_committed();
-    SELECT * INTO r FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
+    SELECT * INTO r FROM ref.resolution WHERE resolution_id = p_resolution_id;
     IF NOT EXISTS (SELECT 1 FROM ref.resolution_evidence WHERE resolution_id = r.resolution_id) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD003',
             MESSAGE = format('decision %s cites no evidence', r.resolution_id);
@@ -862,104 +873,105 @@ BEGIN
                                  r.resolution_id);
         END IF;
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: evidence, alternatives and basis belong to their decision's transaction; evidence
--- was retrieved, and a basis decided, no later than the decision. A basis that makes a decision
--- derive from a model re-checks what may not: the facts already written on it.
-CREATE OR REPLACE FUNCTION ref.check_decision_part() RETURNS trigger
+-- A decision's evidence, alternatives and basis belong to its transaction; its evidence was
+-- retrieved, and its basis decided, no later than it. A basis that makes the decision derive
+-- from a model re-checks what may not: the facts already written on it.
+CREATE OR REPLACE FUNCTION ref.check_decision_parts(p_resolution_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
-DECLARE r ref.resolution; t timestamptz;
+DECLARE r ref.resolution; part record;
 BEGIN
-    SELECT * INTO r FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
+    SELECT * INTO r FROM ref.resolution WHERE resolution_id = p_resolution_id;
     IF NOT FOUND OR NOT ref.recorded_here(r.recorded_xact, r.xact_started_at) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD004',
-            MESSAGE = format('decision %s is recorded, or not written yet; its %s cannot change', NEW.resolution_id, TG_TABLE_NAME);
+            MESSAGE = format('decision %s is recorded, or not written yet; its evidence, alternatives and basis cannot change', p_resolution_id);
     END IF;
-    IF TG_TABLE_NAME = 'resolution_evidence' THEN
-        SELECT retrieved_at INTO t FROM ref.source_record WHERE source_record_id = NEW.source_record_id;
-        IF NOT FOUND THEN PERFORM ref.missing(format('source record %s', NEW.source_record_id)); END IF;
-        IF t > r.decided_at THEN
+    FOR part IN SELECT e.source_record_id, sr.retrieved_at FROM ref.resolution_evidence e
+                  LEFT JOIN ref.source_record sr USING (source_record_id)
+                 WHERE e.resolution_id = p_resolution_id ORDER BY e.source_record_id LOOP
+        IF part.retrieved_at IS NULL THEN PERFORM ref.missing(format('source record %s', part.source_record_id)); END IF;
+        IF part.retrieved_at > r.decided_at THEN
             RAISE EXCEPTION USING ERRCODE = 'RD002',
-                MESSAGE = format('source record %s was retrieved after decision %s', NEW.source_record_id, NEW.resolution_id);
+                MESSAGE = format('source record %s was retrieved after decision %s', part.source_record_id, p_resolution_id);
         END IF;
-    ELSIF TG_TABLE_NAME = 'resolution_basis' THEN
-        SELECT decided_at INTO t FROM ref.resolution WHERE resolution_id = NEW.basis_id;
-        IF NOT FOUND THEN PERFORM ref.missing(format('decision %s, a basis of decision %s', NEW.basis_id, NEW.resolution_id)); END IF;
-        IF t > r.decided_at THEN
+    END LOOP;
+    FOR part IN SELECT b.basis_id, p.decided_at FROM ref.resolution_basis b
+                  LEFT JOIN ref.resolution p ON p.resolution_id = b.basis_id
+                 WHERE b.resolution_id = p_resolution_id ORDER BY b.basis_id LOOP
+        IF part.decided_at IS NULL THEN
+            PERFORM ref.missing(format('decision %s, a basis of decision %s', part.basis_id, p_resolution_id));
+        END IF;
+        IF part.decided_at > r.decided_at THEN
             RAISE EXCEPTION USING ERRCODE = 'RD002',
-                MESSAGE = format('decision %s relies on %s, decided after it', NEW.resolution_id, NEW.basis_id);
+                MESSAGE = format('decision %s relies on %s, decided after it', p_resolution_id, part.basis_id);
         END IF;
-        PERFORM ref.check_model_derived_facts(NEW.resolution_id);
-    END IF;
-    RETURN NULL;
+    END LOOP;
+    IF FOUND THEN PERFORM ref.check_model_derived_facts(p_resolution_id); END IF;
 END
 $$;
 
--- At commit: a fact is known from its decision's decided_at, start included; a closed range
--- ends when a decision superseding the fact's own was made, so nothing disappears without one;
--- and the decisions that date its bounds are this transaction's (no backdating).
-CREATE OR REPLACE FUNCTION ref.check_fact_time() RETURNS trigger
+-- A fact row of table p_table, as an insert (p_op) or a closing left it, with `known` p_known:
+-- it is known from its decision's decided_at, start included; a closed range ends when a
+-- decision superseding the fact's own was made, so nothing disappears without one; and the
+-- decisions that date its bounds are this transaction's (no backdating).
+CREATE OR REPLACE FUNCTION ref.check_fact(p_table text, p_op text, p_resolution_id bigint, p_known tstzrange) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE decided timestamptz;
 BEGIN
-    PERFORM ref.require_read_committed();
-    SELECT decided_at INTO decided FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
-    IF NOT lower_inc(NEW.known) OR lower(NEW.known) IS DISTINCT FROM decided THEN
+    SELECT decided_at INTO decided FROM ref.resolution WHERE resolution_id = p_resolution_id;
+    IF NOT lower_inc(p_known) OR lower(p_known) IS DISTINCT FROM decided THEN
         RAISE EXCEPTION USING ERRCODE = 'RD002',
             MESSAGE = format('ref.%s: known %s must start at decision %s''s decided_at %s (outside a backfill, write the decision first and leave known out)',
-                             TG_TABLE_NAME, NEW.known, NEW.resolution_id, decided);
+                             p_table, p_known, p_resolution_id, decided);
     END IF;
-    IF upper_inc(NEW.known) THEN
+    IF upper_inc(p_known) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD002',
-            MESSAGE = format('ref.%s: known %s must exclude its end', TG_TABLE_NAME, NEW.known);
+            MESSAGE = format('ref.%s: known %s must exclude its end', p_table, p_known);
     END IF;
-    IF NOT upper_inf(NEW.known) AND NOT EXISTS (
+    IF NOT upper_inf(p_known) AND NOT EXISTS (
             SELECT 1 FROM ref.resolution s
-             WHERE s.supersedes = NEW.resolution_id AND s.decided_at = upper(NEW.known)) THEN
+             WHERE s.supersedes = p_resolution_id AND s.decided_at = upper(p_known)) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD002',
             MESSAGE = format('ref.%s: known %s ends when no decision superseding %s was made',
-                             TG_TABLE_NAME, NEW.known, NEW.resolution_id);
+                             p_table, p_known, p_resolution_id);
     END IF;
     -- No backdating: a fact is written in the transaction that records its decision, and closed
     -- by a decision that transaction records. A decision is dated when it is recorded (outside a
     -- backfill), so a belief starts and ends at its recording, and what an as-of query answered
     -- about an earlier moment never changes.
-    IF TG_OP = 'INSERT' AND NOT ref.decision_recorded_here(NEW.resolution_id) THEN
+    IF p_op = 'INSERT' AND NOT ref.decision_recorded_here(p_resolution_id) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD011',
             MESSAGE = format('ref.%s: decision %s was recorded by another transaction; a fact is written with its decision',
-                             TG_TABLE_NAME, NEW.resolution_id);
+                             p_table, p_resolution_id);
     END IF;
-    IF NOT upper_inf(NEW.known) AND NOT EXISTS (
+    IF NOT upper_inf(p_known) AND NOT EXISTS (
             SELECT 1 FROM ref.resolution s
-             WHERE s.supersedes = NEW.resolution_id AND s.decided_at = upper(NEW.known)
+             WHERE s.supersedes = p_resolution_id AND s.decided_at = upper(p_known)
                AND ref.decision_recorded_here(s.resolution_id)) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD011',
             MESSAGE = format('ref.%s: known %s is closed by a decision another transaction recorded; a fact is closed with the decision that supersedes it',
-                             TG_TABLE_NAME, NEW.known);
+                             p_table, p_known);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: a merge (a duplicate instrument, a successor entity) is decided by a rule or a person.
-CREATE OR REPLACE FUNCTION ref.check_merge() RETURNS trigger
+-- A merge (a duplicate instrument, a successor entity) is decided by a rule or a person.
+CREATE OR REPLACE FUNCTION ref.check_merge(p_table text, p_kind text, p_resolution_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE how text;
 BEGIN
-    IF NOT (TG_TABLE_NAME = 'instrument_succession' AND NEW.kind = 'duplicate'
-            OR TG_TABLE_NAME = 'entity_relationship' AND NEW.kind = 'succeeded_by') THEN
-        RETURN NULL;
+    IF NOT (p_table = 'instrument_succession' AND p_kind = 'duplicate'
+            OR p_table = 'entity_relationship' AND p_kind = 'succeeded_by') THEN
+        RETURN;
     END IF;
-    SELECT method INTO how FROM ref.resolution WHERE resolution_id = NEW.resolution_id;
-    IF NOT FOUND THEN PERFORM ref.missing(format('decision %s', NEW.resolution_id)); END IF;
+    SELECT method INTO how FROM ref.resolution WHERE resolution_id = p_resolution_id;
+    IF NOT FOUND THEN PERFORM ref.missing(format('decision %s', p_resolution_id)); END IF;
     IF how = 'model' THEN
         RAISE EXCEPTION USING ERRCODE = 'RD005',
-            MESSAGE = format('ref.%s %s merges two records: a model may not decide it', TG_TABLE_NAME, NEW.kind);
+            MESSAGE = format('ref.%s %s merges two records: a model may not decide it', p_table, p_kind);
     END IF;
-    RETURN NULL;
 END
 $$;
 
@@ -1035,24 +1047,18 @@ LANGUAGE sql STABLE AS $$
            AND c.known @> m.t), false)
 $$;
 
--- The lock key of one venue's details, and of one feed's conventions for one reported value.
-CREATE OR REPLACE FUNCTION ref.venue_lock_key(p_venue_id bigint) RETURNS text
-LANGUAGE sql IMMUTABLE AS $$ SELECT 'ref.venue:' || p_venue_id $$;
-CREATE OR REPLACE FUNCTION ref.convention_lock_key(p_feed text, p_field text, p_reported text) RETURNS text
-LANGUAGE sql IMMUTABLE AS $$ SELECT format('ref.feed_convention:%s:%s:%s', p_feed, p_field, p_reported) $$;
-
--- The version of a series link that a deferred check runs on: the row as the transaction left
+-- The version of a series link that the commit check runs on: the row as the transaction left
 -- it, not as it was first inserted, so a link written and closed in one transaction is checked
 -- closed. A link is told apart by its series, range and start of belief: two rows sharing them
 -- would overlap.
-CREATE OR REPLACE FUNCTION ref.current_link(sl ref.series_link) RETURNS ref.series_link
+CREATE OR REPLACE FUNCTION ref.current_link(p_series_id bigint, p_valid daterange, p_known_from timestamptz)
+RETURNS ref.series_link
 LANGUAGE sql STABLE AS $$
     SELECT c.* FROM ref.series_link c
-     WHERE c.series_id = sl.series_id AND c.valid = sl.valid AND lower(c.known) = lower(sl.known)
+     WHERE c.series_id = p_series_id AND c.valid = p_valid AND lower(c.known) = p_known_from
      ORDER BY upper(c.known) NULLS LAST
      LIMIT 1
 $$;
-
 -- The decisions a series link relies on, as known when it was decided, that its decision does
 -- not name as its basis (RD008): the ISIN's assignments to its instrument, the listing and its
 -- periods, the feed conventions it applies. NULL when none is missing.
@@ -1130,85 +1136,66 @@ BEGIN
 END
 $$;
 
--- At commit: a ticker or trading-line id is scoped by the operating MIC of the listing's venue,
--- over the identifier's whole valid range, at every moment it is believed. A later correction of
--- the venue's details is checked from the other side (ref.check_venue_fit).
-CREATE OR REPLACE FUNCTION ref.check_identifier_scope() RETURNS trigger
+-- A ticker or trading-line id is scoped by the operating MIC of the listing's venue, over the
+-- identifier's whole valid range, at every moment it is believed. A later correction of the
+-- venue's details is checked from the other side (ref.check_venue).
+CREATE OR REPLACE FUNCTION ref.check_identifier_scope(p_identifier_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
-DECLARE v bigint; k tstzrange; m timestamptz;
+DECLARE i ref.identifier; v bigint; m timestamptz;
 BEGIN
-    IF NEW.scheme NOT IN ('ticker', 'venue_line') THEN RETURN NULL; END IF;
-    SELECT venue_id INTO v FROM ref.listing WHERE listing_id = NEW.listing_id;
-    IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', NEW.listing_id)); END IF;
-    PERFORM ref.lock_for_check(ref.venue_lock_key(v));
-    SELECT known INTO k FROM ref.identifier WHERE identifier_id = NEW.identifier_id;   -- as it now stands
-    m := ref.first_moment_off_operating_mic(v, NEW.scope, NEW.valid, k);
+    SELECT * INTO i FROM ref.identifier WHERE identifier_id = p_identifier_id;   -- as it now stands
+    SELECT venue_id INTO v FROM ref.listing WHERE listing_id = i.listing_id;
+    IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', i.listing_id)); END IF;
+    m := ref.first_moment_off_operating_mic(v, i.scope, i.valid, i.known);
     IF m IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD007',
             MESSAGE = format('%s %s: as known at %s, listing %s was not under operating MIC %s throughout %s',
-                             NEW.scheme, NEW.value, m, NEW.listing_id, NEW.scope, NEW.valid);
+                             i.scheme, i.value, m, i.listing_id, i.scope, i.valid);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: a series link agrees with the feed's key over its whole valid range: the instrument
--- holds the series' ISIN; an off-venue MIC has no listing and any other has one; the listing is
--- on that MIC, or on a segment under it throughout, at every moment the link is believed; a
--- currency or a notation that does not fit is linked only by a rule, under a recorded feed
--- convention held at every moment the link is believed; and the decision names what it relied
--- on as its basis. Each input written later re-checks the link from its side
--- (ref.check_venue_fit, ref.check_convention_fit, ref.check_listing_fit, ref.check_isin_fit,
+-- A series link agrees with the feed's key over its whole valid range: the instrument holds the
+-- series' ISIN; an off-venue MIC has no listing and any other has one; the listing is on that
+-- MIC, or on a segment under it throughout, at every moment the link is believed; a currency or
+-- a notation that does not fit is linked only by a rule, under a recorded feed convention held
+-- at every moment the link is believed; and the decision names what it relied on as its basis.
+-- Each input written later is checked from its side, over every link that relies on it
+-- (ref.check_venue, ref.check_conventions, ref.check_listing, ref.check_isin,
 -- ref.check_model_derived_facts).
-CREATE OR REPLACE FUNCTION ref.check_series_link() RETURNS trigger
+CREATE OR REPLACE FUNCTION ref.check_link(p_series_id bigint, p_valid daterange, p_known_from timestamptz) RETURNS void
 LANGUAGE plpgsql AS $$
-DECLARE cur ref.series_link; s ref.series; l ref.listing; v ref.venue; n record; m timestamptz; what text;
-        missing bigint[];
+DECLARE cur ref.series_link := ref.current_link(p_series_id, p_valid, p_known_from);
+        s ref.series; l ref.listing; v ref.venue; m timestamptz; what text; missing bigint[];
 BEGIN
-    IF TG_OP = 'UPDATE' THEN RETURN NULL; END IF;   -- a closing; the fit checks cover it
-    -- Every row this check reads is there, and locked where a concurrent writer could change
-    -- what it says: the ISIN's assignments and the listing's periods (their own checks take the
-    -- same locks), so this check, run early or not, waits for such a writer and reads its rows.
-    IF NOT EXISTS (SELECT 1 FROM ref.resolution WHERE resolution_id = NEW.resolution_id) THEN
-        PERFORM ref.missing(format('decision %s', NEW.resolution_id));
+    IF NOT EXISTS (SELECT 1 FROM ref.resolution WHERE resolution_id = cur.resolution_id) THEN
+        PERFORM ref.missing(format('decision %s', cur.resolution_id));
     END IF;
-    SELECT * INTO s FROM ref.series WHERE series_id = NEW.series_id;
-    IF NOT FOUND THEN PERFORM ref.missing(format('series %s', NEW.series_id)); END IF;
-    IF NOT EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = NEW.instrument_id) THEN
-        PERFORM ref.missing(format('instrument %s', NEW.instrument_id));
+    SELECT * INTO s FROM ref.series WHERE series_id = cur.series_id;
+    IF NOT FOUND THEN PERFORM ref.missing(format('series %s', cur.series_id)); END IF;
+    IF NOT EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = cur.instrument_id) THEN
+        PERFORM ref.missing(format('instrument %s', cur.instrument_id));
     END IF;
-    PERFORM ref.lock_for_check('ref.isin:' || s.isin);
-    IF NEW.listing_id IS NOT NULL THEN
-        PERFORM ref.lock_for_check('ref.listing:' || NEW.listing_id);
-    END IF;
-    cur := ref.current_link(NEW);
-    IF cur.series_id IS NULL THEN cur := NEW; END IF;
     IF s.mic IN ('XOFF', 'XXXX') THEN
-        IF NEW.listing_id IS NOT NULL THEN
+        IF cur.listing_id IS NOT NULL THEN
             RAISE EXCEPTION USING ERRCODE = 'RD006',
                 MESSAGE = format('series %s: MIC %s is off-venue and has no listing', s.series_id, s.mic);
         END IF;
-    ELSIF NEW.listing_id IS NULL THEN
+    ELSIF cur.listing_id IS NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD006',
             MESSAGE = format('series %s: a series on a venue (%s) needs its listing', s.series_id, s.mic);
     ELSE
-        SELECT * INTO l FROM ref.listing WHERE listing_id = NEW.listing_id;
-        IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', NEW.listing_id)); END IF;
+        SELECT * INTO l FROM ref.listing WHERE listing_id = cur.listing_id;
+        IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', cur.listing_id)); END IF;
         SELECT * INTO v FROM ref.venue WHERE venue_id = l.venue_id;
         IF NOT FOUND THEN PERFORM ref.missing(format('venue %s', l.venue_id)); END IF;
-        IF s.mic IS NOT NULL AND s.mic <> v.mic THEN
-            PERFORM ref.lock_for_check(ref.venue_lock_key(l.venue_id));
-            m := ref.link_off_series_mic(cur);
-            IF m IS NOT NULL THEN
-                RAISE EXCEPTION USING ERRCODE = 'RD006',
-                    MESSAGE = format('series %s: as known at %s, listing %s is not on %s, nor under it throughout %s',
-                                     s.series_id, m, l.listing_id, s.mic, NEW.valid);
-            END IF;
+        m := ref.link_off_series_mic(cur);
+        IF m IS NOT NULL THEN
+            RAISE EXCEPTION USING ERRCODE = 'RD006',
+                MESSAGE = format('series %s: as known at %s, listing %s is not on %s, nor under it throughout %s',
+                                 s.series_id, m, l.listing_id, s.mic, cur.valid);
         END IF;
     END IF;
-    FOR n IN SELECT * FROM ref.link_conventions_needed(cur) LOOP
-        PERFORM ref.lock_for_check(ref.convention_lock_key(n.feed, n.field, n.reported));
-    END LOOP;
     what := ref.link_unruled_convention(cur);
     IF what IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD005',
@@ -1219,227 +1206,461 @@ BEGIN
     IF m IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD005',
             MESSAGE = format('series %s: as known at %s, no recorded feed convention covers %s for its %s and %s',
-                             s.series_id, m, NEW.valid, s.currency, s.notation);
+                             s.series_id, m, cur.valid, s.currency, s.notation);
     END IF;
     missing := ref.link_basis_missing(cur);
     IF missing IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD008',
             MESSAGE = format('series %s: decision %s must name decisions %s as its basis',
-                             s.series_id, NEW.resolution_id, missing);
+                             s.series_id, cur.resolution_id, missing);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: a change to a venue's details (a segment moved to another operating MIC, a period
--- corrected) leaves every ticker, trading-line id and series link on its lines under the
--- operating MIC it names, at every moment it is believed: the correction re-decides, in the
--- same transaction, those it moves. The lock makes a concurrent writer's identifier or link on
--- these lines visible to this check before it reads, and this correction visible to theirs.
-CREATE OR REPLACE FUNCTION ref.check_venue_fit() RETURNS trigger
+-- A venue's details, as corrected (a segment moved to another operating MIC, a period changed),
+-- leave every ticker, trading-line id and series link on its lines under the operating MIC it
+-- names, at every moment it is believed: a correction re-decides, in the same transaction, those
+-- it moves.
+CREATE OR REPLACE FUNCTION ref.check_venue(p_venue_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE bad record;
 BEGIN
-    PERFORM ref.lock_for_check(ref.venue_lock_key(NEW.venue_id));
     SELECT i.scheme, i.value, i.scope, i.listing_id, x.m INTO bad
       FROM ref.identifier i JOIN ref.listing l ON l.listing_id = i.listing_id
      CROSS JOIN LATERAL (SELECT ref.first_moment_off_operating_mic(l.venue_id, i.scope, i.valid, i.known) AS m) x
-     WHERE l.venue_id = NEW.venue_id AND i.scheme IN ('ticker', 'venue_line') AND x.m IS NOT NULL
+     WHERE l.venue_id = p_venue_id AND i.scheme IN ('ticker', 'venue_line') AND x.m IS NOT NULL
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION USING ERRCODE = 'RD007',
             MESSAGE = format('venue %s: as known at %s, %s %s of listing %s is no longer under operating MIC %s; re-decide it with the correction',
-                             NEW.venue_id, bad.m, bad.scheme, bad.value, bad.listing_id, bad.scope);
+                             p_venue_id, bad.m, bad.scheme, bad.value, bad.listing_id, bad.scope);
     END IF;
     SELECT sl.series_id, sl.listing_id, x.m INTO bad
       FROM ref.series_link sl JOIN ref.listing l ON l.listing_id = sl.listing_id
      CROSS JOIN LATERAL (SELECT ref.link_off_series_mic(sl) AS m) x
-     WHERE l.venue_id = NEW.venue_id AND x.m IS NOT NULL
+     WHERE l.venue_id = p_venue_id AND x.m IS NOT NULL
      LIMIT 1;
     IF FOUND THEN
         RAISE EXCEPTION USING ERRCODE = 'RD006',
             MESSAGE = format('venue %s: as known at %s, listing %s is no longer under the MIC of series %s; re-decide its link with the correction',
-                             NEW.venue_id, bad.m, bad.listing_id, bad.series_id);
+                             p_venue_id, bad.m, bad.listing_id, bad.series_id);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: a change to a feed convention (closing it, narrowing it) leaves every series link
--- that needs it covered at every moment the link is believed: the correction re-decides, in the
--- same transaction, the links it no longer covers. A convention written after a link that relied
--- on it is named in the link's basis. The lock works as ref.check_venue_fit's.
-CREATE OR REPLACE FUNCTION ref.check_convention_fit() RETURNS trigger
+-- A feed's conventions for one reported value, as corrected (closed, narrowed), leave every
+-- series link that needs them covered at every moment the link is believed: a correction
+-- re-decides, in the same transaction, the links it no longer covers. A convention written after
+-- a link that relied on it is named in the link's basis.
+CREATE OR REPLACE FUNCTION ref.check_conventions(p_feed text, p_field text, p_reported text) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE bad record;
 BEGIN
-    PERFORM ref.lock_for_check(ref.convention_lock_key(NEW.feed, NEW.field, NEW.reported));
     SELECT sl.series_id, ref.link_without_convention(sl) AS m, ref.link_basis_missing(sl) AS missing INTO bad
       FROM ref.series_link sl JOIN ref.series s ON s.series_id = sl.series_id
-     WHERE s.feed = NEW.feed
-       AND CASE NEW.field WHEN 'currency' THEN s.currency ELSE s.notation END = NEW.reported
+     WHERE s.feed = p_feed
+       AND CASE p_field WHEN 'currency' THEN s.currency ELSE s.notation END = p_reported
        AND (ref.link_without_convention(sl) IS NOT NULL OR ref.link_basis_missing(sl) IS NOT NULL)
      LIMIT 1;
     IF bad.m IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD005',
             MESSAGE = format('feed %s: as known at %s, series %s is linked without a convention for its %s %s; re-decide its link with the correction',
-                             NEW.feed, bad.m, bad.series_id, NEW.field, NEW.reported);
+                             p_feed, bad.m, bad.series_id, p_field, p_reported);
     ELSIF bad.missing IS NOT NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'RD008',
             MESSAGE = format('feed %s: the link of series %s must name decisions %s as its basis',
-                             NEW.feed, bad.series_id, bad.missing);
+                             p_feed, bad.series_id, bad.missing);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: at every moment the database's belief changed, each link it then held to a
--- listing lies within the periods it then held for that listing. A listing corrected without
--- its links (or a link reaching past the listing) is refused. A period written after a link
--- that relied on it is named in the link's basis.
-CREATE OR REPLACE FUNCTION ref.check_listing_fit() RETURNS trigger
+-- At every moment the database's belief changed, each link it then held to the listing lies
+-- within the periods it then held for that listing: a listing corrected without its links (or a
+-- link reaching past the listing) is refused. A period written after a link that relied on it is
+-- named in the link's basis.
+CREATE OR REPLACE FUNCTION ref.check_listing(p_listing_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE t timestamptz; bad bigint; missing bigint[];
 BEGIN
-    IF NEW.listing_id IS NULL THEN RETURN NULL; END IF;
-    PERFORM ref.lock_for_check('ref.listing:' || NEW.listing_id);
     FOR t IN SELECT b FROM (
-                 SELECT lower(known) AS b FROM ref.series_link WHERE listing_id = NEW.listing_id
-                 UNION SELECT upper(known) FROM ref.series_link WHERE listing_id = NEW.listing_id
-                 UNION SELECT lower(known) FROM ref.listing_period WHERE listing_id = NEW.listing_id
-                 UNION SELECT upper(known) FROM ref.listing_period WHERE listing_id = NEW.listing_id) x
+                 SELECT lower(known) AS b FROM ref.series_link WHERE listing_id = p_listing_id
+                 UNION SELECT upper(known) FROM ref.series_link WHERE listing_id = p_listing_id
+                 UNION SELECT lower(known) FROM ref.listing_period WHERE listing_id = p_listing_id
+                 UNION SELECT upper(known) FROM ref.listing_period WHERE listing_id = p_listing_id) x
              WHERE b IS NOT NULL LOOP
         SELECT sl.series_id INTO bad FROM ref.series_link sl
-         WHERE sl.listing_id = NEW.listing_id AND sl.known @> t
+         WHERE sl.listing_id = p_listing_id AND sl.known @> t
            AND NOT coalesce((SELECT range_agg(p.valid) @> sl.valid FROM ref.listing_period p
-                              WHERE p.listing_id = NEW.listing_id AND p.known @> t), false)
+                              WHERE p.listing_id = p_listing_id AND p.known @> t), false)
          LIMIT 1;
         IF bad IS NOT NULL THEN
             RAISE EXCEPTION USING ERRCODE = 'RD006',
                 MESSAGE = format('as known at %s, series %s reaches outside the periods of listing %s',
-                                 t, bad, NEW.listing_id);
+                                 t, bad, p_listing_id);
         END IF;
     END LOOP;
-    IF TG_TABLE_NAME = 'listing_period' AND TG_OP = 'INSERT' THEN
-        SELECT sl.series_id, ref.link_basis_missing(sl) INTO bad, missing FROM ref.series_link sl
-         WHERE sl.listing_id = NEW.listing_id AND ref.link_basis_missing(sl) IS NOT NULL LIMIT 1;
-        IF missing IS NOT NULL THEN
-            RAISE EXCEPTION USING ERRCODE = 'RD008',
-                MESSAGE = format('listing %s: the link of series %s must name decisions %s as its basis',
-                                 NEW.listing_id, bad, missing);
-        END IF;
+    SELECT sl.series_id, ref.link_basis_missing(sl) INTO bad, missing FROM ref.series_link sl
+     WHERE sl.listing_id = p_listing_id AND ref.link_basis_missing(sl) IS NOT NULL LIMIT 1;
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD008',
+            MESSAGE = format('listing %s: the link of series %s must name decisions %s as its basis',
+                             p_listing_id, bad, missing);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: at every moment the database's belief changed, each link of a series keyed by an
--- ISIN went to an instrument the database then held to have that ISIN over the link's whole range.
--- Correcting an ISIN's assignment without re-deciding the links over it is refused. An
--- assignment written after a link that relied on it is named in the link's basis.
-CREATE OR REPLACE FUNCTION ref.check_isin_fit() RETURNS trigger
+-- At every moment the database's belief changed, each link of a series keyed by the ISIN went to
+-- an instrument the database then held to have that ISIN over the link's whole range: an ISIN's
+-- assignment corrected without re-deciding the links over it is refused. An assignment written
+-- after a link that relied on it is named in the link's basis.
+CREATE OR REPLACE FUNCTION ref.check_isin(p_isin text) RETURNS void
 LANGUAGE plpgsql AS $$
-DECLARE v text; t timestamptz; bad bigint; missing bigint[];
+DECLARE t timestamptz; bad bigint; missing bigint[];
 BEGIN
-    IF TG_TABLE_NAME = 'identifier' THEN
-        IF NEW.scheme <> 'isin' THEN RETURN NULL; END IF;
-        v := NEW.value;
-    ELSE
-        SELECT isin INTO v FROM ref.series WHERE series_id = NEW.series_id;
-        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', NEW.series_id)); END IF;
-    END IF;
-    PERFORM ref.lock_for_check('ref.isin:' || v);
     FOR t IN SELECT b FROM (
-                 SELECT lower(known) AS b FROM ref.identifier WHERE scheme = 'isin' AND value = v
-                 UNION SELECT upper(known) FROM ref.identifier WHERE scheme = 'isin' AND value = v
-                 UNION SELECT lower(sl.known) FROM ref.series_link sl JOIN ref.series s USING (series_id) WHERE s.isin = v
-                 UNION SELECT upper(sl.known) FROM ref.series_link sl JOIN ref.series s USING (series_id) WHERE s.isin = v) x
+                 SELECT lower(known) AS b FROM ref.identifier WHERE scheme = 'isin' AND value = p_isin
+                 UNION SELECT upper(known) FROM ref.identifier WHERE scheme = 'isin' AND value = p_isin
+                 UNION SELECT lower(sl.known) FROM ref.series_link sl JOIN ref.series s USING (series_id) WHERE s.isin = p_isin
+                 UNION SELECT upper(sl.known) FROM ref.series_link sl JOIN ref.series s USING (series_id) WHERE s.isin = p_isin) x
              WHERE b IS NOT NULL LOOP
         SELECT sl.series_id INTO bad FROM ref.series_link sl JOIN ref.series s USING (series_id)
-         WHERE s.isin = v AND sl.known @> t
+         WHERE s.isin = p_isin AND sl.known @> t
            AND NOT coalesce((SELECT range_agg(i.valid) @> sl.valid FROM ref.identifier i
-                              WHERE i.scheme = 'isin' AND i.value = v AND i.instrument_id = sl.instrument_id
+                              WHERE i.scheme = 'isin' AND i.value = p_isin AND i.instrument_id = sl.instrument_id
                                 AND i.known @> t), false)
          LIMIT 1;
         IF bad IS NOT NULL THEN
             RAISE EXCEPTION USING ERRCODE = 'RD006',
                 MESSAGE = format('as known at %s, series %s is linked to an instrument that does not hold ISIN %s over the link',
-                                 t, bad, v);
+                                 t, bad, p_isin);
         END IF;
     END LOOP;
-    -- The basis of the links that rely on these assignments, read under the lock: an assignment
-    -- a concurrent writer committed while this one waited is on record in it.
-    IF TG_OP = 'INSERT' THEN
-        SELECT sl.series_id, ref.link_basis_missing(sl) INTO bad, missing
-          FROM ref.series_link sl JOIN ref.series s USING (series_id)
-         WHERE s.isin = v AND sl.instrument_id = NEW.instrument_id AND ref.link_basis_missing(sl) IS NOT NULL LIMIT 1;
-        IF missing IS NOT NULL THEN
-            RAISE EXCEPTION USING ERRCODE = 'RD008',
-                MESSAGE = format('ISIN %s: the link of series %s must name decisions %s as its basis', v, bad, missing);
-        END IF;
+    SELECT sl.series_id, ref.link_basis_missing(sl) INTO bad, missing
+      FROM ref.series_link sl JOIN ref.series s USING (series_id)
+     WHERE s.isin = p_isin AND ref.link_basis_missing(sl) IS NOT NULL LIMIT 1;
+    IF missing IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD008',
+            MESSAGE = format('ISIN %s: the link of series %s must name decisions %s as its basis', p_isin, bad, missing);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: a feed convention comes from a rule or a person, never from a model, directly or
--- through its basis (a basis added later: ref.check_model_derived_facts), and cites a venue's or
--- a specification's record as evidence.
-CREATE OR REPLACE FUNCTION ref.check_convention() RETURNS trigger
+-- A feed convention comes from a rule or a person, never from a model, directly or through its
+-- basis (a basis added later: ref.check_model_derived_facts), and cites a venue's or a
+-- specification's record as evidence.
+CREATE OR REPLACE FUNCTION ref.check_convention_source(p_resolution_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM ref.resolution WHERE resolution_id = NEW.resolution_id) THEN
-        PERFORM ref.missing(format('decision %s', NEW.resolution_id));
+    IF NOT EXISTS (SELECT 1 FROM ref.resolution WHERE resolution_id = p_resolution_id) THEN
+        PERFORM ref.missing(format('decision %s', p_resolution_id));
     END IF;
-    IF ref.published_method(NEW.resolution_id) = 'model' THEN
+    IF ref.published_method(p_resolution_id) = 'model' THEN
         RAISE EXCEPTION USING ERRCODE = 'RD005',
-            MESSAGE = format('feed convention of decision %s derives from a model', NEW.resolution_id);
+            MESSAGE = format('feed convention of decision %s derives from a model', p_resolution_id);
     END IF;
     IF NOT EXISTS (SELECT 1 FROM ref.resolution_evidence e
                      JOIN ref.source_record sr USING (source_record_id) JOIN ref.source so USING (source)
-                    WHERE e.resolution_id = NEW.resolution_id AND so.kind IN ('venue', 'specification')) THEN
+                    WHERE e.resolution_id = p_resolution_id AND so.kind IN ('venue', 'specification')) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD005',
-            MESSAGE = format('feed convention of decision %s cites no venue or specification record', NEW.resolution_id);
+            MESSAGE = format('feed convention of decision %s cites no venue or specification record', p_resolution_id);
     END IF;
-    RETURN NULL;
 END
 $$;
 
--- At commit: terms sit only on an instrument of a class they apply to (ref.terms_class). The
--- class of an instrument never changes, and a terms_class row is never withdrawn (it is
--- append-only), so what this check read stays true and it needs no lock.
-CREATE OR REPLACE FUNCTION ref.check_terms_class() RETURNS trigger
+-- Terms sit only on an instrument of a class they apply to (ref.terms_class).
+CREATE OR REPLACE FUNCTION ref.check_terms(p_table text, p_instrument_id bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE cls text;
 BEGIN
-    SELECT class INTO cls FROM ref.instrument WHERE instrument_id = NEW.instrument_id;
-    IF NOT FOUND THEN PERFORM ref.missing(format('instrument %s', NEW.instrument_id)); END IF;
-    IF NOT EXISTS (SELECT 1 FROM ref.terms_class WHERE terms = TG_TABLE_NAME AND class = cls) THEN
+    SELECT class INTO cls FROM ref.instrument WHERE instrument_id = p_instrument_id;
+    IF NOT FOUND THEN PERFORM ref.missing(format('instrument %s', p_instrument_id)); END IF;
+    IF NOT EXISTS (SELECT 1 FROM ref.terms_class WHERE terms = p_table AND class = cls) THEN
         RAISE EXCEPTION USING ERRCODE = 'RD010',
-            MESSAGE = format('ref.%s does not apply to instrument %s of class %s', TG_TABLE_NAME, NEW.instrument_id, cls);
+            MESSAGE = format('ref.%s does not apply to instrument %s of class %s', p_table, p_instrument_id, cls);
     END IF;
+END
+$$;
+
+-- A model never replaces an instrument relationship that a rule or a person decided
+-- (ref.relationship_override_conflict), whichever of the two was written first; a rule or a
+-- person may correct it. Checked over all of one instrument's relationships of one kind.
+CREATE OR REPLACE FUNCTION ref.check_relationships(p_instrument_id bigint, p_kind text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE bad record;
+BEGIN
+    SELECT x.resolution_id INTO bad FROM ref.instrument_relationship x
+     WHERE x.instrument_id = p_instrument_id AND x.kind = p_kind
+       AND NOT EXISTS (SELECT 1 FROM ref.resolution r WHERE r.resolution_id = x.resolution_id)
+     LIMIT 1;
+    IF FOUND THEN PERFORM ref.missing(format('decision %s', bad.resolution_id)); END IF;
+    SELECT x.resolution_id AS mine, ref.relationship_override_conflict(x) AS other INTO bad
+      FROM ref.instrument_relationship x
+     WHERE x.instrument_id = p_instrument_id AND x.kind = p_kind AND ref.relationship_override_conflict(x) IS NOT NULL
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = 'RD005',
+            MESSAGE = format('instrument %s %s: decisions %s and %s: one derives from a model and would replace what the other, a rule''s or a person''s, decided',
+                             p_instrument_id, p_kind, bad.mine, bad.other);
+    END IF;
+END
+$$;
+
+-- The locks an entry of the queue is validated under: whatever a concurrent writer could be
+-- changing that its own check reads, so that a check run early by name is covered too. A
+-- concurrent writer's check over the same ISIN, listing, venue, feed convention or instrument
+-- relationship takes the same lock, so one waits for the other and then, in READ COMMITTED,
+-- reads what it committed. Reads only rows that never change (series,
+-- listings, venues, instruments, notation_class), so the locks are known before any is taken.
+CREATE OR REPLACE FUNCTION ref.check_lock_keys(e ref.pending_check) RETURNS SETOF text
+LANGUAGE plpgsql STABLE AS $$
+DECLARE cur ref.series_link; s ref.series; l ref.listing; v ref.venue; n record;
+BEGIN
+    CASE e.kind
+    WHEN 'isin' THEN RETURN NEXT 'ref.isin:' || (e.key->>'isin');
+    WHEN 'link_isin' THEN
+        SELECT * INTO s FROM ref.series WHERE series_id = (e.key->>'series_id')::bigint;
+        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', e.key->>'series_id')); END IF;
+        RETURN NEXT 'ref.isin:' || s.isin;
+    WHEN 'listing' THEN RETURN NEXT 'ref.listing:' || (e.key->>'listing_id');
+    WHEN 'venue' THEN RETURN NEXT 'ref.venue:' || (e.key->>'venue_id');
+    WHEN 'conventions' THEN
+        RETURN NEXT format('ref.feed_convention:%s:%s:%s', e.key->>'feed', e.key->>'field', e.key->>'reported');
+    WHEN 'relationships' THEN
+        RETURN NEXT format('ref.instrument_relationship:%s:%s', e.key->>'instrument_id', e.key->>'kind');
+    WHEN 'scope' THEN
+        SELECT l2.* INTO l FROM ref.identifier i JOIN ref.listing l2 ON l2.listing_id = i.listing_id
+         WHERE i.identifier_id = (e.key->>'identifier_id')::bigint;
+        IF NOT FOUND THEN
+            PERFORM ref.missing(format('listing %s', (SELECT listing_id FROM ref.identifier
+                                                       WHERE identifier_id = (e.key->>'identifier_id')::bigint)));
+        END IF;
+        RETURN NEXT 'ref.venue:' || l.venue_id;
+    WHEN 'link' THEN
+        -- Its ISIN's assignments and its listing's periods, which its basis relies on; the venue's
+        -- details, when the series names another MIC than the line's; the conventions it needs.
+        cur := ref.current_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
+        SELECT * INTO s FROM ref.series WHERE series_id = cur.series_id;
+        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', cur.series_id)); END IF;
+        RETURN NEXT 'ref.isin:' || s.isin;
+        IF cur.listing_id IS NOT NULL THEN
+            RETURN NEXT 'ref.listing:' || cur.listing_id;
+            SELECT * INTO l FROM ref.listing WHERE listing_id = cur.listing_id;
+            IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', cur.listing_id)); END IF;
+            SELECT * INTO v FROM ref.venue WHERE venue_id = l.venue_id;
+            IF NOT FOUND THEN PERFORM ref.missing(format('venue %s', l.venue_id)); END IF;
+            IF s.mic IS NOT NULL AND s.mic <> v.mic THEN RETURN NEXT 'ref.venue:' || l.venue_id; END IF;
+        END IF;
+        FOR n IN SELECT * FROM ref.link_conventions_needed(cur) LOOP
+            RETURN NEXT format('ref.feed_convention:%s:%s:%s', n.feed, n.field, n.reported);
+        END LOOP;
+    ELSE NULL;
+    END CASE;
+END
+$$;
+
+-- The entries of the given kinds that one row stands for in the queue: the row as written (r),
+-- by an INSERT or an UPDATE (p_op) on table p_table, with its `valid` and `known` where an entry
+-- needs them. The kinds, and what each validates:
+--   decision           a decision (ref.check_decision)
+--   parts              a decision's evidence, alternatives and basis (ref.check_decision_parts)
+--   fact               the row's times, as written (ref.check_fact)
+--   merge              a merge's decision (ref.check_merge)
+--   terms              terms against their instrument's class (ref.check_terms)
+--   relationships      an instrument's relationships of one kind (ref.check_relationships)
+--   isin, link_isin    the links over an ISIN; link_isin names it by a series (ref.check_isin)
+--   scope              a ticker's or trading-line id's operating MIC (ref.check_identifier_scope)
+--   link               a new series link (ref.check_link)
+--   listing            the links over a listing (ref.check_listing)
+--   venue              the tickers and links on a venue's lines (ref.check_venue)
+--   convention_source  a feed convention's decision (ref.check_convention_source)
+--   conventions        the links that need one feed's conventions (ref.check_conventions)
+CREATE OR REPLACE FUNCTION ref.row_entries(p_kinds text[], p_table text, p_op text, r jsonb,
+                                           p_valid daterange, p_known tstzrange)
+RETURNS TABLE (kind text, key jsonb, valid daterange, known tstzrange)
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE a text; ins boolean := p_op = 'INSERT';
+BEGIN
+    FOREACH a IN ARRAY p_kinds LOOP
+        kind := a; key := NULL; valid := 'empty'; known := 'empty';
+        CASE a
+        WHEN 'decision', 'parts' THEN key := jsonb_build_object('resolution_id', r->'resolution_id');
+        WHEN 'fact' THEN
+            key := jsonb_build_object('table', p_table, 'op', p_op, 'resolution_id', r->'resolution_id');
+            known := p_known;
+        WHEN 'merge' THEN
+            IF ins THEN key := jsonb_build_object('table', p_table, 'kind', r->'kind', 'resolution_id', r->'resolution_id'); END IF;
+        WHEN 'terms' THEN
+            IF ins THEN key := jsonb_build_object('table', p_table, 'instrument_id', r->'instrument_id'); END IF;
+        WHEN 'relationships' THEN
+            IF ins THEN key := jsonb_build_object('instrument_id', r->'instrument_id', 'kind', r->'kind'); END IF;
+        WHEN 'isin' THEN
+            IF r->>'scheme' = 'isin' THEN key := jsonb_build_object('isin', r->'value'); END IF;
+        WHEN 'scope' THEN
+            IF ins AND r->>'scheme' IN ('ticker', 'venue_line') THEN
+                key := jsonb_build_object('identifier_id', r->'identifier_id');
+            END IF;
+        WHEN 'link' THEN    -- told apart by its series, range and start of belief (ref.current_link)
+            IF ins THEN key := jsonb_build_object('series_id', r->'series_id'); valid := p_valid; known := p_known; END IF;
+        WHEN 'link_isin' THEN key := jsonb_build_object('series_id', r->'series_id');
+        WHEN 'listing' THEN
+            IF r->>'listing_id' IS NOT NULL THEN key := jsonb_build_object('listing_id', r->'listing_id'); END IF;
+        WHEN 'venue' THEN key := jsonb_build_object('venue_id', r->'venue_id');
+        WHEN 'convention_source' THEN
+            IF ins THEN key := jsonb_build_object('resolution_id', r->'resolution_id'); END IF;
+        WHEN 'conventions' THEN
+            key := jsonb_build_object('feed', r->'feed', 'field', r->'field', 'reported', r->'reported');
+        END CASE;
+        IF key IS NOT NULL THEN RETURN NEXT; END IF;
+    END LOOP;
+END
+$$;
+
+-- Adds a row's entries to the queue, at the end of each statement. Its arguments, set in the
+-- wiring below, are the kinds the table's rows stand for. Runs as this schema's owner, the only
+-- role that may write the queue.
+CREATE OR REPLACE FUNCTION ref.queue_check() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v daterange; k tstzrange; row_no bigint := nextval('ref.pending_check_row');
+BEGIN
+    -- Read as typed values, never through text; only a table that has the column is asked.
+    IF 'link' = ANY (TG_ARGV) THEN v := NEW.valid; END IF;
+    IF 'fact' = ANY (TG_ARGV) THEN k := NEW.known; END IF;
+    INSERT INTO ref.pending_check (xact, row_seq, kind, key, valid, known)
+    SELECT pg_current_xact_id(), row_no, e.kind, e.key, e.valid, e.known
+      FROM ref.row_entries(TG_ARGV, TG_TABLE_NAME, TG_OP, to_jsonb(NEW), v, k) e
+    ON CONFLICT DO NOTHING;
     RETURN NULL;
 END
 $$;
 
--- At commit: a model never replaces an instrument relationship that a rule or a person decided
--- (ref.relationship_override_conflict), whichever of the two is written first; a rule or a
--- person may correct it. The lock makes a concurrent writer's relationship visible to this check
--- before it reads.
-CREATE OR REPLACE FUNCTION ref.check_relationship_override() RETURNS trigger
-LANGUAGE plpgsql AS $$
-DECLARE other bigint;
+-- The locks an entry of the queue is validated under: whatever a concurrent writer could be
+-- changing that its own check reads, so that a check run early by name is covered too. A
+-- concurrent writer's check over the same ISIN, listing, venue, feed convention or instrument
+-- relationship takes the same lock, so one waits for the other and then, in READ COMMITTED,
+-- reads what it committed. Reads only rows that never change (series,
+-- listings, venues, instruments, notation_class), so the locks are known before any is taken.
+CREATE OR REPLACE FUNCTION ref.check_lock_keys(e ref.pending_check) RETURNS SETOF text
+LANGUAGE plpgsql STABLE AS $$
+DECLARE cur ref.series_link; s ref.series; l ref.listing; v ref.venue; n record;
 BEGIN
-    PERFORM ref.lock_for_check('ref.instrument_relationship:' || NEW.instrument_id || ':' || NEW.kind);
-    IF NOT EXISTS (SELECT 1 FROM ref.resolution WHERE resolution_id = NEW.resolution_id) THEN
-        PERFORM ref.missing(format('decision %s', NEW.resolution_id));
+    CASE e.kind
+    WHEN 'isin' THEN RETURN NEXT 'ref.isin:' || (e.key->>'isin');
+    WHEN 'link_isin' THEN
+        SELECT * INTO s FROM ref.series WHERE series_id = (e.key->>'series_id')::bigint;
+        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', e.key->>'series_id')); END IF;
+        RETURN NEXT 'ref.isin:' || s.isin;
+    WHEN 'listing' THEN RETURN NEXT 'ref.listing:' || (e.key->>'listing_id');
+    WHEN 'venue' THEN RETURN NEXT 'ref.venue:' || (e.key->>'venue_id');
+    WHEN 'conventions' THEN
+        RETURN NEXT format('ref.feed_convention:%s:%s:%s', e.key->>'feed', e.key->>'field', e.key->>'reported');
+    WHEN 'relationships' THEN
+        RETURN NEXT format('ref.instrument_relationship:%s:%s', e.key->>'instrument_id', e.key->>'kind');
+    WHEN 'scope' THEN
+        SELECT l2.* INTO l FROM ref.identifier i JOIN ref.listing l2 ON l2.listing_id = i.listing_id
+         WHERE i.identifier_id = (e.key->>'identifier_id')::bigint;
+        IF NOT FOUND THEN
+            PERFORM ref.missing(format('listing %s', (SELECT listing_id FROM ref.identifier
+                                                       WHERE identifier_id = (e.key->>'identifier_id')::bigint)));
+        END IF;
+        RETURN NEXT 'ref.venue:' || l.venue_id;
+    WHEN 'link' THEN
+        -- Its ISIN's assignments and its listing's periods, which its basis relies on; the venue's
+        -- details, when the series names another MIC than the line's; the conventions it needs.
+        cur := ref.current_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
+        SELECT * INTO s FROM ref.series WHERE series_id = cur.series_id;
+        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', cur.series_id)); END IF;
+        RETURN NEXT 'ref.isin:' || s.isin;
+        IF cur.listing_id IS NOT NULL THEN
+            RETURN NEXT 'ref.listing:' || cur.listing_id;
+            SELECT * INTO l FROM ref.listing WHERE listing_id = cur.listing_id;
+            IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', cur.listing_id)); END IF;
+            SELECT * INTO v FROM ref.venue WHERE venue_id = l.venue_id;
+            IF NOT FOUND THEN PERFORM ref.missing(format('venue %s', l.venue_id)); END IF;
+            IF s.mic IS NOT NULL AND s.mic <> v.mic THEN RETURN NEXT 'ref.venue:' || l.venue_id; END IF;
+        END IF;
+        FOR n IN SELECT * FROM ref.link_conventions_needed(cur) LOOP
+            RETURN NEXT format('ref.feed_convention:%s:%s:%s', n.feed, n.field, n.reported);
+        END LOOP;
+    ELSE NULL;
+    END CASE;
+END
+$$;
+
+-- The commit check. One function, wired as the deferred constraint triggers g90_<check> (below),
+-- each of which validates the kinds of entries its arguments name. It fires once for each row
+-- written, at commit, and
+--   1. finds the entries of those kinds that its row stands for (ref.row_entries) still in the
+--      queue; none, when another row's firing has validated them already;
+--   2. when one of them is not locked yet, locks what the entries not locked yet of its row, and
+--      of every row written after it, are validated under (ref.check_lock_keys), each key once,
+--      in ascending order of its 64-bit lock id. At commit the first firing finds every entry and
+--      takes every lock, so two writers checking at commit take their locks in the same order and
+--      never deadlock on them;
+--   3. takes its entries from the queue (a failure puts them back: the error undoes the statement,
+--      or the transaction) and validates each, in the order written, on the rows as they now
+--      stand.
+-- Run early (SET CONSTRAINTS ALL IMMEDIATE, or one check by name), it locks and validates what is
+-- queued so far, and a row written later queues again what it touches. Runs as this schema's
+-- owner, the only role that may write the queue, with a fixed search_path.
+CREATE OR REPLACE FUNCTION ref.run_checks() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE me xid8 := pg_current_xact_id(); v daterange; k tstzrange; x record;
+        e ref.pending_check; taken ref.pending_check[] := '{}'; low bigint; lock_id bigint; v_isin text;
+BEGIN
+    IF 'link' = ANY (TG_ARGV) THEN v := NEW.valid; END IF;
+    IF 'fact' = ANY (TG_ARGV) OR 'link' = ANY (TG_ARGV) THEN k := NEW.known; END IF;
+    -- One delete by the whole key per entry: the queue's index holds every entry the transaction
+    -- wrote, validated ones included until it ends, so nothing here may scan it.
+    FOR x IN SELECT * FROM ref.row_entries(TG_ARGV, TG_TABLE_NAME, TG_OP, to_jsonb(NEW), v, k) LOOP
+        DELETE FROM ref.pending_check q
+         WHERE q.xact = me AND q.kind = x.kind AND q.key = x.key AND q.valid = x.valid AND q.known = x.known
+        RETURNING q.* INTO e;
+        IF FOUND THEN
+            taken := taken || e;
+            IF NOT e.locked THEN low := least(low, e.row_seq); END IF;
+        END IF;
+    END LOOP;
+    IF taken = '{}' THEN RETURN NULL; END IF;
+    PERFORM ref.require_read_committed();
+    -- A lock phase locks the entries of every row from the lowest of its own on, and rows fire in
+    -- the order they were written, so when an entry of this row is not locked, none of a row
+    -- written before is either, unless only some checks were run early by name. The scan starts
+    -- there: below lie the entries earlier phases locked, which the index keeps until the
+    -- transaction ends.
+    IF low IS NOT NULL THEN
+        FOR lock_id IN
+            WITH fresh AS (UPDATE ref.pending_check SET locked = true
+                            WHERE xact = me AND NOT locked AND row_seq >= low RETURNING *),
+                 todo AS (SELECT ROW(f.seq, f.xact, f.row_seq, f.kind, f.key, f.valid, f.known, f.locked)::ref.pending_check AS t
+                            FROM fresh f
+                          UNION ALL
+                          SELECT t FROM unnest(taken) t WHERE NOT t.locked)
+            SELECT DISTINCT hashtextextended(lk, 0) FROM todo, LATERAL ref.check_lock_keys(todo.t) lk
+             ORDER BY 1 LOOP
+            PERFORM pg_advisory_xact_lock(lock_id);
+        END LOOP;
     END IF;
-    other := ref.relationship_override_conflict(NEW);
-    IF other IS NOT NULL THEN
-        RAISE EXCEPTION USING ERRCODE = 'RD005',
-            MESSAGE = format('instrument %s %s: decisions %s and %s: one derives from a model and would replace what the other, a rule''s or a person''s, decided',
-                             NEW.instrument_id, NEW.kind, NEW.resolution_id, other);
-    END IF;
+    FOR e IN SELECT * FROM unnest(taken) ORDER BY seq LOOP
+        CASE e.kind
+        WHEN 'decision' THEN PERFORM ref.check_decision((e.key->>'resolution_id')::bigint);
+        WHEN 'parts' THEN PERFORM ref.check_decision_parts((e.key->>'resolution_id')::bigint);
+        WHEN 'fact' THEN PERFORM ref.check_fact(e.key->>'table', e.key->>'op', (e.key->>'resolution_id')::bigint, e.known);
+        WHEN 'merge' THEN PERFORM ref.check_merge(e.key->>'table', e.key->>'kind', (e.key->>'resolution_id')::bigint);
+        WHEN 'terms' THEN PERFORM ref.check_terms(e.key->>'table', (e.key->>'instrument_id')::bigint);
+        WHEN 'convention_source' THEN PERFORM ref.check_convention_source((e.key->>'resolution_id')::bigint);
+        WHEN 'relationships' THEN PERFORM ref.check_relationships((e.key->>'instrument_id')::bigint, e.key->>'kind');
+        WHEN 'isin' THEN PERFORM ref.check_isin(e.key->>'isin');
+        WHEN 'link_isin' THEN
+            SELECT s.isin INTO v_isin FROM ref.series s WHERE s.series_id = (e.key->>'series_id')::bigint;
+            IF NOT FOUND THEN PERFORM ref.missing(format('series %s', e.key->>'series_id')); END IF;
+            PERFORM ref.check_isin(v_isin);
+        WHEN 'listing' THEN PERFORM ref.check_listing((e.key->>'listing_id')::bigint);
+        WHEN 'link' THEN PERFORM ref.check_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
+        WHEN 'scope' THEN PERFORM ref.check_identifier_scope((e.key->>'identifier_id')::bigint);
+        WHEN 'venue' THEN PERFORM ref.check_venue((e.key->>'venue_id')::bigint);
+        WHEN 'conventions' THEN PERFORM ref.check_conventions(e.key->>'feed', e.key->>'field', e.key->>'reported');
+        END CASE;
+    END LOOP;
     RETURN NULL;
 END
 $$;
@@ -1489,10 +1710,18 @@ $$;
 REVOKE ALL ON ALL TABLES IN SCHEMA ref FROM ref_writer;
 REVOKE ALL ON SCHEMA ref FROM ref_writer;
 
--- Wiring. BEFORE triggers fire in name order; constraint triggers are deferred to commit.
+-- Wiring. BEFORE triggers fire in name order. On each table whose rows the commit check
+-- validates, g80_queue adds them to the queue at the end of each statement, and each g90_<check>
+-- is a deferred constraint trigger running ref.run_checks for the kinds of entries it names.
 DO $$
-DECLARE t text;
+DECLARE t text; w text[]; tg record;
 BEGIN
+    -- Every g90 trigger is created again below; this also replaces the per-row checks of earlier
+    -- versions of this file when it upgrades a schema.
+    FOR tg IN SELECT c.relname, g.tgname FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid
+               WHERE c.relnamespace = 'ref'::regnamespace AND g.tgname LIKE 'g90\_%' LOOP
+        EXECUTE format('DROP TRIGGER %I ON ref.%I', tg.tgname, tg.relname);
+    END LOOP;
     -- Append-only history and anchors.
     FOREACH t IN ARRAY ARRAY['source_record', 'resolution', 'resolution_evidence', 'resolution_alternative',
                              'resolution_basis', 'backfill', 'legal_entity', 'instrument', 'venue', 'listing',
@@ -1515,30 +1744,72 @@ BEGIN
                         FOR EACH ROW EXECUTE FUNCTION ref.forbid_change()', t);
         EXECUTE format('CREATE OR REPLACE TRIGGER g00_no_truncate BEFORE TRUNCATE ON ref.%I
                         FOR EACH STATEMENT EXECUTE FUNCTION ref.forbid_change()', t);
-        EXECUTE format('DROP TRIGGER IF EXISTS g90_fact_time ON ref.%I', t);
-        EXECUTE format('CREATE CONSTRAINT TRIGGER g90_fact_time AFTER INSERT OR UPDATE ON ref.%I
-                        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ref.check_fact_time()', t);
     END LOOP;
-    -- The other checks, each deferred.
-    FOREACH t IN ARRAY ARRAY[
-            'resolution:INSERT:check_resolution', 'resolution_evidence:INSERT:check_decision_part',
-            'resolution_alternative:INSERT:check_decision_part', 'resolution_basis:INSERT:check_decision_part',
-            'instrument_succession:INSERT:check_merge',
-            'entity_relationship:INSERT:check_merge', 'identifier:INSERT:check_identifier_scope',
-            'series_link:INSERT:check_series_link', 'series_link:INSERT OR UPDATE:check_listing_fit',
-            'listing_period:INSERT OR UPDATE:check_listing_fit', 'identifier:INSERT OR UPDATE:check_isin_fit',
-            'series_link:INSERT OR UPDATE:check_isin_fit', 'feed_convention:INSERT:check_convention',
-            'venue_detail:INSERT OR UPDATE:check_venue_fit', 'feed_convention:INSERT OR UPDATE:check_convention_fit',
-            'debt_terms:INSERT:check_terms_class', 'option_terms:INSERT:check_terms_class',
-            'futures_product_terms:INSERT:check_terms_class', 'futures_contract_terms:INSERT:check_terms_class',
-            'instrument_relationship:INSERT:check_relationship_override'] LOOP
-        EXECUTE format('DROP TRIGGER IF EXISTS %I ON ref.%I', 'g90_' || split_part(t, ':', 3), split_part(t, ':', 1));
+    -- The kinds of entries each table's rows stand for in the queue (ref.row_entries).
+    FOREACH w SLICE 1 IN ARRAY ARRAY[
+            ['resolution', 'decision'], ['resolution_evidence', 'parts'], ['resolution_alternative', 'parts'],
+            ['resolution_basis', 'parts'],
+            ['entity_detail', 'fact'], ['entity_relationship', 'fact merge'], ['instrument_detail', 'fact'],
+            ['instrument_party', 'fact'], ['instrument_succession', 'fact merge'],
+            ['instrument_relationship', 'fact relationships'],
+            ['debt_terms', 'fact terms'], ['option_terms', 'fact terms'], ['futures_product_terms', 'fact terms'],
+            ['futures_contract_terms', 'fact terms'],
+            ['venue_detail', 'fact venue'], ['listing_period', 'fact listing'], ['identifier', 'fact isin scope'],
+            ['series_link', 'fact link link_isin listing'], ['feed_convention', 'fact convention_source conventions']] LOOP
+        EXECUTE format('CREATE OR REPLACE TRIGGER g80_queue AFTER INSERT OR UPDATE ON ref.%I
+                        FOR EACH ROW EXECUTE FUNCTION ref.queue_check(%s)', w[1],
+                       (SELECT string_agg(quote_literal(a), ', ') FROM unnest(string_to_array(w[2], ' ')) a));
+    END LOOP;
+    -- The checks: table, check, the writes it follows, the kinds of entries it validates. A
+    -- table's entries of a kind are validated by a check of that kind on the same table, so each
+    -- has an event left to fire it.
+    FOREACH w SLICE 1 IN ARRAY ARRAY[
+            ['resolution', 'check_resolution', 'INSERT', 'decision'],
+            ['resolution_evidence', 'check_decision_part', 'INSERT', 'parts'],
+            ['resolution_alternative', 'check_decision_part', 'INSERT', 'parts'],
+            ['resolution_basis', 'check_decision_part', 'INSERT', 'parts'],
+            ['entity_detail', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['entity_relationship', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['instrument_detail', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['instrument_party', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['instrument_succession', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['instrument_relationship', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['debt_terms', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['option_terms', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['futures_product_terms', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['futures_contract_terms', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['venue_detail', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['listing_period', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['identifier', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['series_link', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['feed_convention', 'fact_time', 'INSERT OR UPDATE', 'fact'],
+            ['instrument_succession', 'check_merge', 'INSERT', 'merge'],
+            ['entity_relationship', 'check_merge', 'INSERT', 'merge'],
+            ['identifier', 'check_identifier_scope', 'INSERT', 'scope'],
+            ['identifier', 'check_isin_fit', 'INSERT OR UPDATE', 'isin'],
+            ['series_link', 'check_isin_fit', 'INSERT OR UPDATE', 'link_isin'],
+            ['series_link', 'check_series_link', 'INSERT', 'link'],
+            ['series_link', 'check_listing_fit', 'INSERT OR UPDATE', 'listing'],
+            ['listing_period', 'check_listing_fit', 'INSERT OR UPDATE', 'listing'],
+            ['feed_convention', 'check_convention', 'INSERT', 'convention_source'],
+            ['feed_convention', 'check_convention_fit', 'INSERT OR UPDATE', 'conventions'],
+            ['venue_detail', 'check_venue_fit', 'INSERT OR UPDATE', 'venue'],
+            ['debt_terms', 'check_terms_class', 'INSERT', 'terms'],
+            ['option_terms', 'check_terms_class', 'INSERT', 'terms'],
+            ['futures_product_terms', 'check_terms_class', 'INSERT', 'terms'],
+            ['futures_contract_terms', 'check_terms_class', 'INSERT', 'terms'],
+            ['instrument_relationship', 'check_relationship_override', 'INSERT', 'relationships']] LOOP
         EXECUTE format('CREATE CONSTRAINT TRIGGER %I AFTER %s ON ref.%I DEFERRABLE INITIALLY DEFERRED
-                        FOR EACH ROW EXECUTE FUNCTION ref.%I()', 'g90_' || split_part(t, ':', 3),
-                       split_part(t, ':', 2), split_part(t, ':', 1), split_part(t, ':', 3));
+                        FOR EACH ROW EXECUTE FUNCTION ref.run_checks(%L)', 'g90_' || w[2], w[3], w[1], w[4]);
     END LOOP;
 END
 $$;
+-- The functions of the per-row checks of earlier versions, now unused.
+DROP FUNCTION IF EXISTS ref.check_resolution(), ref.check_decision_part(), ref.check_fact_time(), ref.check_merge(),
+    ref.check_identifier_scope(), ref.check_series_link(), ref.check_venue_fit(), ref.check_convention_fit(),
+    ref.check_listing_fit(), ref.check_isin_fit(), ref.check_convention(), ref.check_terms_class(),
+    ref.check_relationship_override(), ref.lock_for_check(text), ref.venue_lock_key(bigint),
+    ref.convention_lock_key(text, text, text), ref.current_link(ref.series_link);
 
 CREATE OR REPLACE TRIGGER g10_stamp BEFORE INSERT ON ref.resolution
     FOR EACH ROW EXECUTE FUNCTION ref.resolution_stamp();
@@ -1579,6 +1850,7 @@ BEGIN
     END IF;
     GRANT USAGE ON SCHEMA ref TO ref_writer;
     GRANT SELECT ON ALL TABLES IN SCHEMA ref TO ref_writer;
+    REVOKE SELECT ON ref.pending_check FROM ref_writer;   -- the commit check's own
     GRANT INSERT ON ref.source, ref.source_record, ref.resolution, ref.resolution_evidence, ref.resolution_alternative,
                     ref.resolution_basis, ref.backfill, ref.legal_entity, ref.instrument, ref.venue, ref.listing,
                     ref.series TO ref_writer;

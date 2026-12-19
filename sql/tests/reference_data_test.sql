@@ -1497,6 +1497,15 @@ BEGIN
     ASSERT pg_temp.fails_with($q$INSERT INTO ref.notation_class (notation, class) VALUES ('PERC', 'share_class')$q$, '42501');
     ASSERT pg_temp.fails_with($q$UPDATE ref.resolution SET reason = 'x' WHERE resolution_id = 76$q$, '42501');
 END $$;
+DO $$
+BEGIN
+    -- The commit check's queue is the check's own: a writer can neither read it nor take out
+    -- what its rows put in, which would skip their checks.
+    ASSERT pg_temp.fails_with('SELECT count(*) FROM ref.pending_check', '42501');
+    ASSERT pg_temp.fails_with('DELETE FROM ref.pending_check', '42501');
+    ASSERT pg_temp.fails_with('UPDATE ref.pending_check SET locked = true', '42501');
+    ASSERT pg_temp.fails_with($q$INSERT INTO ref.pending_check (xact, kind, key) VALUES (pg_current_xact_id(), 'decision', '{}')$q$, '42501');
+END $$;
 RESET ROLE;
 
 ROLLBACK;

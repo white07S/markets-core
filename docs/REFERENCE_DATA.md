@@ -578,19 +578,25 @@ The rules every resolver follows. The database enforces each one marked *(enforc
 error codes are listed at the top of `sql/reference_data.sql`. Two triggers run before an
 insert, and only set values: a decision's or a backfill's `recorded_at` (the clock time it was
 written), `recorded_xact` and `xact_started_at`, a decision's `decided_at` when it is left out,
-and a fact's `known` when it is left out. Every check is a constraint trigger,
-`DEFERRABLE INITIALLY DEFERRED`, and so is every foreign key and "one at a time" constraint: it
-runs at commit, or at the end of each statement under `SET CONSTRAINTS ALL IMMEDIATE`, on the
-rows as they then stand. A forward reference, a cycle in `supersedes`, or a decision written in
-the same statement as the rows that cite it, or after them, is judged on the final state, not on
-what a row could see when it was inserted. A check holds whenever it runs: one forced to run on
-its own (`SET CONSTRAINTS <name> IMMEDIATE`) before a row it reads exists (a series, a listing
-or its venue, an instrument, a decision) fails (SQLSTATE 23503); it takes the locks of what a
-concurrent writer could be changing (the series link's check those of its ISIN and its listing)
-before it reads; and every row that could still change a passed check's answer re-runs it from
-its own side: a basis that makes a decision derive from a model re-checks what that decision wrote, an
-ISIN assignment, a listing period or a convention re-checks the links that rely on it, and a
-relationship re-checks the others of its instrument.
+and a fact's `known` when it is left out. Everything else is one check, run at commit (or at
+the end of each statement under `SET CONSTRAINTS ALL IMMEDIATE`) on the rows as they then stand;
+foreign keys and "one at a time" constraints are `DEFERRABLE INITIALLY DEFERRED` too. As a
+transaction writes, each row adds to the transaction's queue (`ref.pending_check`, which only the
+check reads and writes) what it may have changed: the decision, the fact as written, the ISIN,
+listing, venue or feed convention whose links it bears on, the series link itself
+(`ref.row_entries`). The check locks what the queued entries are validated under, in one order
+("Concurrent writers", below), then validates each entry once, however many rows queued it. A
+forward reference, a cycle in `supersedes`, or a decision written in the same statement as the
+rows that cite it, or after them, is therefore judged on the final state, not on what a row could
+see when it was inserted. A row written after the check ran queues again what it touches, so
+every row that could change a passed check's answer has it checked again: a basis that makes a
+decision derive from a model re-checks what that decision wrote, an ISIN assignment, a listing
+period or a convention re-checks the links that rely on it, and a relationship re-checks the
+others of its instrument. The check is wired as one deferred constraint trigger per kind of entry
+(`g90_check_series_link` validates new series links, `g90_check_isin_fit` the links over an ISIN,
+`g90_fact_time` the times of facts, and so on), so `SET CONSTRAINTS <name> IMMEDIATE` runs one
+kind early; run before a row it reads exists (a series, a listing or its venue, an instrument, a
+decision), it fails (SQLSTATE 23503) rather than pass on nothing.
 
 1. **History is append-only** *(enforced)*. A decision, its evidence, its alternatives, its raw
    model output and the source records it cites are never updated or deleted, and nothing is
@@ -665,20 +671,35 @@ switch to with `SET ROLE` and back), or owns the schema, a table or a function i
 (`ref.writer_role_unsafe`). The login roles of loaders should, likewise, belong to nothing else. The owner applies the schema and extends
 the vocabularies; nothing else needs it.
 
-**Concurrent writers.** The checks over one listing's links and periods, and over one ISIN's
-assignments and links, take a transaction-scoped advisory lock on that listing or ISIN before
-they read, and so does the check over one instrument's relationships of one kind. The checks
-over one venue's details and the tickers, trading-line ids and series links on its lines lock
-that venue, and those over one feed's conventions for one reported value and the links that
-apply them lock that convention. The terms
-check (RD010) reads an instrument's class, which never changes, and a `terms_class` row, which
-is never withdrawn, so it needs no lock. A second writer's check waits until the first transaction ends, then reads what it
-committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a new
-link to it cannot both pass against each other's old state. REPEATABLE READ and SERIALIZABLE are
-refused, because after the wait they would still read the snapshot from before it; serializable
-conflict detection would not make up for that, since it covers only writers that are all
-serializable. The Python suite tests this with two connections,
-for a listing correction and for a venue correction.
+**Concurrent writers.** What a concurrent writer may be changing is validated under a
+transaction-scoped advisory lock: one listing's links and periods under that listing's, one ISIN's
+assignments and links under the ISIN's, one venue's details and the tickers, trading-line ids and
+series links on its lines under the venue's, one feed's conventions for one reported value and
+the links that apply them under that convention's, one instrument's relationships of one kind
+under theirs. A new series link takes its ISIN's and its listing's locks, which its basis relies
+on, and its venue's and its conventions' where it depends on them. The terms check (RD010) reads
+an instrument's class, which never changes, and a `terms_class` row, which is never withdrawn, so
+it needs no lock. A second writer's check waits until the first transaction ends, then reads what
+it committed (READ COMMITTED takes a new snapshot per statement), so a listing correction and a
+new link to it cannot both pass against each other's old state. REPEATABLE READ and SERIALIZABLE
+are refused, because after the wait they would still read the snapshot from before it;
+serializable conflict detection would not make up for that, since it covers only writers that are
+all serializable.
+
+**One lock order.** The check takes its locks before it reads, and at commit takes them all at
+once: the first time it runs, it works out the lock key of every entry the transaction queued
+(from rows that never change: series, listings, venues, instruments) and locks each once, in
+ascending order of its 64-bit lock id (`hashtextextended` of the key, `ref.check_lock_keys`). Two
+writers checking at commit take their locks in the same order, so one waits for the other and
+neither deadlocks. When each check locked as it met its row, two transactions that linked series
+to two listings in opposite orders could each hold one lock and wait for the other, and one was
+refused. A writer that runs the check early (per statement, or one kind by name) locks, at each
+run, what has been queued since the last, in the same order; across runs its locks follow its
+statements, as row locks do. The Python suite tests this with two connections, for a listing
+correction, a venue correction and an ISIN assignment, and with three for the lock order. The
+queue costs a little on every row: a bulk load checked at commit takes about a fifth longer than
+with the per-row checks this design replaced, and one checked per statement about two thirds
+longer, so load in large transactions and check at commit.
 
 To see why two records are joined: take the fact row's `resolution_id` and call
 `ref.why(resolution_id)`. Follow `supersedes` back for the history.
@@ -983,7 +1004,8 @@ changes the vocabularies, so the schema's owner runs it, not `ref_writer`:
    table. Otherwise a new `<family>_terms` table keyed by `instrument_id`, ending with the five
    columns every fact table has (`valid`, `known`, `resolution_id`, `outcome` and the foreign key
    to the decision) and the "one at a time" constraint, listed in the guard wiring of
-   `sql/reference_data.sql` (the fact triggers and `check_terms_class`) and in `terms_class`.
+   `sql/reference_data.sql` (among the facts, with `fact terms` in the queue's kinds, and under
+   `fact_time` and `check_terms_class` in the checks) and in `terms_class`.
    Applying that file then makes its foreign keys and constraint deferred and grants the writer
    role what it has on every fact table.
 4. **Its roles:** rows in `party_role` for roles not there yet.
