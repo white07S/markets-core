@@ -19,6 +19,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::Scratch;
 use market_core::{
@@ -28,6 +29,7 @@ use market_core::{
     Sha256, SourceRow, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
 use market_core::{MissingPrice, MissingPriceReason};
+use market_ingest::{Feed, Kind, parse};
 use market_store::ledger::{self, Commit, Content, File, Opened, Row};
 use market_store::projector::{self, ProjectError, Step};
 use postgres::Client;
@@ -50,12 +52,17 @@ fn version(client: &mut Client, name: &str) -> Result<FileVersion> {
 
 /// As [`version`], for the version `salt` of a logical file: other bytes, another digest.
 fn version_of(client: &mut Client, name: &str, salt: u8) -> Result<FileVersion> {
+    version_in(client, &feed(), name, salt)
+}
+
+/// As [`version_of`], in `feed`.
+fn version_in(client: &mut Client, feed: &FeedId, name: &str, salt: u8) -> Result<FileVersion> {
     let mut digest = [salt; 32];
     for (index, byte) in name.bytes().enumerate() {
         digest[index % 32] ^= byte;
     }
     let key = FileVersionKey {
-        feed: feed(),
+        feed: feed.clone(),
         name: FileName::parse(name)?,
         sha256: Sha256::from_bytes(digest),
     };
@@ -330,8 +337,28 @@ fn snapshot(client: &mut Client) -> Result<Vec<String>> {
         .collect()
 }
 
+/// One scratch database, and so one set of the cluster-wide roles, at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Truncates every projected table, projects again from empty and compares.
+fn replay_matches(admin: &mut Client, writer: &mut Client, head: i64) -> Result {
+    let projected = snapshot(admin)?;
+    admin.batch_execute(&format!(
+        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
+        TABLES.join(", ")
+    ))?;
+    assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(head)?));
+    assert_eq!(snapshot(admin)?, projected);
+    Ok(())
+}
+
 #[test]
 fn projector() -> Result {
+    let _serial = serial();
     let Some(scratch) = Scratch::create(DATABASE)? else {
         return Ok(());
     };
@@ -407,75 +434,200 @@ fn projector() -> Result {
     assert_eq!(snapshot(&mut admin)?, projected);
 
     unpriced_latest_trades(&mut admin, &mut writer)?;
-    reviewed_replacement(&mut admin, &mut writer)?;
-
-    // And again, with the replacement among what is replayed.
-    let projected = snapshot(&mut admin)?;
-    admin.batch_execute(&format!(
-        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
-        TABLES.join(", ")
-    ))?;
-    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(9)?));
-    assert_eq!(snapshot(&mut admin)?, projected);
     Ok(())
 }
 
-/// One report and one quote at 10:05 in a version of `trades-3`.
-fn replaced_file(writer: &mut Client, salt: u8) -> Result<FileVersion> {
+/// One report of `quantity` and one quote with a bid of `bid` at 10:05, in a version of
+/// `trades-3`.
+fn replaced_file(writer: &mut Client, salt: u8, quantity: &'static str, bid: &str) -> Result<FileVersion> {
     let version = version_of(writer, "trades-3", salt)?;
     let events = [
         trade(
             version.id,
-            &report(1, None, Lifecycle::New, (300, 300), "12", "100"),
+            &report(1, None, Lifecycle::New, (300, 300), "12", quantity),
         ),
-        quote(version.id, 2, 300, "11", Some("11.5")),
+        quote(version.id, 2, 300, bid, Some("11.5")),
     ];
     commit(writer, &version, &events)?;
     Ok(version)
 }
 
-/// Two versions of one logical file count twice until a review names the second the replacement
-/// of the first; from the batch after the review, the first counts nowhere.
-fn reviewed_replacement(admin: &mut Client, writer: &mut Client) -> Result {
-    let minute = "market.floor_micros(1767607500000000000)";
-    let first = replaced_file(writer, 1)?;
-    let second = replaced_file(writer, 2)?;
-    assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(8)?));
-    let counted = |admin: &mut Client, reports: i64, quantity: i64, quotes: i64| {
-        check(
-            admin,
-            &format!(
-                "SELECT (SELECT sum(reports) = {reports} AND sum(quantity) = {quantity}
-                           FROM serving_v2.trade_minute WHERE minute = {minute})
-                    AND (SELECT sum(updates) = {quotes} FROM serving_v2.quote_minute WHERE minute = {minute})
-                    AND (SELECT reports = {reports} AND quotes = {quotes}
-                           FROM serving_v2.feed_minute WHERE minute = {minute})"
-            ),
-        )
-    };
-    counted(admin, 2, 200, 2)?;
+const MINUTE_10_05: &str = "market.floor_micros(1767607500000000000)";
+
+/// What 10:05 shows: reports and quantity in trade bars, quote updates, the feed minute's counts,
+/// and the latest quote's bid.
+fn counted(admin: &mut Client, quantity: i64, bid: &str) -> Result {
+    let minute = MINUTE_10_05;
+    check(
+        admin,
+        &format!(
+            "SELECT (SELECT sum(reports) = 1 AND sum(quantity) = {quantity}
+                       FROM serving_v2.trade_minute WHERE minute = {minute})
+                AND (SELECT sum(updates) = 1 FROM serving_v2.quote_minute WHERE minute = {minute})
+                AND (SELECT reports = 1 AND quotes = 1 FROM serving_v2.feed_minute
+                      WHERE feed_id = 'example' AND minute = {minute})
+                AND (SELECT bid = {bid} FROM serving_v2.latest_quote)"
+        ),
+    )
+}
+
+fn review(writer: &mut Client, previous: &FileVersion, replacement: &FileVersion) -> Result {
     writer.execute(
         "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)
          VALUES ('example', 'trades-3', $1, $2, 0)",
-        &[&first.id.get(), &second.id.get()],
+        &[&previous.id.get(), &replacement.id.get()],
     )?;
-    // Visible with the next batch, not before.
-    counted(admin, 2, 200, 2)?;
-    let next = version(writer, "trades-4")?;
-    let events = [trade(
-        next.id,
-        &report(1, None, Lifecycle::New, (400, 400), "12", "1"),
-    )];
-    commit(writer, &next, &events)?;
-    assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(9)?));
-    counted(admin, 1, 100, 1)?;
-    assert_eq!(statuses(admin, &first)?, ["replaced"]);
-    assert_eq!(statuses(admin, &second)?, ["effective"]);
-    // As published: 7 reports and 3 quotes before, 2 unpriced, one each of trades-3, one more.
+    Ok(())
+}
+
+/// One version of a logical file counts at any time: a later version is held until a review
+/// names it the replacement, and the review counts at once, without waiting for another batch.
+/// A replay applies it at the same batch.
+#[test]
+fn one_version_of_a_file_counts_through_its_review() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let first = replaced_file(&mut writer, 1, "100", "11")?;
+    let second = replaced_file(&mut writer, 2, "150", "11.25")?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
+    counted(&mut admin, 100, "11")?;
+    assert_eq!(statuses(&mut admin, &second)?, ["held"]);
+
+    review(&mut writer, &first, &second)?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::UpToDate(Some(BatchId::new(2)?))
+    );
+    counted(&mut admin, 150, "11.25")?;
+    assert_eq!(statuses(&mut admin, &first)?, ["replaced"]);
+    assert_eq!(statuses(&mut admin, &second)?, ["effective"]);
     check(
-        admin,
-        "SELECT reports = 11 AND quotes = 4 FROM serving_v2.feed_day WHERE day = '2026-01-05'",
+        &mut admin,
+        "SELECT reports = 1 AND quotes = 1 FROM serving_v2.feed_day WHERE feed_id = 'example'",
     )?;
+    replay_matches(&mut admin, &mut writer, 2)
+}
+
+/// A review of one feed's files is applied under that feed, also when the next batch is
+/// another feed's.
+#[test]
+fn a_review_applies_under_its_own_feed() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let first = replaced_file(&mut writer, 1, "100", "11")?;
+    let second = replaced_file(&mut writer, 2, "150", "11.25")?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
+    review(&mut writer, &first, &second)?;
+    let other = FeedId::parse("other-post")?;
+    let version = version_in(&mut writer, &other, "trades-1", 0)?;
+    let mut fields = match trade(
+        version.id,
+        &report(1, None, Lifecycle::New, (300, 300), "12", "7"),
+    ) {
+        Event::Trade(trade) => trade.into_fields(),
+        Event::Quote(_) => return Err("a trade fixture built a quote".into()),
+    };
+    fields.series = SeriesKeyRule::InstrumentMicCurrency.key(
+        &other,
+        &KeyFields {
+            source_venue: "",
+            book: "",
+            scheme: IdScheme::Isin,
+            instrument: "QZ4417020139",
+            mic: "ZXAA",
+            currency: "EUR",
+        },
+    )?;
+    commit(&mut writer, &version, &[Event::Trade(TradeEvent::new(fields)?)])?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(3)?));
+    counted(&mut admin, 150, "11.25")?;
+    check(
+        &mut admin,
+        "SELECT reports = 1 AND quotes = 0 FROM serving_v2.feed_day WHERE feed_id = 'other-post'",
+    )?;
+    replay_matches(&mut admin, &mut writer, 3)
+}
+
+const UK_HEADER: &str = "distributionTime;sourceVenue;instrumentId;transactionIdentificationCode;mifidPrice;mifidQuantity;tradingDateAndTime;instrumentIdentificationCodeType;instrumentIdentificationCode;priceNotation;priceCurrency;notionalAmount;notionalCurrency;venueOfExecution;publicationDateAndTime;transactionToBeCleared;measurementUnit;quantityInMeasurementUnit;type;mifidFlags";
+
+/// A report of `id` in the full UK post-trade layout, published at second `second` past 10:03.
+fn uk_line(id: &str, second: u32, cleared: &str, flags: &str) -> String {
+    let at = format!("2026-01-05T10:03:{second:02}.000000100Z");
+    format!(
+        "{at};;;{id};7.5;10;2026-01-05T09:59:00.000000000Z;ISIN;ZZ0000000065;MONE;GBP;;;XOFF;{at};{cleared};;;;{flags}"
+    )
+}
+
+/// Parses `lines` under the UK header and commits them, raw lines and header included.
+fn commit_parsed(writer: &mut Client, name: &str, lines: &[String]) -> Result<FileVersion> {
+    let feed = Feed {
+        id: FeedId::parse("echo-post")?,
+        kind: Kind::PostTrade,
+        key: SeriesKeyRule::InstrumentMicCurrency,
+    };
+    let version = version_in(writer, &feed.id, name, 0)?;
+    let text = std::iter::once(UK_HEADER.to_owned())
+        .chain(lines.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = parse(&feed, version.id, text.as_bytes())?;
+    assert!(parsed.rejections.is_empty(), "{:?}", parsed.rejections);
+    let header: Vec<String> = UK_HEADER.split(';').map(str::to_owned).collect();
+    let rows: Vec<Row<'_>> = parsed
+        .events
+        .iter()
+        .zip(lines)
+        .map(|(event, raw)| Row { event, raw })
+        .collect();
+    ledger::commit(
+        writer,
+        &File {
+            version: &version,
+            header: &header,
+            content: Content::Parsed {
+                rows: &rows,
+                rejections: &BTreeMap::new(),
+            },
+        },
+    )?;
+    Ok(version)
+}
+
+/// A report stored before trade lines had digests (migration 3) is matched on its whole line
+/// all the same: the projector rebuilds its digest from the raw line and the file's header.
+#[test]
+fn reports_stored_without_a_digest_are_matched_on_the_whole_line() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    let originals = commit_parsed(
+        &mut writer,
+        "post-1",
+        &[uk_line("E-1", 0, "0", ",,,,,,"), uk_line("E-2", 1, "0", ",,,,,,")],
+    )?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(1)?));
+    // As if committed under migration 3.
+    admin.batch_execute("UPDATE market.trade_reports SET line_digest = NULL")?;
+    // E-1 is cancelled exactly; E-2's cancellation differs in transactionToBeCleared.
+    let cancels = commit_parsed(
+        &mut writer,
+        "post-2",
+        &[
+            uk_line("E-1", 30, "0", "CANC,,,,,,"),
+            uk_line("E-2", 31, "1", "CANC,,,,,,"),
+        ],
+    )?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
+    assert_eq!(statuses(&mut admin, &originals)?, ["cancelled", "effective"]);
+    assert_eq!(statuses(&mut admin, &cancels)?, ["cancellation", "unresolved"]);
     Ok(())
 }
 
