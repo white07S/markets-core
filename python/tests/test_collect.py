@@ -58,6 +58,21 @@ def test_each_catalogue_round_prioritises_new_files_then_rotates_recent_claims()
         assert todo == [(feed, ref) for ref in expected]
 
 
+def test_discovery_counts_daily_archives_and_leaves_them_out(caplog):
+    feed = BY_ID["lse-pre"]
+    settings = replace(load(ROOT / "examples" / "minimal.toml", {}), feeds=(feed,), rechecks_per_round=0)
+    minutes = [FileRef(f"XLON-pre-2026-01-06T10_0{m}.csv", "key", "2026-01-06", f"10:0{m}") for m in (0, 1)]
+    archives = [FileRef(f"XLON-pre-2026-01-0{d}.csv.gz", "key", f"2026-01-0{d}", None) for d in (5, 6)]
+    client = Mock()
+    client.catalogue.return_value = {feed.title: [archives[0], *minutes, archives[1]]}
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value.execute.return_value = []
+    with caplog.at_level("DEBUG", logger="markets_core.collect"):
+        todo, _ = collect.discover(conn, client, settings, date(2026, 1, 6), ("", ""))
+    assert todo == [(feed, ref) for ref in minutes]
+    assert "archives_listed=2" in caplog.text
+
+
 def test_rechecks_resume_across_feeds_after_restart(tmp_path, monkeypatch):
     feeds = (BY_ID["lse-pre"], BY_ID["trq-uk-pre"])
     settings = replace(

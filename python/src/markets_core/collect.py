@@ -70,13 +70,16 @@ def discover(
     conn: psycopg.Connection, client: Client, settings: Settings, today: date, after: FileKey
 ) -> tuple[list[tuple[Feed, FileRef]], FileKey]:
     """New minute files first, then a rotating slice of recent claims. Look up all listed
-    days so an older claim outside the recheck window cannot look like a new file."""
+    days so an older claim outside the recheck window cannot look like a new file. A daily
+    archive repeats its day's minute files, so it is only counted, never taken in."""
     catalogue = client.catalogue()
     listed = {}
     days = {}
+    archives_listed = 0
     for feed in settings.feeds:
         for ref in files(catalogue, feed):
             if ref.archive:
+                archives_listed += 1
                 continue
             key = (feed.id, ref.name)
             try:
@@ -85,6 +88,7 @@ def discover(
                 log.warning("%s %s: invalid catalogue date %r", feed.id, ref.name, ref.date)
                 continue
             listed[key] = (feed, ref)
+    log.debug("archives_listed=%d, left out of the files to take in", archives_listed)
     with conn.cursor(row_factory=tuple_row) as cur:
         have = set(
             cur.execute(

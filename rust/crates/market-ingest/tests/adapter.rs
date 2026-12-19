@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 
 use market_core::{FileName, FileVersionId};
 use market_ingest::{
-    Dmd, DmdError, FeedAdapter, FileDate, FileError, HttpError, HttpGet, Listing, ParsedFile, dmd_feed, parse,
+    Discovery, Dmd, DmdError, FeedAdapter, FileDate, FileError, HttpError, HttpGet, Listing, ParsedFile,
+    dmd_feed, parse,
 };
 
 const API: &str = "https://dmd.example.com/api/web";
@@ -100,8 +101,11 @@ impl std::error::Error for Missing {}
 impl FeedAdapter for Memory {
     type Error = Missing;
 
-    fn discover(&self) -> Result<Vec<Listing>, Missing> {
-        Ok(self.files.iter().map(|(listing, _)| listing.clone()).collect())
+    fn discover(&self) -> Result<Discovery, Missing> {
+        Ok(Discovery {
+            listings: self.files.iter().map(|(listing, _)| listing.clone()).collect(),
+            archives: 0,
+        })
     }
 
     fn fetch(&self, listing: &Listing) -> Result<Vec<u8>, Missing> {
@@ -133,7 +137,7 @@ fn memory() -> Memory {
 
 /// The clauses written on `FeedAdapter`, for an adapter that lists one file whose bytes are `CSV`.
 fn contract<A: FeedAdapter>(adapter: &A) {
-    let listings = adapter.discover().unwrap();
+    let listings = adapter.discover().unwrap().listings;
     for (i, listing) in listings.iter().enumerate() {
         assert!(
             !listings.iter().skip(i + 1).any(|other| other == listing),
@@ -211,7 +215,7 @@ fn a_malformed_download_response_does_not_quote_the_signed_link() {
 #[test]
 fn the_download_asks_for_the_unescaped_key() {
     let adapter = dmd(Ok(CSV.as_bytes()));
-    let listing = adapter.discover().unwrap().remove(0);
+    let listing = adapter.discover().unwrap().listings.remove(0);
     assert_eq!(listing.key, "k%3D1");
     adapter.fetch(&listing).unwrap();
 }
@@ -232,6 +236,25 @@ fn a_catalogue_date_that_is_not_yyyy_mm_dd_is_an_error() {
     let http = Scripted::new(&[(&format!("{API}/files"), Ok(catalogue.as_bytes()))]);
     let adapter = Dmd::new(API, &dmd_feed("lse-pre").unwrap(), http).unwrap();
     assert!(matches!(adapter.discover(), Err(DmdError::Date(date)) if date == "../2026-01-05"));
+}
+
+#[test]
+fn daily_archives_are_counted_and_not_listed() {
+    let catalogue = r#"{"result":{"initialPayloadResponse":{"fileDetails":{"LSE Pre-Trade Documents":[
+        {"fileName":"XLON-pre-2026-01-05.csv.gz","fileKey":"a1","fileDate":"2026-01-05"},
+        {"fileName":"XLON-pre-2026-01-05T10_00.csv","fileKey":"m1","fileDate":"2026-01-05"},
+        {"fileName":"XLON-pre-2026-01-06T09_00.csv","fileKey":"m2","fileDate":"2026-01-06"},
+        {"fileName":"XLON-pre-2026-01-06.csv.gz","fileKey":"a2","fileDate":"2026-01-06"}
+    ]}}}}"#;
+    let http = Scripted::new(&[(&format!("{API}/files"), Ok(catalogue.as_bytes()))]);
+    let adapter = Dmd::new(API, &dmd_feed("lse-pre").unwrap(), http).unwrap();
+    let discovery = adapter.discover().unwrap();
+    let names: Vec<&str> = discovery.listings.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["XLON-pre-2026-01-05T10_00.csv", "XLON-pre-2026-01-06T09_00.csv"]
+    );
+    assert_eq!(discovery.archives, 2);
 }
 
 #[test]

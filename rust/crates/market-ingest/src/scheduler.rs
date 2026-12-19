@@ -226,6 +226,9 @@ pub struct Report {
     pub quarantined: u64,
     /// Versions skipped because the ledger had them committed already.
     pub already_committed: u64,
+    /// Archives the feeds listed in the latest round, left out of what is taken in. Unlike the
+    /// counts above, the latest round's figure, not a total.
+    pub archives_listed: u64,
     /// The queue: what it holds, held at most, and how often a download waited for room.
     pub queue: QueueUsage,
     /// Failures since the previous report.
@@ -567,9 +570,13 @@ where
             self.requeue(item, queue, report, again);
         }
         let mut work: Vec<(usize, Listing, UtcNanos)> = Vec::new();
+        let mut archives: u64 = 0;
         for (index, source) in self.sources.iter().enumerate() {
             let listings = match source.adapter.discover() {
-                Ok(listings) => listings,
+                Ok(discovery) => {
+                    archives = archives.saturating_add(discovery.archives);
+                    discovery.listings
+                }
                 Err(error) => {
                     Self::fail(report, &source.feed, None, Stage::Discover, error);
                     continue;
@@ -614,6 +621,7 @@ where
                 }
             }
         }
+        lock(report).archives_listed = archives;
         // Newest first: a feed's catalogue keeps a file for a limited time, and the oldest have
         // usually been taken in by earlier rounds.
         work.sort_by(|(_, a, _), (_, b, _)| (b.date, &b.name).cmp(&(a.date, &a.name)));

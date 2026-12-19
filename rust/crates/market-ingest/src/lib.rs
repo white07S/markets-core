@@ -18,7 +18,7 @@ mod queue;
 mod scheduler;
 mod text;
 
-pub use adapter::{FeedAdapter, Listing};
+pub use adapter::{Discovery, FeedAdapter, Listing};
 pub use dmd::{
     DMD_DELAY, Dmd, DmdError, DmdFeed, FEEDS, HttpError, HttpGet, MinuteFile, dmd_availability, dmd_feed,
 };

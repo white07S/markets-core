@@ -13,7 +13,7 @@ use market_core::{
 };
 use serde::Deserialize;
 
-use crate::adapter::{FeedAdapter, Listing};
+use crate::adapter::{Discovery, FeedAdapter, Listing};
 use crate::landing::FileDate;
 use crate::layout::Kind;
 use crate::parse::{self, Feed, FileError, ParsedFile};
@@ -312,8 +312,9 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
     type Error = DmdError;
 
     /// The feed's files in the catalogue, in the catalogue's order. A file the catalogue lists
-    /// twice is listed once.
-    fn discover(&self) -> Result<Vec<Listing>, DmdError> {
+    /// twice is listed once. A daily archive (`<prefix>-<day>.csv.gz`, the day's minute files
+    /// again) is only counted: [`parse`](Self::parse) would refuse it.
+    fn discover(&self) -> Result<Discovery, DmdError> {
         let body = self.get(&format!("{}/files", self.api))?;
         let body: CatalogueBody = serde_json::from_slice(&body)
             .map_err(|error| DmdError::Response(json_error("catalogue", &error)))?;
@@ -326,7 +327,13 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
             .map(|(_, files)| files)
             .unwrap_or_default();
         let mut listings: Vec<Listing> = Vec::with_capacity(files.len());
+        let mut archives: u64 = 0;
         for file in files {
+            // The same test as the Python collector's: an archive is the one compressed file.
+            if file.file_name.ends_with(".gz") {
+                archives = archives.saturating_add(1);
+                continue;
+            }
             let name =
                 FileName::parse(&file.file_name).map_err(|_| DmdError::Name(file.file_name.clone()))?;
             let date =
@@ -340,7 +347,7 @@ impl<H: HttpGet> FeedAdapter for Dmd<H> {
                 listings.push(listing);
             }
         }
-        Ok(listings)
+        Ok(Discovery { listings, archives })
     }
 
     fn fetch(&self, listing: &Listing) -> Result<Vec<u8>, DmdError> {

@@ -6,6 +6,11 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- Both collectors leave the feeds' daily archives (`<prefix>-<day>.csv.gz`) out of the files to
+  take in, instead of listing them each round and refusing them; they count them as
+  `archives_listed` (the engine's round log, and a debug line in `markets-collect`).
+  Breaking (Rust): `FeedAdapter::discover` returns a `market_ingest::Discovery` (the listings
+  and an `archives` count), and `Report` has the field `archives_listed`.
 - Failure drills ([docs/DRILLS.md](docs/DRILLS.md)), one CI job each: the archive unavailable,
   the database unavailable, a restart mid-batch, a corrupted landing file.
 - `markets-engine`: while the database is unavailable, kept files wait in the landing area up

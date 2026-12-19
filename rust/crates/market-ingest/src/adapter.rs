@@ -17,6 +17,16 @@ pub struct Listing {
     pub key: String,
 }
 
+/// What one discovery found: the files to take in, and how many archives the feed also listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Discovery {
+    /// The files to take in, each at most once.
+    pub listings: Vec<Listing>,
+    /// Archives the feed lists besides its files (a day's files again, in one compressed file),
+    /// left out of `listings` and only counted.
+    pub archives: u64,
+}
+
 /// A feed: discover its files, fetch one's bytes, parse a kept version of them.
 ///
 /// The three steps are separate so the caller keeps the bytes durably between fetching and
@@ -24,7 +34,7 @@ pub struct Listing {
 /// reads only bytes the caller passes in, never the network.
 ///
 /// The contract every implementation keeps:
-/// - `discover` lists each file at most once.
+/// - `discover` lists each file at most once, and no archive of files it lists one by one.
 /// - `fetch` returns the whole file as published, or an error; never an empty or partial body.
 /// - `parse` is a function of the listing's name, the version and the bytes: the same input
 ///   gives the same [`ParsedFile`], every event's source row is `version` and a line of the file,
@@ -33,11 +43,11 @@ pub trait FeedAdapter {
     /// Why discovery or a fetch failed.
     type Error: std::error::Error;
 
-    /// The files the feed lists now.
+    /// The files the feed lists now, archives counted apart.
     ///
     /// # Errors
     /// The listing could not be obtained or read.
-    fn discover(&self) -> Result<Vec<Listing>, Self::Error>;
+    fn discover(&self) -> Result<Discovery, Self::Error>;
 
     /// The bytes of a listed file, exactly as published (an archive stays compressed).
     ///

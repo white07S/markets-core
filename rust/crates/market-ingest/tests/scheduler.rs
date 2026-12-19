@@ -17,8 +17,8 @@ use std::sync::{Condvar, Mutex};
 
 use market_core::{FeedId, FileName, FileVersionId, FileVersionKey, ReceivedAt, UtcNanos};
 use market_ingest::{
-    Clock, Commit, FeedAdapter, FileDate, FileError, Landing, Ledger, Limits, Listing, Opened, Outcome,
-    ParsedFile, Report, Scheduler, Source, Stage, Version, dmd_feed, parse,
+    Clock, Commit, Discovery, FeedAdapter, FileDate, FileError, Landing, Ledger, Limits, Listing, Opened,
+    Outcome, ParsedFile, Report, Scheduler, Source, Stage, Version, dmd_feed, parse,
 };
 
 const NOW: i64 = 1_767_608_000_000_000_000;
@@ -47,6 +47,8 @@ struct Feed {
     failing: Mutex<usize>,
     fetched: Condvar,
     feed: market_ingest::Feed,
+    /// Archives the catalogue lists besides the files.
+    archives: u64,
 }
 
 impl Feed {
@@ -57,6 +59,7 @@ impl Feed {
             failing: Mutex::new(0),
             fetched: Condvar::new(),
             feed: dmd_feed("lse-pre").unwrap().feed().unwrap(),
+            archives: 0,
         }
     }
 
@@ -86,14 +89,17 @@ impl std::error::Error for Gone {}
 impl FeedAdapter for &Feed {
     type Error = Gone;
 
-    fn discover(&self) -> Result<Vec<Listing>, Gone> {
-        Ok(self
-            .files
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(l, _)| l.clone())
-            .collect())
+    fn discover(&self) -> Result<Discovery, Gone> {
+        Ok(Discovery {
+            listings: self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(l, _)| l.clone())
+                .collect(),
+            archives: self.archives,
+        })
     }
 
     fn fetch(&self, listing: &Listing) -> Result<Vec<u8>, Gone> {
@@ -321,6 +327,21 @@ fn assert_each_committed_once(ledger: &FakeLedger, minutes: impl IntoIterator<It
     for (name, (events, applied)) in committed {
         assert_eq!((events, applied), (1, 1), "{name}");
     }
+}
+
+#[test]
+fn the_archives_a_feed_lists_are_reported_per_round_and_not_taken_in() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed {
+        archives: 2,
+        ..Feed::new(0..3)
+    };
+    let ledger = FakeLedger::new(Fault::None);
+    let report = run(&feed, &landing, &ledger, 2);
+    assert_eq!(report.archives_listed, 2, "the latest round's count, not a total");
+    assert_eq!(feed.fetches(), 3);
+    assert_each_committed_once(&ledger, 0..3);
 }
 
 #[test]
@@ -904,7 +925,7 @@ struct Raced<'a> {
 impl FeedAdapter for Raced<'_> {
     type Error = Gone;
 
-    fn discover(&self) -> Result<Vec<Listing>, Gone> {
+    fn discover(&self) -> Result<Discovery, Gone> {
         (&self.feed).discover()
     }
 

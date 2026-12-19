@@ -371,6 +371,7 @@ fn log_round(report: &Report) {
         committed = report.committed,
         quarantined = report.quarantined,
         already_committed = report.already_committed,
+        archives_listed = report.archives_listed,
         "round"
     );
 }
