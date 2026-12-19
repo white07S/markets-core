@@ -24,8 +24,10 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use common::lake::{Bucket, publish};
 use common::memory::{Memory, NoRelease, Releases};
 use common::{Result, Scratch, at, feed, price, quote, report, trade};
+use market_archive::{Lake, LakeError};
 use market_core::{
     Availability, AvailableAt, BatchId, EstimateRule, Event, FileName, FileVersion, FileVersionKey,
     Lifecycle, ReceivedAt, SeriesId, Sha256,
@@ -660,12 +662,11 @@ fn answers<A: market_query::Archive>(
     }
 }
 
-#[test]
-fn released_batches_are_read_from_the_archive() -> Result {
-    let _serial = serial();
-    let Some(scratch) = Scratch::create("markets_query_archive_test")? else {
-        return Ok(());
-    };
+/// Six batches whose correction chains cross every B: T1 amended in batch 2, T2 cancelled in
+/// batch 4 (published after every range asked, so only its chain finds it), quotes in batch 3, a
+/// reviewed replacement of batch 1's file in batch 5, and a late report in batch 6. Returns the
+/// trade and quote series.
+fn archived_scenario(scratch: &Scratch) -> Result<(SeriesId, SeriesId)> {
     let mut admin = scratch.admin()?;
     let mut writer = scratch.session("markets_ingest")?;
     let mut reader = scratch.session("markets_read")?;
@@ -733,6 +734,18 @@ fn released_batches_are_read_from_the_archive() -> Result {
         ["10.5", "11"]
     );
 
+    Ok((trades, book))
+}
+
+#[test]
+fn released_batches_are_read_from_the_archive() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create("markets_query_archive_test")? else {
+        return Ok(());
+    };
+    let (trades, book) = archived_scenario(&scratch)?;
+    let mut admin = scratch.admin()?;
+    let mut reader = scratch.session("markets_read")?;
     let asked = sweep(trades, book);
     let expected: Vec<String> = asked
         .iter()
@@ -746,7 +759,13 @@ fn released_batches_are_read_from_the_archive() -> Result {
         Version::Visible,
     );
     let mut releases = Releases::default();
-    for last in 1..=6 {
+    for last in 1..=6_i64 {
+        // B moves only to a recorded release (migration 7); these releases list no files, the
+        // fake archive holds their rows.
+        admin.execute(
+            "INSERT INTO ingestion.releases (last_batch, first_batch, release_id) VALUES ($1, $1, $2)",
+            &[&last, &format!("release-{last}")],
+        )?;
         admin.execute("UPDATE ingestion.heads SET verified = $1", &[&last])?;
         releases.0.insert(
             batch(last),
@@ -778,5 +797,101 @@ fn released_batches_are_read_from_the_archive() -> Result {
             "B = {last}: {refused:?}"
         );
     }
+    Ok(())
+}
+
+/// The archive as `markets-archive` publishes it, read by `market_archive::Lake`: once the
+/// released event rows are evicted from the store, every answer is still the one the store gave
+/// while it held them, for every B. Objects that changed or are missing are refused.
+#[test]
+fn the_archive_answers_once_released_rows_are_evicted() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create("markets_query_lake_test")? else {
+        return Ok(());
+    };
+    let (trades, book) = archived_scenario(&scratch)?;
+    let mut admin = scratch.admin()?;
+    let mut reader = scratch.session("markets_read")?;
+    let asked = sweep(trades, book);
+    let expected: Vec<String> = asked
+        .iter()
+        .map(|asked| answers(&mut Store::new(&mut reader), asked).map_err(|error| error.to_string()))
+        .collect::<std::result::Result<_, _>>()?;
+    let visible = request(
+        trades,
+        (-300, 300),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    );
+    let all_trades = Store::new(&mut reader).trades(&visible)?.data;
+    assert!(!all_trades.is_empty());
+
+    // B moves only to a release whose files are recorded.
+    assert!(
+        admin
+            .execute("UPDATE ingestion.heads SET verified = 1", &[])
+            .is_err()
+    );
+
+    let mut bucket = Bucket::default();
+    for last in 1..=6_i64 {
+        publish(&mut admin, &mut bucket, (last, last))?;
+        admin.execute("UPDATE ingestion.heads SET verified = $1", &[&last])?;
+        // Eviction: the released event rows leave the store; the lifecycle, the file versions
+        // and the reviews stay.
+        for table in ["quote_events", "trade_reports", "late_events"] {
+            admin.execute(
+                &format!("DELETE FROM market.{table} WHERE batch_id <= $1"),
+                &[&last],
+            )?;
+        }
+        let mut lake = Lake::new(scratch.session("markets_read")?, bucket.clone());
+        for (asked, expected) in asked.iter().zip(&expected) {
+            let mut store = Store::with_archive(&mut reader, &mut lake);
+            assert_eq!(
+                answers(&mut store, asked).map_err(|error| error.to_string())?,
+                *expected,
+                "B = {last}: {asked:?}"
+            );
+        }
+        assert_eq!(
+            Store::with_archive(&mut reader, &mut lake)
+                .trades(&visible)?
+                .released,
+            Some(batch(last))
+        );
+    }
+    // Every event row is gone from the store: alone, it no longer has the answer.
+    assert!(Store::new(&mut reader).trades(&visible)?.data.is_empty());
+
+    // An object that is not the one recorded is refused, and so is a missing one.
+    let mut changed = bucket.clone();
+    for bytes in changed.0.values_mut() {
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 1;
+        }
+    }
+    let refused = Store::with_archive(&mut reader, Lake::new(scratch.session("markets_read")?, changed))
+        .trades(&visible);
+    assert!(
+        matches!(
+            refused,
+            Err(QueryError::Source(RouteError::Archive(LakeError::Changed { .. })))
+        ),
+        "{refused:?}"
+    );
+    let refused = Store::with_archive(
+        &mut reader,
+        Lake::new(scratch.session("markets_read")?, Bucket::default()),
+    )
+    .trades(&visible);
+    assert!(
+        matches!(
+            refused,
+            Err(QueryError::Source(RouteError::Archive(LakeError::Object { .. })))
+        ),
+        "{refused:?}"
+    );
     Ok(())
 }

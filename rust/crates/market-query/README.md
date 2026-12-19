@@ -3,9 +3,10 @@
 Answers a request without the caller knowing where the data lives
 ([the design](../../../docs/DESIGN.md#8-the-request-model-and-routing)). The rows of batches up
 to the release head B can be read from the archive's verified release and the later ones from
-the recent store (routes B and C); the answer is the same wherever B is. A reader of the
-DuckLake archive is not part of this crate yet: an archive is anything that implements
-`Archive` (see [Extending](#extending-sources-and-the-archive)).
+the recent store (routes B and C); the answer is the same wherever B is. An archive is anything
+that implements `Archive` (see [Extending](#extending-sources-and-the-archive));
+[`market-archive`](../market-archive/README.md)'s `Lake` reads the releases `markets-archive`
+publishes.
 
 ## The request
 
@@ -132,9 +133,8 @@ the recent store either keeping or no longer holding the released batches.
   rule has one version today, and coverage is read apart (`market_store::coverage`).
 - Paging of raw rows; a request is bounded by its series and range only.
 - Quote bars longer than a minute.
-- A reader of the DuckLake archive that `markets-archive` publishes (an `Archive`), and the lease
-  that keeps a release's files from cleanup while it is read. Nothing is cleaned up or evicted
-  yet.
+- The lease that keeps a release's files from cleanup while it is read. Nothing is cleaned up
+  or evicted yet.
 - A fallback to the recent store when the archive cannot be read and the rows are still local:
   this needs eviction's coverage floor to know they are.
 - An HTTP surface.

@@ -85,7 +85,7 @@ impl Source for Snapshot<'_> {
 pub type StoreError<A> = QueryError<RouteError<<A as Archive>::Error, ReadError>>;
 
 /// The source of one request to a [`Store`].
-type Planned<'s, 'c, A> = Routed<<A as Archive>::Release, &'s mut Snapshot<'c>>;
+type Planned<'s, 'c, A> = Routed<<A as Archive>::Release<'s>, &'s mut Snapshot<'c>>;
 
 /// The recent store, read through `client` with read access (`markets_read`), and the archive
 /// when there is one.
@@ -248,8 +248,10 @@ impl<'c, A: Archive> Store<'c, A> {
             (Some(_) | None, _) => None,
         };
         let released = release.as_ref().map(|(_, last)| *last);
-        let mut source = Routed::new(release, &mut snapshot);
-        let (read, data) = body(&mut source, revision, visible)?;
+        let (read, data) = {
+            let mut source = Routed::new(release, &mut snapshot);
+            body(&mut source, revision, visible)?
+        };
         snapshot.close().map_err(recent)?;
         Ok(Answer {
             revision: Some(revision),

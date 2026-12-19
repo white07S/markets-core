@@ -15,7 +15,10 @@ market-engine.workspace = true
 postgres.workspace = true
 
 [dev-dependencies]
+market-archive = { path = "../market-archive" }
+parquet = { version = "60.2", default-features = false, features = ["zstd"] }
 proptest.workspace = true
+sha2 = "0.11"
 
 [lints]
 workspace = true

@@ -134,7 +134,7 @@ pub(crate) struct Releases(pub(crate) BTreeMap<BatchId, Memory>);
 
 impl Archive for Releases {
     type Error = NoRelease;
-    type Release = Memory;
+    type Release<'a> = Memory;
 
     fn release(&mut self, last: BatchId) -> Result<Memory, NoRelease> {
         self.0.get(&last).cloned().ok_or(NoRelease(last))

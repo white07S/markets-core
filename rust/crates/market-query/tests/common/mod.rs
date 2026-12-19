@@ -11,6 +11,7 @@ use market_core::{
 };
 use postgres::{Client, Config, NoTls};
 
+pub(crate) mod lake;
 pub(crate) mod memory;
 
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;

@@ -13,7 +13,21 @@ no stable API: a minor version may change any public item, and the entry says ho
   reports lie on both sides of B. A release that does not end at B fails the request; another
   release is never read in its place. `Answer::released` names the release read. New:
   `Archive` (one verified release by its last batch), `Rows`, `Batches`, `Routed`,
-  `RouteError`, `NoArchive`. A reader of the DuckLake archive is not included yet.
+  `RouteError`, `NoArchive`; an archive lent as `&mut A` serves many requests.
+- `market-archive` (new crate): `Lake` reads the releases `markets-archive` publishes, as a
+  `market_query::Archive`. It reads the manifest the store records, never the DuckLake catalog,
+  and locates trade reports and their chains through `market.trade_lifecycle`, so a query still
+  answers once released rows are evicted from the store. It fetches only the files that hold the
+  reports, checks every object against its recorded length and SHA-256, and rebuilds rows by the
+  store's rules. `S3` fetches objects with signed GET requests (path style); `Objects` is the
+  port. New dependencies: `parquet`, `rusty-s3`.
+- Store migration 7: `ingestion.releases` and `ingestion.release_files` record each release and
+  its files for readers. Releases follow one another from batch 1, and B
+  (`ingestion.heads.verified`) moves only to a recorded release. `market_store::release` reads
+  them, locates trade reports, and rebuilds archived rows into events.
+- `markets-archive` records each release in the store in the transaction that moves B, and the
+  next run records the releases published before migration 7, reading the distribution times of
+  late quotes from their objects. A late-events file's catalog entry now carries those times.
 - Breaking (Rust): `market_query::RecentStore` is now `Store` (`Store::new(client)` as before),
   and its errors are `StoreError<A>`, which says whether the archive or the recent store failed.
   `Source` is split into `Rows` and `Source: Rows`; each read takes a range of batches
@@ -33,6 +47,9 @@ no stable API: a minor version may change any public item, and the entry says ho
   report of each series published last and the last quote of each series among a request's.
 - `market_core::Lifecycle::code` and `PriceUnit::code` give the codes the store keeps, which
   `market-store` now takes from them.
+- Breaking (store): B can no longer be set by hand to a batch no recorded release ends at.
+  `market_query::Archive::Release` is a generic associated type (a release may borrow its
+  archive).
 
 ## [0.3.0] - 2026-12-19
 

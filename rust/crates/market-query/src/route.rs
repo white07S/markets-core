@@ -20,8 +20,10 @@ use crate::source::{Batches, Rows, Source};
 pub trait Archive {
     /// Why the archive could not be read.
     type Error: std::error::Error + Send + Sync + 'static;
-    /// The rows of one release.
-    type Release: Rows<Error = Self::Error>;
+    /// The rows of one release, which may borrow the archive (its connection, its client).
+    type Release<'a>: Rows<Error = Self::Error>
+    where
+        Self: 'a;
 
     /// The release whose last batch is `last`: it holds the rows of every batch up to `last`
     /// and of none after. `last` is B as read with the request's other heads.
@@ -30,7 +32,20 @@ pub trait Archive {
     /// No release ends at `last`, or the archive could not be read. Another release is never
     /// returned in its place: a release older than B would leave batches out, a newer one would
     /// count them twice.
-    fn release(&mut self, last: BatchId) -> Result<Self::Release, Self::Error>;
+    fn release(&mut self, last: BatchId) -> Result<Self::Release<'_>, Self::Error>;
+}
+
+/// An archive lent for one request, so that one archive (and its connection) serves many.
+impl<A: Archive> Archive for &mut A {
+    type Error = A::Error;
+    type Release<'a>
+        = A::Release<'a>
+    where
+        Self: 'a;
+
+    fn release(&mut self, last: BatchId) -> Result<Self::Release<'_>, Self::Error> {
+        (**self).release(last)
+    }
 }
 
 /// No archive: every row is read from the recent store.
@@ -39,7 +54,7 @@ pub enum NoArchive {}
 
 impl Archive for NoArchive {
     type Error = Infallible;
-    type Release = Self;
+    type Release<'a> = Self;
 
     fn release(&mut self, _last: BatchId) -> Result<Self, Infallible> {
         match *self {}

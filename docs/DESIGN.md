@@ -320,6 +320,15 @@ release id is the batch range; the release log is the catalog's tagged snapshots
 counts and an order-independent digest of the row values per table, UTC day and series, and
 re-reads every object's length and digest by HEAD. Eviction is not implemented yet.
 
+**Decided** for reading releases (`market-archive`): readers never read the DuckLake catalog.
+`markets-archive` records each release in the store (`ingestion.releases`,
+`ingestion.release_files`) in the transaction that moves B, so B moves only to a recorded release
+and a reader sees exactly the files B names. Trade reports are located through
+`market.trade_lifecycle`, so **eviction drops event chunks only and keeps the lifecycle**, the
+file versions and the reviews. A reader fetches the one file per report it needs, checks it
+against the recorded length and SHA-256, and rebuilds rows by the store's own rules. Quotes are
+found by day, and in late-event files by the distribution times recorded for their quotes.
+
 ## 10. Research from Python and Rust
 
 The Python package exposes `latest`, `bars`, `events`, `snapshot` and `replay`. Bulk results are
@@ -345,6 +354,7 @@ feed, a trade at the open can be an outcome of an open-time decision, never an i
 market-py ─▶ market-query ─▶ market-engine ─▶ market-core
                  │                 ▲
                  └─▶ market-store ─┘─▶ market-core
+market-archive ─▶ market-query, market-store (implements market-query's Archive)
 market-collector ─▶ market-ingest ─▶ market-core
 market-service ─▶ market-collector, market-store, market-engine
 ```
