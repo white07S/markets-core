@@ -258,6 +258,26 @@ const HELD: &str = "held";
 /// The file versions that count nowhere: held until their review, or replaced.
 const UNCOUNTED: &str = "SELECT file_version_id FROM market.uncounted_versions";
 
+/// The quotes of the series `$1` distributed from `$4` to before `$5`, of batches up to `$3`,
+/// without versions that count nowhere nor version `$6` (when not NULL): [`QUOTE`].
+///
+/// One scan of each event table for all the series, never one per series and minute: a
+/// TimescaleDB scan started again for every key costs far more than the rows it finds. Meant as
+/// a `MATERIALIZED` common table expression, so the planner cannot turn it into such a loop.
+fn quotes_of_series() -> String {
+    format!(
+        "SELECT {QUOTE} FROM market.quote_events t
+          WHERE t.series_id = ANY($1::bigint[]) AND t.batch_id <= $3
+            AND t.chunk_time >= market.floor_micros($4) AND t.chunk_time < market.floor_micros($5)
+            AND ($6::bigint IS NULL OR t.file_version_id <> $6) AND t.file_version_id NOT IN ({UNCOUNTED})
+         UNION ALL
+         SELECT {QUOTE} FROM market.late_events t
+          WHERE t.stream = 'quote' AND t.series_id = ANY($1::bigint[]) AND t.batch_id <= $3
+            AND t.distributed_ns >= $4 AND t.distributed_ns < $5
+            AND ($6::bigint IS NULL OR t.file_version_id <> $6) AND t.file_version_id NOT IN ({UNCOUNTED})"
+    )
+}
+
 fn plus(at: UtcNanos, span: i64) -> Result<i64, ProjectError> {
     at.nanos()
         .checked_add(span)
@@ -614,23 +634,22 @@ impl<'a, 'c> Projection<'a, 'c> {
         let (Some(first), Some(last)) = (starts.iter().min(), starts.iter().max()) else {
             return Ok(());
         };
-        // Joined set-wise, not per key: the bounds over all minutes let TimescaleDB leave out
-        // every other chunk when planning.
+        // One scan of each event table for all the keys (see `quotes_of_series`).
         let counted = self.tx.query(
             &format!(
                 "WITH k AS (SELECT * FROM unnest($2::bigint[], $3::bigint[]) AS k(series, minute)),
-                 e AS (
-                     SELECT k.series, k.minute, t.file_version_id, true AS quote
-                       FROM k JOIN market.quote_events t ON t.series_id = k.series
-                        AND t.chunk_time >= market.floor_micros(k.minute)
-                        AND t.chunk_time < market.floor_micros(k.minute + {MINUTE_NS})
-                      WHERE t.batch_id <= $1
+                 q AS MATERIALIZED (
+                     SELECT t.series_id, t.distributed_ns, t.file_version_id FROM market.quote_events t
+                      WHERE t.series_id = ANY($2::bigint[]) AND t.batch_id <= $1
                         AND t.chunk_time >= market.floor_micros($4) AND t.chunk_time < market.floor_micros($5)
                      UNION ALL
-                     SELECT k.series, k.minute, t.file_version_id, true
-                       FROM k JOIN market.late_events t ON t.stream = 'quote' AND t.series_id = k.series
-                        AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
-                      WHERE t.batch_id <= $1
+                     SELECT t.series_id, t.distributed_ns, t.file_version_id FROM market.late_events t
+                      WHERE t.stream = 'quote' AND t.series_id = ANY($2::bigint[]) AND t.batch_id <= $1
+                        AND t.distributed_ns >= $4 AND t.distributed_ns < $5),
+                 e AS (
+                     SELECT k.series, k.minute, q.file_version_id, true AS quote
+                       FROM k JOIN q ON q.series_id = k.series
+                        AND q.distributed_ns >= k.minute AND q.distributed_ns < k.minute + {MINUTE_NS}
                      UNION ALL
                      SELECT k.series, k.minute, l.file_version_id, false
                        FROM k JOIN market.trade_lifecycle l ON l.series_id = k.series
@@ -1191,21 +1210,13 @@ impl<'a, 'c> Projection<'a, 'c> {
         };
         let series: Vec<i64> = minutes.iter().map(|(series, _)| series.get()).collect();
         let starts: Vec<i64> = minutes.iter().map(|(_, minute)| minute.nanos()).collect();
-        let replaced = UNCOUNTED;
-        // The bounds over all minutes let TimescaleDB leave out every other chunk when planning.
+        let held = quotes_of_series();
         let sql = format!(
-            "SELECT {QUOTE} FROM unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
-               JOIN market.quote_events t ON t.series_id = k.series
-                AND t.chunk_time >= market.floor_micros(k.minute)
-                AND t.chunk_time < market.floor_micros(k.minute + {MINUTE_NS})
-              WHERE t.batch_id <= $3 AND ($6::bigint IS NULL OR t.file_version_id <> $6)
-                AND t.chunk_time >= market.floor_micros($4) AND t.chunk_time < market.floor_micros($5)
-                AND t.file_version_id NOT IN ({replaced})
-             UNION ALL
-             SELECT {QUOTE} FROM unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
-               JOIN market.late_events t ON t.stream = 'quote' AND t.series_id = k.series
-                AND t.distributed_ns >= k.minute AND t.distributed_ns < k.minute + {MINUTE_NS}
-              WHERE t.batch_id <= $3 AND ($6::bigint IS NULL OR t.file_version_id <> $6) AND t.file_version_id NOT IN ({replaced})"
+            "WITH q AS MATERIALIZED ({held})
+             SELECT q.* FROM q
+              WHERE EXISTS (SELECT 1 FROM unnest($1::bigint[], $2::bigint[]) AS k(series, minute)
+                             WHERE k.series = q.series_id
+                               AND q.distributed_ns >= k.minute AND q.distributed_ns < k.minute + {MINUTE_NS})"
         );
         let rows = self.tx.query(
             &sql,
