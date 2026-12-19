@@ -13,6 +13,7 @@ import resource
 import traceback
 from datetime import UTC, datetime, timedelta
 
+import duckdb
 import psycopg
 import pytest
 from botocore.exceptions import ClientError
@@ -392,27 +393,60 @@ def test_a_release_is_recorded_for_readers_with_b_or_not_at_all(settings, s3, mo
     assert [r[:2] for r in recorded(settings)[0]] == [(1, 2)]
 
 
-def test_releases_published_before_the_store_recorded_them_are_recorded(settings, s3, monkeypatch):
-    """A release published before migration 7 is in the catalog but not in the store, and its
-    files carry no quote bounds: the next run records it, reading the bounds from the objects."""
+def published_before_migration_7(settings) -> tuple[list[tuple], list[tuple]]:
+    """Two releases (batches 1-2, then 3) whose records the store has lost, as releases published
+    before migration 7 are: in the catalog and the bucket only. Returns what was recorded."""
     three_batches(settings)
     archive.run(settings, NOW)
     archive.run(settings, NOW + timedelta(days=1))
     before = recorded(settings)
+    assert [r[:2] for r in before[0]] == [(1, 2), (3, 3)]
     with store(settings) as c:
         c.execute("DELETE FROM ingestion.release_files")
         c.execute("DELETE FROM ingestion.releases")
-    releases = lake.releases
+    return before
 
-    def without_bounds(con):
-        return [
-            info | {"files": [{k: v for k, v in f.items() if k != "quotes"} for f in info["files"]]}
-            for info in releases(con)
-        ]
 
-    monkeypatch.setattr(lake, "releases", without_bounds)
+def test_releases_published_before_the_store_recorded_them_are_recorded(settings, s3):
+    before = published_before_migration_7(settings)
     assert archive.run(settings, NOW + timedelta(days=1)) is None
     assert recorded(settings) == before
+
+
+def test_a_changed_object_of_an_unrecorded_release_is_refused(settings, s3, tmp_path):
+    """The late file of release 1-2 is replaced by valid Parquet without its quote. Recording it
+    would place the late quote nowhere a reader looks; the release is refused until the object
+    is restored, and then recorded with the quote's distribution time from the store."""
+    before = published_before_migration_7(settings)
+    [key] = [k for k in s3.store.objects if k.startswith("archive/data/late_events/")]
+    original = s3.store.objects[key]
+    (tmp_path / "late.parquet").write_bytes(original.body)
+    con = duckdb.connect()
+    lake.write_parquet(
+        con,
+        f"SELECT * FROM read_parquet('{tmp_path / 'late.parquet'}') WHERE stream <> 'quote'",
+        tmp_path / "x",
+    )
+    s3.store.objects[key] = Object((tmp_path / "x").read_bytes(), original.metadata)
+    with pytest.raises(archive.Refused, match="000000000001-000000000002 failed verification"):
+        archive.run(settings, NOW + timedelta(days=1))
+    assert recorded(settings) == ([], [])
+    s3.store.objects[key] = original
+    assert archive.run(settings, NOW + timedelta(days=1)) is None
+    assert recorded(settings) == before
+    assert [f[7:] for f in before[1] if f[1] == "late_events"] == [(JAN_5 - DAY_NS, JAN_5 - DAY_NS)]
+
+
+def test_an_unrecorded_release_that_differs_from_the_store_is_refused(settings, s3):
+    """The catalog's release 1-2 holds other quotes than the store's batch 1 (a catalog restored
+    from another history), while release 3 still matches: neither is recorded, because 1-2 is
+    verified against the store before anything is recorded."""
+    published_before_migration_7(settings)
+    with store(settings) as c:
+        c.execute("UPDATE market.quote_events SET bid = '1' WHERE batch_id = 1")
+    with pytest.raises(archive.Refused, match="000000000001-000000000002 failed verification"):
+        archive.run(settings, NOW + timedelta(days=1))
+    assert recorded(settings) == ([], [])
 
 
 def test_b_moves_only_to_a_recorded_release(settings):

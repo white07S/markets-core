@@ -25,9 +25,10 @@ no stable API: a minor version may change any public item, and the entry says ho
   its files for readers. Releases follow one another from batch 1, and B
   (`ingestion.heads.verified`) moves only to a recorded release. `market_store::release` reads
   them, locates trade reports, and rebuilds archived rows into events.
-- `markets-archive` records each release in the store in the transaction that moves B, and the
-  next run records the releases published before migration 7, reading the distribution times of
-  late quotes from their objects. A late-events file's catalog entry now carries those times.
+- `markets-archive` records each release in the store in the transaction that moves B, with the
+  distribution times of each late-events file's quotes taken from the store. The next run
+  records the releases published before migration 7, each only after verifying it, objects and
+  rows, against the store as of its own catalog snapshot.
 - Breaking (Rust): `market_query::RecentStore` is now `Store` (`Store::new(client)` as before),
   and its errors are `StoreError<A>`, which says whether the archive or the recent store failed.
   `Source` is split into `Rows` and `Source: Rows`; each read takes a range of batches

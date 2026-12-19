@@ -337,7 +337,8 @@ time (the run's session has the application name `markets-archive`):
    the release for readers: `ingestion.releases` and `ingestion.release_files` (each file's
    table, UTC day, object key, length, SHA-256 and, for late events, the distribution times of
    its quotes). B moves only to a recorded release (store migration 7). A run also records any
-   release up to B that a version before migration 7 published, from the catalog. A release that fails verification is
+   release up to B that a version before migration 7 published, from the catalog, after verifying
+   it against the store as step 4 does. A release that fails verification is
    refused and B stays: every later run verifies that release again and publishes nothing newer
    until it passes (repair the object) or the catalog is restored from the previous release's
    backup. A run that stopped after the commit finds the release in the catalog and finishes it.

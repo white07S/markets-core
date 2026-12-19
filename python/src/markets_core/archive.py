@@ -113,7 +113,7 @@ def _recover(pg: psycopg.Connection, con: duckdb.DuckDBPyConnection, bucket: Buc
         )
     log.info("release %s was committed but not verified: verifying it again", release.id)
     _verify(pg, con, bucket, snapshot, info)
-    _point(pg, verified, release, info, con, bucket)
+    _point(pg, verified, release, info)
     return release
 
 
@@ -218,7 +218,6 @@ def _publish(
             files.append(
                 {"table": table.name, "day": _day(day), "key": key, "rows": rows}
                 | {"bytes": size, "sha256": sha256, "md5": md5}
-                | {"quotes": lake.quote_bounds(con, table, path)}
             )
             log.info("release %s: uploaded %s (%d rows)", release.id, key, rows)
     info = {"release": release.id, "first": release.first, "last": release.last, "files": files}
@@ -228,7 +227,7 @@ def _publish(
     except lake.LakeError as error:
         raise Refused(f"release {release.id} was not committed: {error}") from error
     _verify(pg, con, bucket, snapshot, info)
-    _point(pg, release.first - 1, release, info, con, bucket)
+    _point(pg, release.first - 1, release, info)
     shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -287,13 +286,11 @@ def _point(
     previous: int,
     release: Release,
     info: dict,
-    con: duckdb.DuckDBPyConnection,
-    bucket: Bucket,
 ) -> None:
     """Record the release's files for readers and move B to it, in one transaction: a reader
-    that sees B sees the files it needs."""
+    that sees B sees the files it needs. The release has been verified against the store."""
     with pg.transaction():
-        _record(pg, info, con, bucket)
+        _record(pg, info)
         moved = pg.execute(
             "UPDATE ingestion.heads SET verified = %s WHERE coalesce(verified, 0) = %s RETURNING 1",
             [release.last, previous],
@@ -305,20 +302,18 @@ def _point(
     log.info("B is batch %d (release %s)", release.last, release.id)
 
 
-def _record(pg: psycopg.Connection, info: dict, con: duckdb.DuckDBPyConnection, bucket: Bucket) -> None:
-    """Record a release and its files in the store (`ingestion.releases`, `release_files`), which
-    is all a reader of the archive reads of it. A release published before files carried their
-    quotes' distribution times has them read back from its objects."""
+def _record(pg: psycopg.Connection, info: dict) -> None:
+    """Record a verified release and its files in the store (`ingestion.releases`,
+    `release_files`), which is all a reader of the archive reads of it. The distribution times of
+    a late-events file's quotes come from the store: verification has shown the file holds
+    exactly the store's rows of its table, batches and day, so neither an object nor a claim in
+    the catalog decides where a reader looks for quotes."""
     pg.execute(
         "INSERT INTO ingestion.releases (last_batch, first_batch, release_id) VALUES (%s, %s, %s)",
         [info["last"], info["first"], info["release"]],
     )
-    tables = {table.name: table for table in lake.TABLES}
     for f in info["files"]:
-        if "quotes" in f:
-            quotes = f["quotes"]
-        else:
-            quotes = lake.quote_bounds(con, tables[f["table"]], f"s3://{bucket.name}/{f['key']}")
+        quotes = _late_quotes(pg, info, _day_number(f["day"])) if f["table"] == "late_events" else None
         pg.execute(
             "INSERT INTO ingestion.release_files (last_batch, table_name, day, object_key, rows, bytes,"
             " sha256, quotes_first_ns, quotes_last_ns) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
@@ -327,26 +322,44 @@ def _record(pg: psycopg.Connection, info: dict, con: duckdb.DuckDBPyConnection, 
         )
 
 
+def _late_quotes(pg: psycopg.Connection, info: dict, day: int) -> tuple[int, int] | None:
+    """The first and last distribution time of the late quotes of the release's batches whose
+    receipt falls on `day`: the quotes of its late_events file of that day."""
+    start, end = lake.day_bounds(day)
+    row = pg.execute(
+        "SELECT min(distributed_ns), max(distributed_ns) FROM market.late_events WHERE stream = 'quote'"
+        " AND batch_id BETWEEN %s AND %s AND chunk_time >= %s AND chunk_time < %s",
+        [info["first"], info["last"], start, end],
+    ).fetchone()
+    return None if row is None or row[0] is None else (row[0], row[1])
+
+
 def _record_missing(pg: psycopg.Connection, con: duckdb.DuckDBPyConnection, bucket: Bucket) -> None:
     """Record every release up to B that the store does not hold yet: those published before
-    the store kept releases (migration 7). Each is recorded as its catalog snapshot records it."""
+    the store kept releases (migration 7). Each is verified against the store first, objects and
+    rows, as of its own catalog snapshot: a catalog restored from another history must not be
+    recorded for readers."""
     verified, _ = _heads(pg)
     row = pg.execute("SELECT coalesce(max(last_batch), 0) FROM ingestion.releases").fetchone()
     recorded = row[0] if row else 0
     if recorded >= verified:
         return
-    newest = {info["last"]: info for info in lake.releases(con)}
+    newest = {info["last"]: (snapshot, info) for snapshot, info in lake.releases(con)}
     last = recorded
     while last < verified:
-        info = next((i for i in newest.values() if i["first"] == last + 1 and i["last"] <= verified), None)
-        if info is None:
+        found = next(
+            ((s, i) for s, i in newest.values() if i["first"] == last + 1 and i["last"] <= verified), None
+        )
+        if found is None:
             raise Refused(
                 f"the catalog holds no release from batch {last + 1}, below B (batch {verified});"
                 " restore the catalog backup of the release B names"
             )
+        snapshot, info = found
+        _verify(pg, con, bucket, snapshot, info)
         with pg.transaction():
-            _record(pg, info, con, bucket)
-        log.info("release %s recorded for readers", info["release"])
+            _record(pg, info)
+        log.info("release %s verified and recorded for readers", info["release"])
         last = info["last"]
 
 

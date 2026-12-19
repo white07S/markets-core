@@ -242,21 +242,6 @@ def write_parquet(con: duckdb.DuckDBPyConnection, select: str, path: Path) -> No
     con.execute(f"COPY ({select}) TO {_literal(str(path))} (FORMAT parquet, COMPRESSION zstd)")
 
 
-def quote_bounds(
-    con: duckdb.DuckDBPyConnection, table: Table, location: Path | str
-) -> tuple[int, int] | None:
-    """The first and last distribution time of the quotes in a late_events file (a path, or an
-    s3:// URL), which is partitioned by receipt: a reader of quotes by distribution time finds
-    the file by them. None for another table, or a file without quotes."""
-    if table.name != "late_events":
-        return None
-    row = con.execute(
-        f"SELECT min(distributed_ns), max(distributed_ns) FROM read_parquet({_literal(str(location))})"
-        " WHERE stream = 'quote'"
-    ).fetchone()
-    return None if row is None or row[0] is None else (row[0], row[1])
-
-
 def commit(con: duckdb.DuckDBPyConnection, files: Iterable[tuple[str, str]], release: str, info: dict) -> int:
     """Add the uploaded files (table, s3:// URL) and the release's row in `lake.releases` to the
     catalog in one snapshot tagged with the release, and return the snapshot's id. The row makes
@@ -303,12 +288,13 @@ def _rollback(con: duckdb.DuckDBPyConnection) -> None:
         pass  # a failed COMMIT has already ended the transaction
 
 
-def releases(con: duckdb.DuckDBPyConnection) -> list[dict]:
-    """Every release this program committed, oldest first, as its snapshot records it."""
+def releases(con: duckdb.DuckDBPyConnection) -> list[tuple[int, dict]]:
+    """Every release this program committed, oldest first: its snapshot and what it records."""
     rows = con.execute(
-        "SELECT commit_extra_info FROM lake.snapshots() WHERE author = ? ORDER BY snapshot_id", [AUTHOR]
+        "SELECT snapshot_id, commit_extra_info FROM lake.snapshots() WHERE author = ? ORDER BY snapshot_id",
+        [AUTHOR],
     ).fetchall()
-    return [json.loads(row[0]) for row in rows]
+    return [(row[0], json.loads(row[1])) for row in rows]
 
 
 def latest_release(con: duckdb.DuckDBPyConnection) -> tuple[int, dict] | None:

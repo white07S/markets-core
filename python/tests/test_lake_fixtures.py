@@ -122,12 +122,3 @@ def test_the_fixture_is_what_the_publisher_writes(table, tmp_path):
     )
     rows = "SELECT * FROM read_parquet(?)"
     assert con.execute(rows, [str(committed)]).fetchall() == con.execute(rows, [str(written)]).fetchall()
-
-
-def test_quote_bounds_cover_the_quotes_of_a_late_file(tmp_path):
-    con = duckdb.connect()
-    late, trades = lake.TABLES[2], lake.TABLES[1]
-    path = tmp_path / "late.parquet"
-    lake.write_parquet(con, select(late), path)
-    assert lake.quote_bounds(con, late, path) == (T0 + 5 * S, T0 + 5 * S)
-    assert lake.quote_bounds(con, trades, path) is None
