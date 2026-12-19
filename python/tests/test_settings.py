@@ -119,7 +119,28 @@ def test_the_full_example_sets_every_option():
     assert conninfo_to_dict(s.archive.database_url)["user"] == "markets_archive"
     assert conninfo_to_dict(s.archive.database_url)["password"] == "example-archive-password"
     assert conninfo_to_dict(s.database_url)["password"] == "example-password"
-    assert conninfo_to_dict(s.database_url)["sslmode"] == "require"
+    # database.ca_file: libpq checks the chain against it, and the host name.
+    for url in (s.database_url, s.archive.database_url):
+        assert conninfo_to_dict(url)["sslmode"] == "verify-full"
+        assert conninfo_to_dict(url)["sslrootcert"] == str(EXAMPLES / "database-ca.pem")
+
+
+@pytest.mark.parametrize(
+    "url, message",
+    [
+        ("postgresql:///m?sslmode=disable", "database.ca_file: needs TLS"),
+        ("postgresql:///m?sslrootcert=other.pem", "database.ca_file: database.url names sslrootcert"),
+    ],
+)
+def test_a_ca_file_is_refused_where_it_contradicts_the_url(tmp_path, url, message):
+    (tmp_path / "ca.pem").write_text("-----BEGIN CERTIFICATE-----\n")
+    with pytest.raises(SettingsError, match=message):
+        load(write(tmp_path, f'[database]\nurl = "{url}"\nca_file = "ca.pem"\n'), {})
+
+
+def test_a_ca_file_that_is_not_there_is_refused(tmp_path):
+    with pytest.raises(SettingsError, match="database.ca_file: no file at"):
+        load(write(tmp_path, '[database]\nurl = "postgresql:///m"\nca_file = "nowhere.pem"\n'), {})
 
 
 @pytest.mark.parametrize("name", ["bundled-db.toml", "external-db.toml"])

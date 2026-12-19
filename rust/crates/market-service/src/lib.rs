@@ -101,7 +101,7 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
 /// # Errors
 /// The database cannot be reached, or refuses the migration.
 pub fn migrate(settings: &Settings) -> Result<(), Box<dyn std::error::Error>> {
-    let database = Database::new(settings.database.clone(), None)?;
+    let database = Database::new(settings.database.clone(), settings.database_ca.clone(), None)?;
     let mut client = database.connect()?;
     market_store::migrate(&mut client)?;
     Ok(())
@@ -182,8 +182,12 @@ pub fn run(settings: &Settings) -> Result<(), Failure> {
 /// # Errors
 /// [`Failure`]: the engine could not start, or a worker failed.
 pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
-    let database =
-        Database::new(settings.database.clone(), Some(database::STATEMENT_TIMEOUT)).map_err(Failure::Tls)?;
+    let database = Database::new(
+        settings.database.clone(),
+        settings.database_ca.clone(),
+        Some(database::STATEMENT_TIMEOUT),
+    )
+    .map_err(Failure::Tls)?;
     let server = tiny_http::Server::http(settings.listen)
         .map_err(|error| Failure::Listen(format!("cannot listen on {}: {error}", settings.listen)))?;
     let collector = Collector::new(&settings.collector).map_err(Failure::Feed)?;

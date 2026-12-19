@@ -461,6 +461,7 @@ is refused. Error messages and the programs' logs never show a secret's value.
 |---|---|---|---|---|
 | `database.url` | string | required | PostgreSQL with TimescaleDB, as a libpq URL or `key=value` string, without a password or any other secret | `"postgresql://markets@db.example.com:5432/markets?sslmode=require"` |
 | `database.password_env` | string | unset | the environment variable that holds the database password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` | `"MARKETS_DATABASE_PASSWORD"` |
+| `database.ca_file` | string | unset | a PEM file of the certificate authorities the server's certificate must chain to (for a server whose certificate a private CA signed), checked with its host name; unset, `markets-engine` trusts the Mozilla roots. The Python programs give it to libpq as `sslrootcert` with `sslmode=verify-full`, so `database.url` must not name `sslrootcert` or `sslmode=disable` | `"database-ca.pem"` |
 | `collector.feeds` | list of strings | unset | the feeds to collect and show, from `trq-uk-pre`, `trq-uk-post`, `trq-eu-pre`, `trq-eu-post`, `lse-pre`, `lse-post`, `echo-uk-post`, `echo-eu-post`; unset, all of them | `["lse-pre", "lse-post", "trq-uk-pre", "trq-uk-post"]` |
 | `collector.round_seconds` | integer, 1 to 3600 | `30` | seconds between two rounds; each round asks the feed's catalogue for new files | `60` |
 | `collector.recheck_days` | integer, 1 to 7 | `2` | UTC days including today in which to recheck claimed files for corrections | `1` |

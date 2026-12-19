@@ -106,13 +106,14 @@ impl Database {
     /// The store `config` names, with the deadlines above where `config` sets none, and the
     /// server's `statement_timeout` set to `statement_timeout` when given (`None` for a
     /// migration, which takes as long as it takes). With `sslmode=prefer` or `require`, the
-    /// server's certificate is verified against the Mozilla roots (`webpki-roots`) and its host
-    /// name, which is stricter than libpq's `require`.
+    /// server's certificate is verified against `ca` (`database.ca_file`), or else the Mozilla
+    /// roots (`webpki-roots`), and its host name: libpq's `verify-full`.
     ///
     /// # Errors
     /// The TLS provider supports none of the safe protocol versions (never for this build).
     pub fn new(
         mut config: postgres::Config,
+        ca: Option<rustls::RootCertStore>,
         statement_timeout: Option<Duration>,
     ) -> Result<Self, rustls::Error> {
         let per_host = *config.get_connect_timeout().unwrap_or(&CONNECT_TIMEOUT);
@@ -137,9 +138,9 @@ impl Database {
         }
         let hosts = config.get_hosts().len().max(config.get_hostaddrs().len()).max(1);
         let deadline = per_host.saturating_mul(u32::try_from(hosts).unwrap_or(u32::MAX));
-        let roots = rustls::RootCertStore {
+        let roots = ca.unwrap_or_else(|| rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
+        });
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn the_deadlines_are_set_where_the_url_sets_none() {
-        let database = Database::new(config(5432, ""), Some(Duration::from_secs(60))).unwrap();
+        let database = Database::new(config(5432, ""), None, Some(Duration::from_secs(60))).unwrap();
         assert_eq!(
             database.config.get_connect_timeout(),
             Some(&Duration::from_secs(10))
@@ -298,7 +299,7 @@ mod tests {
         assert_eq!(database.deadline, Duration::from_secs(10));
 
         let theirs = "&connect_timeout=3&tcp_user_timeout=5000&keepalives_idle=7&options=-c%20statement_timeout%3D5min";
-        let database = Database::new(config(5432, theirs), Some(Duration::from_secs(60))).unwrap();
+        let database = Database::new(config(5432, theirs), None, Some(Duration::from_secs(60))).unwrap();
         assert_eq!(
             database.config.get_connect_timeout(),
             Some(&Duration::from_secs(3))
@@ -317,7 +318,7 @@ mod tests {
         // A migration has no statement deadline; two hosts have one connect deadline each.
         let mut two = config(5432, "&connect_timeout=2");
         two.host("127.0.0.2");
-        let database = Database::new(two, None).unwrap();
+        let database = Database::new(two, None, None).unwrap();
         assert_eq!(database.config.get_options(), None);
         assert_eq!(database.deadline, Duration::from_secs(4));
     }
@@ -327,7 +328,7 @@ mod tests {
     #[test]
     fn a_server_that_never_answers_fails_the_attempt_at_its_deadline() {
         let (listener, port) = listener();
-        let database = Database::new(config(port, "&connect_timeout=1"), None).unwrap();
+        let database = Database::new(config(port, "&connect_timeout=1"), None, None).unwrap();
         let held = thread::scope(|scope| {
             let accepted = scope.spawn(|| listener.accept().unwrap().0);
             let error = database.connect().err().unwrap();
@@ -353,7 +354,7 @@ mod tests {
 
     #[test]
     fn attempts_beyond_the_bound_fail_at_once() {
-        let database = Database::new(config(5432, ""), None).unwrap();
+        let database = Database::new(config(5432, ""), None, None).unwrap();
         database.attempts.store(MAX_ATTEMPTS, Ordering::SeqCst);
         let error = database.connect().err().unwrap();
         assert!(matches!(error, ConnectError::Busy), "{error}");
@@ -398,7 +399,7 @@ mod tests {
             ("53300", false), // too many connections
         ] {
             let (server, port) = refusing_server(code);
-            let database = Database::new(config(port, "&connect_timeout=5"), None).unwrap();
+            let database = Database::new(config(port, "&connect_timeout=5"), None, None).unwrap();
             let error = database.connect().err().unwrap();
             server.join().unwrap();
             assert_eq!(error.is_refusal(), refusal, "{code}: {error}");

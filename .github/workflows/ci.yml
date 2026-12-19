@@ -4,7 +4,8 @@
 # its database tests against TimescaleDB in a service container, and its latency benchmark run
 # on synthetic data; the Python bindings (rust/crates/market-py) are built into a wheel and
 # tested the same way; the explorer (web/) is type-checked and built; the reference-data SQL and
-# its tests run on PostgreSQL 17; and the failure drills (docs/DRILLS.md) run, one job each.
+# its tests run on PostgreSQL 17; the engine connects over TLS to a server whose certificate a
+# CA of the job's own signed; and the failure drills (docs/DRILLS.md) run, one job each.
 name: ci
 
 on:
@@ -124,6 +125,66 @@ jobs:
           echo "MARKETS_DRILL_EVICT=$PWD/.venv/bin/markets-evict" >> "$GITHUB_ENV"
       - name: Drill ${{ matrix.drill }}
         run: cargo test --locked -p market-service --test drills -- --ignored --exact --nocapture ${{ matrix.drill }}
+
+  # The engine over TLS to a real server (rust/crates/market-service/tests/tls.rs): a CA and a
+  # server certificate for localhost made here, PostgreSQL started with them and a pg_hba.conf
+  # that accepts TCP logins over TLS only. The engine must connect when database.ca_file names
+  # the CA, and be refused with the Mozilla roots, for another host name, and without TLS.
+  tls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: A CA, and a server certificate it signs for localhost
+        run: |
+          dir="$RUNNER_TEMP/tls"; mkdir -p "$dir"; cd "$dir"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+            -subj "/CN=CI Test CA" -keyout ca.key -out ca.crt \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+            -subj "/CN=localhost" -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > server.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile server.ext -out server.crt
+          printf 'local all all trust\nhostssl all all all scram-sha-256\nhostnossl all all all reject\n' > pg_hba.conf
+          echo "MARKETS_TEST_TLS_CA=$dir/ca.crt" >> "$GITHUB_ENV"
+      - name: PostgreSQL with TLS only, on the loopback interface
+        run: |
+          # The server's key must belong to the server's user; the files are copied in and
+          # handed to it before the image's own entrypoint starts the server.
+          docker run --detach --name tls-db --publish 127.0.0.1:5433:5432 \
+            --env POSTGRES_PASSWORD=postgres --volume "$RUNNER_TEMP/tls:/in:ro" --entrypoint sh \
+            timescale/timescaledb:2.32.3-pg17 -c '
+              mkdir -p /tls && cp /in/server.crt /in/server.key /in/pg_hba.conf /tls/ &&
+              chown -R postgres /tls && chmod 600 /tls/server.key &&
+              exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/server.crt \
+                -c ssl_key_file=/tls/server.key -c hba_file=/tls/pg_hba.conf'
+          for _ in $(seq 60); do
+            if docker exec tls-db pg_isready -h localhost -U postgres >/dev/null 2>&1 \
+              && [ "$(docker exec tls-db psql -U postgres -Atc 'SHOW ssl')" = on ]; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs tls-db; echo "::error::the server did not start with TLS within 60 seconds"; exit 1
+      - name: cargo test --test tls
+        env:
+          MARKETS_TEST_TLS_DATABASE_URL: postgresql://postgres@localhost:5433/postgres?sslmode=require
+          MARKETS_TEST_TLS_PASSWORD: postgres
+        run: cargo test --locked -p market-service --test tls -- --nocapture
+      - name: Server log
+        if: always()
+        run: docker logs tls-db 2>&1 | tail -50
 
   python:
     runs-on: ubuntu-24.04

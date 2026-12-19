@@ -27,6 +27,8 @@ fn the_full_example_sets_the_engines_options() {
         postgres::config::SslMode::Require
     );
     assert_eq!(settings.database.get_password(), Some(&b"example"[..]));
+    // database.ca_file, read at start: its one certificate is the only root.
+    assert_eq!(settings.database_ca.map(|roots| roots.len()), Some(1));
     // Without the variable it names, it is refused.
     let error = Settings::load(&repository("examples/full.toml"), None, |_| None).unwrap_err();
     assert!(error.0.contains("database.password_env"), "{error}");
@@ -57,5 +59,42 @@ fn the_smoke_feed_parses_without_a_refused_row() {
         let parsed = market_ingest::parse(&feed, FileVersionId::new(1).unwrap(), &bytes).unwrap();
         assert!(!parsed.events.is_empty(), "{name}: {:?}", parsed.rejections);
         assert!(parsed.rejections.is_empty(), "{name}: {:?}", parsed.rejections);
+    }
+}
+
+#[test]
+fn a_ca_file_is_read_at_start_and_refused_naming_the_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("markets.toml");
+    let load = |url: &str, ca: &str| {
+        fs::write(
+            &config,
+            format!("[database]\nurl = \"{url}\"\nca_file = \"{ca}\"\n"),
+        )
+        .unwrap();
+        Settings::load(&config, None, |_| None).map_err(|error| error.0)
+    };
+    let url = "postgresql://markets@db.example.com/markets";
+    fs::copy(repository("examples/database-ca.pem"), dir.path().join("ca.pem")).unwrap();
+    // Relative to the configuration file.
+    assert_eq!(load(url, "ca.pem").unwrap().database_ca.unwrap().len(), 1);
+    fs::write(dir.path().join("empty.pem"), "no certificate here\n").unwrap();
+    fs::write(
+        dir.path().join("broken.pem"),
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    for (url, ca, says) in [
+        (url, "missing.pem", "database.ca_file: cannot read "),
+        (url, "empty.pem", "database.ca_file: "),
+        (url, "broken.pem", "database.ca_file: "),
+        (
+            "postgresql://markets@db.example.com/markets?sslmode=disable",
+            "ca.pem",
+            "database.ca_file: needs TLS",
+        ),
+    ] {
+        let error = load(url, ca).unwrap_err();
+        assert!(error.contains(says), "{ca}: {error}");
     }
 }

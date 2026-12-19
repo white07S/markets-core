@@ -16,7 +16,7 @@ use market_core::{IdError, UtcNanos};
 use market_ingest::{Clock, Dmd, Landing, Ledger, Report, Scheduler, Source};
 
 pub use http::{Http, HttpLimits};
-pub use settings::{DEFAULT_DMD_URL, DEFAULT_USER_AGENT, Settings, SettingsError};
+pub use settings::{DEFAULT_DMD_URL, DEFAULT_USER_AGENT, Settings, SettingsError, local_path};
 
 /// The system's clock: the one place the collector reads the time.
 #[derive(Debug, Clone, Copy, Default)]

@@ -129,10 +129,34 @@ class Database(_Section):
         examples=["MARKETS_DATABASE_PASSWORD"],
     )
 
+    ca_file: Line | None = Field(
+        default=None,
+        description="a PEM file of the certificate authorities the server's certificate must chain "
+        "to (for a server whose certificate a private CA signed), checked with its host name; "
+        "unset, `markets-engine` trusts the Mozilla roots. The Python programs give it to libpq as "
+        "`sslrootcert` with `sslmode=verify-full`, so `database.url` must not name `sslrootcert` "
+        "or `sslmode=disable`",
+        examples=["database-ca.pem"],
+    )
+
     @field_validator("url")
     @classmethod
     def _no_secret(cls, url: str) -> str:
         return _conninfo(url, "database.password_env")
+
+    @model_validator(mode="after")
+    def _one_ca(self) -> "Database":
+        if self.ca_file is not None:
+            parts = conninfo_to_dict(self.url)
+            if "sslrootcert" in parts:
+                raise ValueError(
+                    "database.ca_file: database.url names sslrootcert too; give the CA once, here"
+                )
+            if parts.get("sslmode") == "disable":
+                raise ValueError(
+                    "database.ca_file: needs TLS, which sslmode=disable in database.url turns off"
+                )
+        return self
 
 
 class Collector(_Section):
@@ -571,6 +595,13 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         return value
 
     password = secret("database.password_env", config.database.password_env)
+    # The CA reaches libpq as `sslrootcert`, with `sslmode=verify-full`: the chain and the host
+    # name are checked, as the engine checks them.
+    ca = None
+    if config.database.ca_file is not None:
+        ca = local("database.ca_file", config.database.ca_file)
+        if not ca.is_file():
+            raise SettingsError(f"database.ca_file: no file at {ca}")
     openfigi_key = header_secret("names.openfigi_key_env", config.names.openfigi_key_env)
     s3 = None
     if store := config.s3:
@@ -585,7 +616,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
     if config.archive:
         if s3 is None:
             raise SettingsError("archive: needs the [s3] section, the bucket it publishes to")
-        archive = _archive(config.archive, config.database.url, password, secret, local)
+        archive = _archive(config.archive, config.database.url, password, secret, local, ca)
     evict = None
     if config.evict:
         if archive is None:
@@ -598,8 +629,9 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
             password,
             secret,
         )
+        _check_own_url("evict.url", config.evict.url, ca)
         evict = EvictSettings(
-            database_url=make_conninfo(url, password=evict_password) if evict_password else url,
+            database_url=_with(url, evict_password, ca),
             keep_days=config.evict.keep_days,
             lock_timeout_seconds=config.evict.lock_timeout_seconds,
         )
@@ -607,9 +639,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
     if theme and not theme.is_file():
         raise SettingsError(f"api.theme_css: no file at {theme}")
     return Settings(
-        database_url=make_conninfo(config.database.url, password=password)
-        if password
-        else config.database.url,
+        database_url=_with(config.database.url, password, ca),
         originals_dir=local("originals.dir", config.originals.dir),
         s3=s3,
         archive=archive,
@@ -639,12 +669,32 @@ def _login(
     return url, secret(key, password_env)
 
 
-def _archive(archive: Archive, database_url: str, password: str, secret, local) -> ArchiveSettings:
+def _with(url: str, password: str, ca: Path | None) -> str:
+    """`url` with the password and the CA (`database.ca_file`), when there are any."""
+    extra = {"password": password} if password else {}
+    if ca is not None:
+        extra.update(sslrootcert=str(ca), sslmode="verify-full")
+    return make_conninfo(url, **extra) if extra else url
+
+
+def _check_own_url(key: str, url: str | None, ca: Path | None) -> None:
+    """A login of its own is in the same database, so `database.ca_file` applies to it too."""
+    if ca is None or url is None:
+        return
+    parts = conninfo_to_dict(url)
+    if "sslrootcert" in parts:
+        raise SettingsError(f"{key}: names sslrootcert; database.ca_file gives the CA")
+    if parts.get("sslmode") == "disable":
+        raise SettingsError(f"{key}: sslmode=disable, but database.ca_file asks for TLS")
+
+
+def _archive(archive: Archive, database_url: str, password: str, secret, local, ca) -> ArchiveSettings:
     url, password = _login(
         archive.url, archive.password_env, "archive.password_env", database_url, password, secret
     )
+    _check_own_url("archive.url", archive.url, ca)
     return ArchiveSettings(
-        database_url=make_conninfo(url, password=password) if password else url,
+        database_url=_with(url, password, ca),
         catalog_schema=archive.catalog_schema,
         work_dir=local("archive.work_dir", archive.work_dir),
         duckdb_threads=archive.duckdb_threads,

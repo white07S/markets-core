@@ -143,7 +143,7 @@ impl Settings {
                 "collector.dmd_url",
                 c.string("dmd_url")?.unwrap_or(DEFAULT_DMD_URL),
             )?,
-            originals_dir: local(
+            originals_dir: local_path(
                 "originals.dir",
                 originals.string("dir")?.unwrap_or("originals"),
                 base,
@@ -233,8 +233,17 @@ fn http_url(key: &str, value: &str) -> Result<String, SettingsError> {
     Ok(value.trim_end_matches('/').to_owned())
 }
 
-/// A path from the file: `~` is `home`, a relative path is taken from `base`.
-fn local(key: &str, value: &str, base: &Path, home: Option<&Path>) -> Result<PathBuf, SettingsError> {
+/// A path from the file at `key`: `~` is `home`, a relative path is taken from `base` (the
+/// file's directory).
+///
+/// # Errors
+/// Empty, `~user`, or `~` without a known home directory; the message names `key`.
+pub fn local_path(
+    key: &str,
+    value: &str,
+    base: &Path,
+    home: Option<&Path>,
+) -> Result<PathBuf, SettingsError> {
     if value.trim().is_empty() {
         return Err(SettingsError(format!("{key}: must not be empty")));
     }

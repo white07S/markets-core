@@ -13,6 +13,8 @@ use std::str::FromStr;
 use market_collector::SettingsError;
 use market_collector::document::{Document, Section};
 use postgres::config::{SslMode, SslNegotiation};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
 
 /// The port `engine.port` defaults to.
 pub const DEFAULT_PORT: u16 = 8100;
@@ -24,6 +26,9 @@ pub struct Settings {
     pub collector: market_collector::Settings,
     /// The database to connect to, password included.
     pub database: postgres::Config,
+    /// The certificates of `database.ca_file`, the only ones the server's may chain to; `None`
+    /// for the Mozilla roots.
+    pub database_ca: Option<rustls::RootCertStore>,
     /// Where the health and metrics endpoints listen (`engine.host`, `engine.port`).
     pub listen: SocketAddr,
 }
@@ -33,6 +38,10 @@ impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
             .field("collector", &self.collector)
+            .field(
+                "database_ca",
+                &self.database_ca.as_ref().map(rustls::RootCertStore::len),
+            )
             .field("listen", &self.listen)
             .finish_non_exhaustive()
     }
@@ -72,9 +81,13 @@ impl Settings {
     ) -> Result<Self, SettingsError> {
         let collector = market_collector::Settings::parse(text, base, home)?;
         let file = Document::parse(text)?;
+        let section = file.required("database")?;
+        let database = database(section, &env)?;
+        let database_ca = database_ca(section, &database, base, home)?;
         Ok(Self {
             collector,
-            database: database(file.required("database")?, &env)?,
+            database,
+            database_ca,
             listen: listen(file.section("engine"))?,
         })
     }
@@ -87,7 +100,7 @@ fn database(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<postgres::Config, SettingsError> {
     let refuse = |key: &str, why: &str| SettingsError(format!("database.{key}: {why}"));
-    section.only(&["url", "password_env"])?;
+    section.only(&["url", "password_env", "ca_file"])?;
     let url = section.required_string("url")?;
     if url.trim().is_empty() {
         return Err(refuse("url", "must not be empty"));
@@ -147,6 +160,42 @@ fn database(
         config.application_name("markets-engine");
     }
     Ok(config)
+}
+
+/// The certificate authorities of `database.ca_file`, read and checked at start: a PEM file of
+/// one or more certificates, which TLS needs (not `sslmode=disable`).
+fn database_ca(
+    section: Section<'_>,
+    config: &postgres::Config,
+    base: &Path,
+    home: Option<&Path>,
+) -> Result<Option<rustls::RootCertStore>, SettingsError> {
+    let refuse = |why: String| SettingsError(format!("database.ca_file: {why}"));
+    let Some(value) = section.string("ca_file")? else {
+        return Ok(None);
+    };
+    let path = market_collector::local_path("database.ca_file", value, base, home)?;
+    if config.get_ssl_mode() == SslMode::Disable {
+        return Err(refuse(
+            "needs TLS, which sslmode=disable in database.url turns off".to_owned(),
+        ));
+    }
+    let text = fs::read(&path).map_err(|error| refuse(format!("cannot read {}: {error}", path.display())))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(&text) {
+        let certificate = certificate
+            .map_err(|_| refuse(format!("{} is not a file of PEM certificates", path.display())))?;
+        roots.add(certificate).map_err(|error| {
+            refuse(format!(
+                "{}: a certificate is not usable: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    if roots.is_empty() {
+        return Err(refuse(format!("{} holds no PEM certificate", path.display())));
+    }
+    Ok(Some(roots))
 }
 
 /// The address rules the PostgreSQL client applies only when it connects, checked here so a

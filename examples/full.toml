@@ -8,6 +8,9 @@
 url = "postgresql://markets@db.example.com:5432/markets?sslmode=require"
 # The environment variable that holds the password. Leave it out to use PGPASSWORD or ~/.pgpass.
 password_env = "MARKETS_DATABASE_PASSWORD"
+# The certificate authorities (PEM) the server's certificate must chain to, when a private CA
+# signed it. Leave it out to trust the Mozilla roots.
+ca_file = "database-ca.pem"
 
 [collector]
 # The feeds to collect and show; all eight when left out.

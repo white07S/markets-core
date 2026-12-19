@@ -49,8 +49,9 @@ place).
   without `sslmode=require`, `sslmode=require` without a host name). The password
   comes from `database.password_env`, or else from `PGPASSWORD`; `~/.pgpass` is not read. With
   `sslmode=prefer` (the default) or `require`, the server's certificate is verified against the
-  Mozilla roots and its host name, which is stricter than libpq: a server with a self-signed
-  certificate needs `sslmode=disable` on a network you trust.
+  certificates of `database.ca_file` (a PEM file, read at start), or else the Mozilla roots, and
+  its host name, as libpq's `verify-full` does: a server whose certificate a private CA signed
+  needs that CA in `database.ca_file`.
 - Deadlines, the engine's defaults where `database.url` sets none: a connection attempt as a
   whole (TCP, TLS and the login) ends after `connect_timeout` (10 s) per host, also against a
   server that accepts and then says nothing; the kernel closes a connection whose peer stops
@@ -130,5 +131,10 @@ every retry with its error. Errors from PostgreSQL never hold the password.
   interface is taken in end to end until Q = I = 2, with
   rows in the event and serving tables, both versions' availability observed, the originals
   kept, and the metrics read back.
+- `tests/tls.rs`, with `MARKETS_TEST_TLS_DATABASE_URL` (CI's `tls` job starts a server whose
+  certificate a CA of its own signed, accepting TCP logins over TLS only): the engine connects
+  over TLS when `database.ca_file` names the CA, with its statement deadline in force; the
+  Mozilla roots and another host name are refused, and so is a login without TLS, as a
+  refusal no retry changes.
 - `tests/drills.rs`: the failure drills of [docs/DRILLS.md](../../../docs/DRILLS.md), ignored by
   default and run by name, one CI job each.
