@@ -128,7 +128,7 @@ jobs:
       - name: Replay, gated
         run: |
           status=0
-          uv run markets-bench run --rounds 30 --fail-over "$BENCH_FAIL_OVER" --json "$RUNNER_TEMP/bench.json" \
+          uv run markets-bench run --rounds 30 --require-every-call --fail-over "$BENCH_FAIL_OVER" --json "$RUNNER_TEMP/bench.json" \
             > "$RUNNER_TEMP/bench.md" || status=$?
           cat "$RUNNER_TEMP/bench.md"
           {
@@ -136,15 +136,15 @@ jobs:
             cat "$RUNNER_TEMP/bench.md"
           } >> "$GITHUB_STEP_SUMMARY"
           exit $status
-      - name: Replay while a further day is taken in
+      - name: Replay while further days are taken in
         if: ${{ !cancelled() }}
         run: |
           status=0
-          uv run markets-bench run --rounds 10 --load-days 1 --minutes 120 --instruments 300 \
+          uv run markets-bench run --rounds 10 --require-every-call --load-days 2 --minutes 120 --instruments 300 \
             > "$RUNNER_TEMP/bench-load.md" || status=$?
           cat "$RUNNER_TEMP/bench-load.md"
           {
-            echo "### Latency, CI runner, while taking in a day (only failed calls fail it)"
+            echo "### Latency, CI runner, while taking in days (latency not gated)"
             cat "$RUNNER_TEMP/bench-load.md"
           } >> "$GITHUB_STEP_SUMMARY"
           exit $status

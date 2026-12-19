@@ -24,7 +24,7 @@ HTTP and serialisation, not only the database.
 | `rows` | `/feeds/{feed}/rows?day=&limit=200` | the first page of rows as published | 50 ms |
 | `rows_next` | `…/rows?cursor=<next>` | the next page, by cursor | 50 ms |
 | `rows_last` | `…/rows?cursor=<last>` | the last page of the day, by cursor | 50 ms |
-| `rows_instrument` | `…/rows?isin=&currency=` | one instrument's rows | 50 ms |
+| `rows_instrument` | `…/rows?isin=&currency=&limit=100` | one instrument's rows, a page of the instrument panel | 50 ms |
 | `instruments_page` | `/feeds/{feed}/instruments?sort=&desc=false&offset=100` | the second page, in another order | 50 ms |
 | `candles` | `/feeds/{feed}/candles?isin=&interval=1m` | one instrument's chart | 50 ms |
 | `feeds` | `/feeds` | the feeds and the days each holds | 100 ms |
@@ -88,6 +88,7 @@ uv run markets-bench run --url http://127.0.0.1:8000 --rounds 50 --json bench.js
 | `--warmup N` | unmeasured rounds before them | 1 |
 | `--json PATH` | also write the report as JSON | |
 | `--fail-over FACTOR` | exit 1 when a call's p95 exceeds FACTOR times its target; `1` holds every call to its target | none |
+| `--require-every-call` | exit 1 when a call was never measured | off |
 | `--load-days N` | take in N further synthetic days meanwhile (below) | none |
 | `--timeout S` | seconds one call may take before it counts as failed | 30 |
 
@@ -104,14 +105,21 @@ It prints one row per call:
 `feeds`. A call is skipped when what it follows from is missing: `rows_next` when the first page
 was the whole day, `candles` and `rows_instrument` when the day has no instruments. A call that
 fails (an HTTP error status, a timeout, an answer that is not JSON) is counted under `errors`
-and not timed, and makes the run exit 1. So does a run in which nothing could be timed.
+and not timed, and makes the run exit 1, including the first `/feeds` that chooses the days. So
+does a run whose measured rounds visited no feed-day (the API listed none), and, with
+`--require-every-call`, a run in which some call was never measured, so a run cannot pass on
+`/feeds` alone. `--fail-over` compares the unrounded p95; the table shows it rounded. The
+reasons a run failed are printed after the table.
 
 Percentiles are nearest-rank: p95 of 40 answers is the 38th fastest. With few answers it
 moves a lot from run to run; use more rounds for numbers you want to compare.
 
 The JSON holds the same per call (`call`, `target_ms`, `n`, `p50_ms`, `p95_ms`, `max_ms`,
-`within_target`, `errors` as a list of messages), and `ok`, `fail_over`, `rounds`, `warmup`
-and, with `--load-days`, `loaded_meanwhile` (files and rows taken in while measuring).
+`within_target`, `errors` as a list of messages), and `ok`, `failure` (the reasons, empty when
+ok), `fail_over`, `rounds`, `warmup`, `visits` (feed-days visited in measured rounds),
+`unmeasured` (calls never measured), `rounds_under_load` (null without a load) and, with
+`--load-days`, `loaded_meanwhile` (files and rows taken in by the end of the last measured
+round).
 
 ### While data is being taken in
 
@@ -119,9 +127,12 @@ Taking files in competes with reading for the database, so latency during ingest
 measuring on its own. Two ways:
 
 - `markets-bench run --load-days N` takes in N synthetic days after the newest one held (with
-  the generator's `--instruments`, `--minutes` and `--feeds`) in a thread while it replays, and
-  stops between two files when the replay ends. It writes to the database `markets.toml` names,
-  with the same refusals as `generate`.
+  the generator's `--instruments`, `--minutes` and `--feeds`) in a thread. The thread starts
+  with the first measured round, after the warm-up, and is stopped between two files when the
+  last one ends. A measured round counts as under load when the thread was still writing both
+  before its first call and after its last; unless every measured round was, the run exits 1,
+  since its numbers would mix loaded and unloaded requests. Give it enough days to outlast the
+  rounds. It writes to the database `markets.toml` names, with the same refusals as `generate`.
 - Run `markets-bench run` against an API whose collector is running. Nothing is written.
 
 The replay picks its days from those the API listed when it started, so a day being filled
@@ -131,11 +142,13 @@ meanwhile is only read if it was listed then.
 
 The `bench` job of `.github/workflows/ci.yml` generates 5 days of two feeds, 120 minutes and
 300 instruments into its own TimescaleDB container, starts the API, and runs 30 rounds with
-`--fail-over 2`: it fails when a call fails or when a p95 is more than twice its target. Shared
+`--fail-over 2 --require-every-call`: it fails when a call fails or is never measured, or when
+a p95 is more than twice its target. Shared
 runners vary too much to hold calls to the targets themselves; on them every call's p95 has
 been well under its target, so twice the target is a slowdown of several times, such as a
 query that stopped using its index. A second run of 10 rounds
-takes in a further day meanwhile and fails only on a failed call. Both tables are in the job's
+takes in up to two further days meanwhile, and fails on a failed or unmeasured call or when the
+load did not span every round, not on latency. Both tables are in the job's
 summary.
 
 Those are the numbers of a CI runner on a small synthetic database. They say whether a change

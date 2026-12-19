@@ -104,7 +104,8 @@ def test_an_unreachable_api_is_an_error_per_call():
 
     client = httpx.Client(transport=httpx.MockTransport(refuse), base_url="http://api.example.com")
     samples = bench.replay(client, rounds=1, warmup=0)
-    assert samples.errors["feeds"] == ["/feeds: ConnectError"]
+    # The first listing, then the round's own.
+    assert samples.errors["feeds"] == ["/feeds: ConnectError"] * 2
     assert not any(samples.times.values())
 
 
@@ -117,7 +118,7 @@ def test_percentiles_are_nearest_rank():
 
 
 def samples_at(ms: float) -> bench.Samples:
-    s = bench.Samples()
+    s = bench.Samples(rounds=10, visits=20)
     for name in bench.TARGETS:
         s.times[name] = [ms / 1000] * 20
     return s
@@ -147,3 +148,98 @@ def test_minutes_beyond_the_day_are_refused(capsys):
     with pytest.raises(SystemExit):
         bench.main(["generate", "--days", "1", "--minutes", str(bench.MAX_MINUTES + 1)])
     assert "at most 960" in capsys.readouterr().err
+
+
+class FirstFeedsFail(FakeApi):
+    """Answers 503 to the first /feeds, then as FakeApi."""
+
+    def __call__(self, request):
+        if request.url.path == "/api/feeds" and not any(u.path == "/api/feeds" for u in self.seen):
+            self.seen.append(request.url)
+            return httpx.Response(503, text="starting")
+        return super().__call__(request)
+
+
+def test_a_failed_discovery_fails_the_run_though_later_calls_answer():
+    samples = bench.replay(fake_client(FirstFeedsFail()), rounds=3, warmup=0)
+    result = bench.report(samples, fail_over=None)
+    assert not result["ok"]
+    assert samples.errors["feeds"] == ["/feeds: HTTP 503"]
+
+
+class NoDays(FakeApi):
+    def __call__(self, request):
+        if request.url.path == "/api/feeds":
+            self.seen.append(request.url)
+            return httpx.Response(200, json=[{"id": "lse-pre", "kind": "pre", "days": []}])
+        return super().__call__(request)
+
+
+def test_an_api_without_days_fails_the_run():
+    result = bench.report(bench.replay(fake_client(NoDays()), rounds=3, warmup=0), fail_over=None)
+    assert not result["ok"] and result["visits"] == 0
+
+
+class OnePage(FakeApi):
+    """Rows that fit one page: no next page to ask for."""
+
+    def __call__(self, request):
+        if request.url.path.endswith("/rows"):
+            self.seen.append(request.url)
+            return httpx.Response(200, json={"parts": [], "next": None, "prev": None, "last": "L"})
+        return super().__call__(request)
+
+
+def test_every_call_can_be_required():
+    samples = bench.replay(fake_client(OnePage()), rounds=2, warmup=0)
+    assert samples.times["rows_next"] == []
+    assert bench.report(samples, fail_over=None)["ok"]
+    result = bench.report(samples, fail_over=None, require_every_call=True)
+    assert not result["ok"] and result["unmeasured"] == ["rows_next"]
+
+
+def test_one_instruments_rows_are_asked_a_page_as_the_explorer_does():
+    api = FakeApi()
+    bench.replay(fake_client(api), rounds=1, warmup=0)
+    sizes = {u.params["limit"] for u in api.seen if u.path.endswith("/rows") and "isin" in u.params}
+    assert sizes == {"100"}
+
+
+def test_the_gate_compares_p95_before_rounding():
+    s = bench.Samples(rounds=10, visits=20)
+    s.times["coverage"] = [0.020004] * 20  # 20.004 ms: over twice the 10 ms target
+    assert not bench.report(s, fail_over=2)["ok"]
+
+
+class FakeLoad:
+    """A load that is started by the replay and stays active for `calls` requests after."""
+
+    def __init__(self, api: FakeApi, calls: int):
+        self.api, self.calls, self.started_after = api, calls, None
+        self.files = 0
+
+    def start(self) -> None:
+        self.started_after = len(self.api.seen)
+
+    def active(self) -> bool:
+        return self.started_after is not None and len(self.api.seen) - self.started_after < self.calls
+
+
+def test_the_load_starts_when_measuring_does_and_overlap_is_counted_per_round():
+    api = FakeApi()
+    # Discovery and one warm-up round (feeds, then two visits of 11 calls) come before the load.
+    load = FakeLoad(api, calls=30)
+    samples = bench.replay(fake_client(api), rounds=3, warmup=1, load=load)
+    assert load.started_after == 1 + 1 + 2 * 11
+    # A round is 23 calls: the first is wholly under load, the second only begins under it.
+    assert samples.rounds_under_load == 1
+    result = bench.report(samples, fail_over=None)
+    assert not result["ok"] and result["failure"] == [
+        "the load spanned 1 of 3 measured rounds; give it more days, or measure fewer rounds"
+    ]
+
+
+def test_a_load_over_every_measured_round_passes():
+    api = FakeApi()
+    samples = bench.replay(fake_client(api), rounds=3, warmup=1, load=FakeLoad(api, calls=10_000))
+    assert samples.rounds_under_load == 3 and bench.report(samples, fail_over=None)["ok"]

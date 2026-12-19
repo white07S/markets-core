@@ -20,11 +20,12 @@ import math
 import random
 import sys
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from time import perf_counter
+from typing import Protocol
 
 import httpx
 import psycopg
@@ -202,10 +203,24 @@ def next_days(conn: psycopg.Connection, feeds: list[Feed], n: int) -> list[date]
 
 @dataclass
 class Samples:
-    """What one run measured: per call, the seconds each answer took, and the failures."""
+    """What one run measured: per call, the seconds each answer took, and the failures; how many
+    feed-days the measured rounds visited; and, when a load ran, how many measured rounds it
+    spanned from their first call to their last."""
 
     times: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in TARGETS})
     errors: dict[str, list[str]] = field(default_factory=lambda: {name: [] for name in TARGETS})
+    rounds: int = 0
+    visits: int = 0
+    rounds_under_load: int | None = None
+
+
+class Load(Protocol):
+    """Writing that a replay measures under: started when the measured rounds begin, active
+    while it is still writing."""
+
+    def start(self) -> None: ...
+
+    def active(self) -> bool: ...
 
 
 def _hhmm(minute: int) -> str:
@@ -268,7 +283,7 @@ class Replay:
             one["currency"] = currency or ""
         if isin:
             self.get("candles", f"{base}/candles", one | {"interval": "1m"})
-            self.get("rows_instrument", f"{base}/rows", one | {"limit": 200})
+            self.get("rows_instrument", f"{base}/rows", one | {"limit": 100})  # as the explorer's panel
         page = self.get("rows", f"{base}/rows", {"day": d, "limit": 200}) or {}
         if page.get("next"):
             self.get("rows_next", f"{base}/rows", {"day": d, "limit": 200, "cursor": page["next"]})
@@ -283,19 +298,31 @@ def _minute_of(hhmmss: str | None) -> int | None:
     return int(h) * 60 + int(m)
 
 
-def replay(client: httpx.Client, rounds: int, warmup: int = 1, seed: int = 0) -> Samples:
+def replay(
+    client: httpx.Client, rounds: int, warmup: int = 1, seed: int = 0, load: Load | None = None
+) -> Samples:
     """`warmup` unmeasured rounds, then `rounds` measured ones. A round asks for the feeds, then
     visits one day of each feed that holds any, chosen at random (`seed`) from those listed when
-    the run began."""
-    samples = Samples()
+    the run began; a failure of that first listing is recorded like any other. `load`, if given,
+    is started just before the first measured round, and each measured round is counted as
+    under load when the load was active both before its first call and after its last."""
+    samples = Samples(rounds=rounds)
     rng = random.Random(seed)
-    listed = Replay(client, Samples(), measure=False).feeds()
+    listed = Replay(client, samples, measure=False).feeds()
     with_days = [f for f in listed if f.get("days")]
     for r in range(warmup + rounds):
-        player = Replay(client, samples, measure=r >= warmup)
+        measured = r >= warmup
+        if measured and r == warmup and load is not None:
+            load.start()
+            samples.rounds_under_load = 0
+        loaded_before = load is not None and load.active()
+        player = Replay(client, samples, measure=measured)
         player.feeds()
         for feed in with_days:
             player.visit(feed, rng.choice(feed["days"]))
+            samples.visits += measured
+        if measured and loaded_before and load.active():
+            samples.rounds_under_load += 1
     return samples
 
 
@@ -308,29 +335,53 @@ def percentile(values: list[float], p: float) -> float:
     return ordered[max(0, math.ceil(p / 100 * len(ordered)) - 1)]
 
 
-def report(samples: Samples, fail_over: float | None) -> dict:
+def report(samples: Samples, fail_over: float | None, require_every_call: bool = False) -> dict:
     """Per call: the number of answers, p50, p95 and the slowest in ms, its target, whether p95
-    is within it, and the failures. `ok` is false when a call failed, or when `fail_over` is
-    given and a p95 exceeds that many times its target (the gate CI uses)."""
-    calls, ok = [], True
+    is within it, and the failures. `ok` is false, with the reasons in `failure`, when a call
+    failed; when no feed-day was visited (nothing listed, or the listing failed); with
+    `fail_over`, when a p95 exceeds that many times its target (the gate CI uses); with
+    `require_every_call`, when a call was never measured; and when a load ran but did not span
+    every measured round. Limits are compared with the unrounded times."""
+    calls, failure = [], []
     for name, target in TARGETS.items():
         times = [t * 1000 for t in samples.times[name]]
-        p95 = round(percentile(times, 95), 2) if times else None
+        p95 = percentile(times, 95) if times else None
         calls.append(
             {
                 "call": name,
                 "target_ms": target,
                 "n": len(times),
                 "p50_ms": round(percentile(times, 50), 2) if times else None,
-                "p95_ms": p95,
+                "p95_ms": None if p95 is None else round(p95, 2),
                 "max_ms": round(max(times), 2) if times else None,
                 "within_target": None if p95 is None else p95 <= target,
                 "errors": samples.errors[name],
             }
         )
-        if samples.errors[name] or (fail_over is not None and p95 is not None and p95 > fail_over * target):
-            ok = False
-    return {"ok": ok, "fail_over": fail_over, "calls": calls}
+        if samples.errors[name]:
+            failure.append(f"{name}: {len(samples.errors[name])} failed")
+        if fail_over is not None and p95 is not None and p95 > fail_over * target:
+            failure.append(f"{name}: p95 {p95:.2f} ms is over {fail_over:g} times its target of {target} ms")
+    if samples.visits == 0:
+        failure.append("no feed-day was visited: the API listed no feed with days, or the listing failed")
+    unmeasured = [c["call"] for c in calls if c["n"] == 0]
+    if require_every_call and unmeasured:
+        failure.append(f"never measured: {', '.join(unmeasured)}")
+    if samples.rounds_under_load is not None and samples.rounds_under_load < samples.rounds:
+        failure.append(
+            f"the load spanned {samples.rounds_under_load} of {samples.rounds} measured rounds;"
+            " give it more days, or measure fewer rounds"
+        )
+    return {
+        "ok": not failure,
+        "failure": failure,
+        "fail_over": fail_over,
+        "rounds": samples.rounds,
+        "visits": samples.visits,
+        "rounds_under_load": samples.rounds_under_load,
+        "unmeasured": unmeasured,
+        "calls": calls,
+    }
 
 
 def table(result: dict) -> str:
@@ -438,39 +489,62 @@ def _parser() -> argparse.ArgumentParser:
         metavar="N",
         help="meanwhile take in N further synthetic days into the database markets.toml names",
     )
+    run.add_argument(
+        "--require-every-call",
+        action="store_true",
+        help="exit 1 when a call was never measured (such as rows_next when every day fits one page)",
+    )
     run.add_argument("--timeout", type=float, default=30, help="seconds one call may take (default 30)")
     return parser
 
 
-def _load_in_background(args: argparse.Namespace) -> Callable[[], Loaded]:
-    """Starts taking in `args.load_days` further days in a thread. Returns the function that stops
-    it (between two files), waits for it and says what it took in."""
+class Loader:
+    """Takes in further synthetic days (`generate`) in a thread, from `start` until it has taken
+    in all of them or `finish` stops it between two files."""
+
+    def __init__(
+        self, conn: psycopg.Connection, feeds: list[Feed], days: list[date], args: argparse.Namespace
+    ):
+        check_target(conn, feeds, days)  # refuse before measuring, not in the thread
+        self.loaded = Loaded()
+        self._stop, self._done = threading.Event(), threading.Event()
+
+        def work() -> None:
+            try:
+                generate(
+                    conn, feeds, days, args.instruments, args.minutes, args.seed, self._stop, self.loaded
+                )
+                self._done.set()
+            finally:  # an error is printed by the thread, and `finish` fails the run
+                conn.close()
+
+        self._thread = threading.Thread(target=work, name="markets-bench-load", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def active(self) -> bool:
+        return self._thread.is_alive()
+
+    def finish(self) -> Loaded:
+        self._stop.set()
+        if self._thread.ident is not None:
+            self._thread.join()
+        if not self._done.is_set():
+            raise SystemExit("markets-bench: taking in the synthetic days failed (above)")
+        return self.loaded
+
+
+def _loader(args: argparse.Namespace) -> Loader:
     settings = load_or_exit()
     logs.setup(settings.secrets())
     feeds = _feeds(args.feeds, settings.feeds)
     conn = db.connect(settings.database_url)
-    days = next_days(conn, feeds, args.load_days)
-    check_target(conn, feeds, days)  # refuse before measuring, not in the thread
-    stop, loaded, done = threading.Event(), Loaded(), threading.Event()
-
-    def work() -> None:
-        try:
-            generate(conn, feeds, days, args.instruments, args.minutes, args.seed, stop, loaded)
-            done.set()
-        finally:  # an error is printed by the thread, and `finish` fails the run
-            conn.close()
-
-    thread = threading.Thread(target=work, name="markets-bench-load", daemon=True)
-    thread.start()
-
-    def finish() -> Loaded:
-        stop.set()
-        thread.join()
-        if not done.is_set():
-            raise SystemExit("markets-bench: taking in the synthetic days failed (above)")
-        return loaded
-
-    return finish
+    try:
+        return Loader(conn, feeds, next_days(conn, feeds, args.load_days), args)
+    except NotSynthetic as e:
+        conn.close()
+        raise SystemExit(f"markets-bench: {e}") from None
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -491,25 +565,23 @@ def main(argv: list[str] | None = None) -> None:
         )
         return
 
-    finish = None
-    if args.load_days:
-        try:
-            finish = _load_in_background(args)
-        except NotSynthetic as e:
-            raise SystemExit(f"markets-bench: {e}") from None
+    loader = _loader(args) if args.load_days else None
     with httpx.Client(base_url=args.url, timeout=args.timeout) as client:
-        samples = replay(client, args.rounds, args.warmup, args.seed)
-    result = report(samples, args.fail_over)
-    result |= {"rounds": args.rounds, "warmup": args.warmup}
-    if finish is not None:
-        loaded = finish()
-        result["loaded_meanwhile"] = {"files": loaded.files, "rows": loaded.rows}
+        samples = replay(client, args.rounds, args.warmup, args.seed, loader)
+    result = report(samples, args.fail_over, args.require_every_call) | {"warmup": args.warmup}
+    if loader is not None:
+        # What was taken in by the end of the last measured round; the load started with the first.
+        during = Loaded(loader.loaded.files, loader.loaded.rows)
+        loader.finish()
+        result["loaded_meanwhile"] = {"files": during.files, "rows": during.rows}
     print(table(result))
-    if finish is not None:
-        print(f"\nTaken in while measuring: {loaded.files} files, {loaded.rows} rows.")
-    if not any(c["n"] for c in result["calls"]):
-        print("\nNo call was measured: the API lists no feed with days.", file=sys.stderr)
-        result["ok"] = False
+    if loader is not None:
+        print(
+            f"\nTaken in while measuring: {during.files} files, {during.rows} rows;"
+            f" the load spanned {samples.rounds_under_load} of {samples.rounds} measured rounds."
+        )
+    for reason in result["failure"]:
+        print(f"markets-bench: {reason}", file=sys.stderr)
     if args.json:
         args.json.write_text(json.dumps(result, indent=2) + "\n")
     if not result["ok"]:
