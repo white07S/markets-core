@@ -1464,7 +1464,7 @@ def test_a_receipt_follows_an_original_loaded_while_it_was_verified(conn, tmp_pa
         S3Settings("example-originals", "https://storage.example.com", "us-east-1", "i", "s")
     )
 
-    def upload(key, path, digest, size, *, put_at, earlier_put):
+    def upload(key, path, digest, size, *, put_at):
         ingest.store(conn, original)
         return digest
 

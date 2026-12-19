@@ -239,9 +239,11 @@ the same length and, when present, the same `x-amz-meta-sha256`. A store that re
 local bytes, as it does for a single-part PUT without encryption by a KMS key, and an object
 written by the uploader must carry `x-amz-meta-sha256` (metadata names are compared without
 case). Before its first PUT of an original it records `put_at`. Only an object from before that
-PUT may lack the metadata, and is then verified by length and `ETag` alone: one that answers the
-first try of the first PUT with 412, or one whose `Last-Modified` is more than an hour before
-`put_at` (the hour allows for the store's clock and the database's to differ). Then it records
+PUT may lack the metadata, and is then verified by length and `ETag` alone: one whose
+`Last-Modified` is more than an hour before `put_at` (the hour allows for the store's clock and
+the database's to differ). A 412 alone proves nothing, as another uploader's PUT may have
+overtaken ours. An object without metadata written less than an hour before `put_at` stays
+pending; after that hour, set the row's `put_at` to null and the next round verifies it. Then it records
 `uploaded_at` and `remote_sha256` in `files`, `file_versions` or `unloaded_originals` (files
 that failed to load); when such a file loads later, these and `put_at` move with it. It never
 replaces an existing object. Transient errors trigger retries with backoff. Unverified files

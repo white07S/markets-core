@@ -56,7 +56,7 @@ def test_signed_put_rewinds_and_backs_off_before_verifying_head(bucket, tmp_path
         return AWSResponse(request.url, 200, headers, raw)
 
     bucket.client.meta.events.register("before-send.s3", respond)
-    bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT, earlier_put=False)
+    bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT)
     assert calls == ["PUT", "PUT", "HEAD"]
     assert len(sleeps) == 1 and sleeps[0] >= 0
     assert path.read_bytes() == CONTENT
@@ -103,7 +103,7 @@ def test_a_successful_put_is_insufficient_without_a_matching_head(bucket, tmp_pa
         stub.add_response("put_object", {})
         stub.add_response("head_object", head)
         with pytest.raises(OSError, match=error):
-            bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT, earlier_put=False)
+            bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT)
         stub.assert_no_pending_responses()
     assert path.read_bytes() == CONTENT
 
@@ -199,6 +199,20 @@ def test_an_object_without_metadata_written_near_an_earlier_put_of_ours_is_not_r
     conn = database(record)
     uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
     assert store.puts == [KEY] and recorded(conn) == []
+
+
+def test_a_put_that_overtook_our_first_put_is_not_taken_for_an_older_object(bucket, tmp_path):
+    """This uploader claimed the first PUT and paused; another read that put_at, sent its PUT
+    first, and the store kept no metadata. The 412 to this uploader's first try then proves
+    nothing about the object's age."""
+    store = FakeS3(bucket, checksums=False)
+    store.objects[KEY] = (CONTENT, {})
+    store.modified[KEY] = PUT_AT
+    _, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
+    conn = database(uploads.Record("files", "lse-pre", NAME, DAY, digest, len(CONTENT), False, None))
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert store.puts == [KEY] and marked(conn) == [("lse-pre", NAME, digest)]
+    assert recorded(conn) == []
 
 
 def test_an_object_from_before_the_metadata_verifies_after_a_put_was_lost(bucket, tmp_path):
@@ -299,7 +313,7 @@ def test_metadata_names_are_compared_without_case(bucket, tmp_path):
     with Stubber(bucket.client) as stub:
         stub.add_response("put_object", {})
         stub.add_response("head_object", head)
-        assert bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT, earlier_put=False) == digest
+        assert bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT) == digest
 
 
 def test_a_new_upload_the_store_kept_without_metadata_is_not_recorded(bucket, tmp_path):
@@ -317,7 +331,7 @@ def test_a_different_object_under_the_key_is_refused_and_kept(bucket, tmp_path, 
     store.objects[KEY] = (other, {})
     path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
     with pytest.raises(OSError, match="SHA-256 different|ETag is not the MD5"):
-        bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT, earlier_put=False)
+        bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT)
     assert store.objects[KEY] == (other, {})
 
 
@@ -326,7 +340,7 @@ def test_local_bytes_that_no_longer_match_the_digest_are_never_sent(bucket, tmp_
     path, digest = originals.keep(tmp_path, "lse-pre", str(DAY), NAME, CONTENT)
     path.write_bytes(CONTENT.upper())
     with pytest.raises(OSError, match="local SHA-256"):
-        bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT, earlier_put=False)
+        bucket.upload(KEY, path, digest, len(CONTENT), put_at=PUT_AT)
     assert store.puts == []
 
 

@@ -35,11 +35,8 @@ class Bucket:
             ),
         )
 
-    def upload(
-        self, key: str, path: Path, digest: str, size: int, *, put_at: datetime, earlier_put: bool
-    ) -> str:
-        """`put_at`: when the first PUT of this object was recorded. `earlier_put`: a PUT of
-        this object may have been sent before, in an earlier round."""
+    def upload(self, key: str, path: Path, digest: str, size: int, *, put_at: datetime) -> str:
+        """`put_at`: when the first PUT of this object was recorded, before any was sent."""
         md5 = local_md5(path, digest)
         with path.open("rb") as body:
             try:
@@ -57,11 +54,10 @@ class Bucket:
                 # The previous PUT may have succeeded before its response or the DB update was lost.
                 if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                     raise
-                # An object that predates our writes may predate x-amz-meta-sha256 too. A 412 to
-                # the first try of our first PUT proves that; after a retried, failed or unsent
-                # PUT only the object's age can, when the store stamped it well before put_at.
-                first = not earlier_put and error.response["ResponseMetadata"].get("RetryAttempts") == 0
-                return self.verify(key, digest, size, md5, legacy=first, written_before=put_at)
+                # An object that predates our writes may predate x-amz-meta-sha256 too. Only its
+                # age shows that: whatever try or round of ours got the 412, another uploader's
+                # PUT, sent after put_at was claimed, may have overtaken it.
+                return self.verify(key, digest, size, md5, legacy=False, written_before=put_at)
         return self.verify(key, digest, size, md5, legacy=False)
 
     def verify(
@@ -77,8 +73,8 @@ class Bucket:
         """Return the verified SHA-256. Without the store's SHA-256, trust the ETag of a
         single-part PUT, which is the MD5 of its bytes; `md5` was computed from the same
         local bytes as `digest`. Only an object which may predate `x-amz-meta-sha256` may lack
-        that metadata then: a `legacy` one, or one whose Last-Modified is more than
-        CLOCK_MARGIN before `written_before`."""
+        that metadata then: any object when `legacy` (a read-only check, which cannot know),
+        or one whose Last-Modified is more than CLOCK_MARGIN before `written_before`."""
         head = self.client.head_object(Bucket=self.name, Key=key, ChecksumMode="ENABLED")
         if head.get("ContentLength") != size:
             raise OSError(f"{key}: S3 size missing or different")

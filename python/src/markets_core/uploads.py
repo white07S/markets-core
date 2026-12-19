@@ -74,9 +74,7 @@ def upload_pending(conn: psycopg.Connection, root: Path, bucket: Bucket, stop: t
                     put_at = _claim_first_put(conn, row)
                     if put_at is None:
                         continue
-                remote = bucket.upload(
-                    key, path, row.sha256, row.bytes, put_at=put_at, earlier_put=row.put_at is not None
-                )
+                remote = bucket.upload(key, path, row.sha256, row.bytes, put_at=put_at)
             except (OSError, ValueError, BotoCoreError, ClientError) as error:
                 log.warning("%s %s %s: upload pending: %s", *after, error)
                 continue
@@ -89,8 +87,8 @@ def _one(conn: psycopg.Connection, query: sql.Composable, params: tuple) -> tupl
 
 
 def _claim_first_put(conn: psycopg.Connection, row: Record) -> datetime | None:
-    """Record the first PUT, committed before it is sent so that a later 412 cannot pass for
-    an older object. None when the row has moved (it loaded since the page was read) or another
+    """Record the first PUT, committed before any is sent, so that every object a PUT of ours
+    wrote is newer than put_at and none can pass for an older one. None when the row has moved (it loaded since the page was read) or another
     uploader claimed it first: that PUT may be in the bucket already, and only the next
     round, which reads its put_at, can tell."""
     claimed = _one(
