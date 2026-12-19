@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        drill: [archive_unavailable, database_unavailable, restart_mid_batch, corrupted_landing_file, eviction_interrupted]
+        drill: [archive_unavailable, database_unavailable, restart_mid_batch, corrupted_landing_file, eviction_interrupted, eviction_restored]
     defaults:
       run:
         working-directory: rust
@@ -114,9 +114,9 @@ jobs:
         with:
           workspaces: rust
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        if: matrix.drill == 'archive_unavailable' || matrix.drill == 'eviction_interrupted'
+        if: contains(fromJSON('["archive_unavailable", "eviction_interrupted", "eviction_restored"]'), matrix.drill)
       - name: markets-archive, markets-evict and DuckDB's extensions
-        if: matrix.drill == 'archive_unavailable' || matrix.drill == 'eviction_interrupted'
+        if: contains(fromJSON('["archive_unavailable", "eviction_interrupted", "eviction_restored"]'), matrix.drill)
         working-directory: python
         run: |
           uv sync --locked

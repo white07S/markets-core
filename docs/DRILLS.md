@@ -14,6 +14,7 @@ on every pull request.
 | `restart_mid_batch` | the engine is killed (SIGKILL) halfway through a commit, then halfway through a projection | no file is lost or committed twice; freshness is reported only once the committed state is recovered |
 | `corrupted_landing_file` | kept files are damaged on disk while the engine is stopped | a damaged file is refused and kept for review; no figure changes; the engine still becomes ready |
 | `eviction_interrupted` | `markets-evict` is killed (SIGKILL) halfway through dropping a day | the day is whole again and nothing is recorded; the next run evicts it; every answer read through the archive is unchanged, and the store alone refuses rather than answer without the rows |
+| `eviction_restored` | a report for a day already evicted arrives | the projector stops before it and projects nothing over the missing rows; `markets-evict --restore` puts the day back, the projector takes the report, the serving tables match the events, and the store and the archive answer alike; once released, the day is evicted again |
 
 ## Running them
 
@@ -33,9 +34,9 @@ database `markets_engine_test`, the store's roles (`markets_ingest`, `markets_re
 exists. A drill asked for without it fails rather than skips. Run together (`-- --ignored`),
 the drills take turns.
 
-`archive_unavailable` and `eviction_interrupted` also run `markets-archive`: set
-`MARKETS_DRILL_ARCHIVE` to its path, with the DuckDB extensions installed beforehand;
-`eviction_interrupted` runs `markets-evict` too, from `MARKETS_DRILL_EVICT`:
+`archive_unavailable`, `eviction_interrupted` and `eviction_restored` also run
+`markets-archive`: set `MARKETS_DRILL_ARCHIVE` to its path, with the DuckDB extensions installed
+beforehand; the eviction drills run `markets-evict` too, from `MARKETS_DRILL_EVICT`:
 
 ```sh
 (cd python && uv sync && uv run markets-archive --install-extensions)
@@ -147,8 +148,10 @@ counts in no figure, unless no version of that file was committed before.
 The engine takes in two files (I = Q = 2); their batches are dated a day back, and
 `markets-archive` publishes them to an S3 stand-in in the drill, which holds objects in memory
 (B = 2); the stand-in keeps one version per object and Object Lock retention, and the run puts
-each file's version under retention (`archive.retain_days = 30`). `markets-evict` runs with
-`evict.keep_days = 1`, logged in with the `markets_evict` role. The drill checks that:
+each file's version under retention (`archive.retain_days = 30`) and backs up the catalog.
+The release is then recorded as verified two days earlier, past the overlap period.
+`markets-evict` runs with `evict.keep_days = 1` and `evict.overlap_days = 1`, logged in with the
+`markets_evict` role. The drill checks that:
 
 - the query layer answers the day's quotes and trades the same from the store alone and through
   the archive (`market_archive::Lake` reading the stand-in), naming release 2;
@@ -163,3 +166,22 @@ each file's version under retention (`archive.retain_days = 30`). `markets-evict
   B = 2, the answers through the archive are exactly those of before, a reader of the store alone
   gets `ReadError::Evicted` instead of an answer without the rows, and the engine is still
   ready.
+
+### Eviction restored
+
+Set up as the eviction drill (above), and the day is evicted (B = 2). The feed then publishes a
+third file: one report of the same day, published four minutes after the others. The drill
+checks that:
+
+- the engine commits it (I = 3) and the projector stops before it (Q stays 2, checked again
+  after a pause): its minute is on the evicted day, whose rows the store no longer holds;
+- `markets-evict --dry-run --restore 2026-01-05` says the day would be restored and changes
+  nothing;
+- `markets-evict --restore 2026-01-05` puts the day's quotes and reports back from the release
+  files, and marks the eviction restored;
+- the projector then applies the third batch (Q = 3); the serving tables hold what the events
+  say (latest quote and trade, minute counts, effective trade minutes); the store answers the
+  six reports, and through the archive (release 2 and batch 3 from the store) every answer is
+  the same;
+- once the next nightly run releases batch 3, `markets-evict` evicts the day again (B = 3), and
+  the answers through the archive are still those.

@@ -351,14 +351,50 @@ holds the release head's row exclusively: every reader of the
 recent store locks that row before its snapshot, so no reader is in a snapshot that still needs
 the rows (this is the lease of section 8 for the recent store), and none starts one until the
 drop commits. The drop and `ingestion.evictions` (day and B at the drop) commit together. The
-highest B recorded there is how far the recent store no longer holds every row of its batches:
+highest B of the evictions in force there (not restored) is how far the recent store no longer holds every row of its batches:
 it refuses to read them, so only a release answers for them. The serving tables are kept, and
 the projector refuses a batch that would recompute an evicted day rather than recompute it from
 incomplete rows (late quotes count by the distribution times their release recorded, since they
 are kept on the day they were received); a correction to an evicted day therefore stops the
-projection until the day can be rebuilt. **Open:** rebuilding such a day's serving rows from the release plus the
-newer events (section 6). Not checked yet: catalog backups, reconciliation defects and an
-overlap period; `evict.keep_days` stands for the warm retention and the overlap.
+projection until the day is restored.
+
+**Decided** for what eviction checks besides the files (`market.eviction_hold`, migration 10;
+the store refuses the drop itself on any of them):
+
+- **Overlap:** every release holding rows of the day was recorded as verified at least
+  `evict.overlap_days` ago (a day at least, never off), by the store's clock
+  (`ingestion.releases.recorded_ns`, which the publisher cannot set). `evict.keep_days` is the
+  warm retention.
+- **Backed up:** the release B names has a catalog backup, recorded by the publisher
+  (`ingestion.catalog_backups`); `markets-evict` checks it out in S3 (manifest bytes as
+  recorded, every listed file as uploaded) before any day, and stops on one that does not.
+- **No open reconciliation defect** touches the day: a file version held for review whose
+  logical file has rows on it (the review would withdraw or release them), an unresolved
+  identifier on one of its rows (the resolver reads the row), or a period of it whose coverage
+  is expected or a gap (its files may still come). Trade chains left orphan or unresolved are
+  the feed's data as observed and may never resolve, so they do not hold a day; a later report
+  that resolves one stops the projector and is handled by a restore.
+- **Not just restored:** a restored day stays until the projector has passed the ingestion head
+  of the moment it was restored, so the batch that asked for the restore is projected first.
+
+**Decided** for rebuilding an evicted day (`markets-evict --restore`, `market.restore_day`):
+the day's event rows are put back into the store from the release files that hold them, read in
+the version the archive retained and checked against their records, and the projector then
+recomputes as for any batch: from the release (now back in the store) plus the newer events,
+by its one set of rules, rather than by a second path that reads the archive. The store moves the
+staged rows only if the day is evicted, holds none of its rows up to the last batch its
+evictions reached, and every release's rows of the day are as many as its file; the caller
+compares the rows then in the store with the files, series by series, before it commits. Until
+the restore, nothing is marked pending: the projection stops, visible as I − Q. The
+evictions stay as a record, marked restored; the evicted marker of section 8 counts only
+evictions in force. A restored day is evicted again once a release holds every row of it.
+
+**Decided** for how long releases are kept and how they are read: for as long as the store
+records them, which is for good. `markets-archive` extends the retention of each recorded
+version to `archive.retain_days` from the run once less than half of it is left, after checking
+its bytes again, and fails rather than let it lapse when that option is unset. Every reader of a
+release file (`markets-evict`, `market-archive`) fetches the version recorded as retained, so a
+newer version or a delete marker under its key changes nothing.
 
 ## 10. Research from Python and Rust
 

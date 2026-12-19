@@ -1392,7 +1392,8 @@ impl MemoryS3 {
 
 /// The configuration of `markets-archive` and `markets-evict` for the scratch store and `s3`:
 /// the server's administrator publishes; eviction logs in as the same user with the role
-/// `markets_evict` only, keeps one day, and waits up to two minutes for its lock.
+/// `markets_evict` only, keeps one day, asks for an overlap period of one day (which
+/// [`age_releases`] lets pass), and waits up to two minutes for its lock.
 fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Option<String>) {
     let address = server_address(&scratch.config);
     let user = scratch.config.get_user().unwrap();
@@ -1419,7 +1420,7 @@ fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Op
              access_key_id_env = \"DRILL_S3_KEY_ID\"\nsecret_access_key_env = \"DRILL_S3_SECRET\"\n\
              [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\nretain_days = 30\n\
              [evict]\nurl = \"{url}&options=-c%20role%3Dmarkets_evict\"\n{password_env}\
-             keep_days = 1\nlock_timeout_seconds = 120\n",
+             keep_days = 1\noverlap_days = 1\nlock_timeout_seconds = 120\n",
             MemoryS3::BUCKET,
             s3.endpoint(),
             work.join("archive-work").display()
@@ -1427,6 +1428,16 @@ fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Op
     )
     .unwrap();
     (config, password)
+}
+
+/// As if every release recorded had been verified two days ago, past the overlap period.
+fn age_releases(admin: &mut Client) {
+    admin
+        .execute(
+            "UPDATE ingestion.releases SET recorded_ns = recorded_ns - 2 * 86400000000000",
+            &[],
+        )
+        .unwrap();
 }
 
 /// `program` (markets-archive or markets-evict) with `args`, under `config`, its standard
@@ -1585,6 +1596,7 @@ fn eviction_interrupted() {
             .unwrap()
             .get(0);
         assert_eq!(verified, Some(2));
+        age_releases(&mut admin);
 
         // What the store answers while it holds every row, and the same through the archive.
         let (quotes, trades) = warm_read(&scratch);
@@ -1658,6 +1670,163 @@ fn eviction_interrupted() {
             "{refused:?}"
         );
         assert_eq!(get(port, "/readyz").unwrap(), (200, "ready\n".to_owned()));
+
+        stop.stop();
+        assert!(engine.join().unwrap().is_ok());
+        feed_stop.stop();
+    });
+}
+
+/// A correction to an evicted day: a report published later for the day `markets-evict` has
+/// dropped stops the projector there (`ProjectError::Evicted`, visible as I − Q), and nothing
+/// is projected over the missing rows. `markets-evict --restore` puts the day back from the
+/// release files; the projector then takes the correction, the serving tables are what the
+/// events say, and the store answers as the release with the newer batch does. Once a release
+/// holds the correction, the day is evicted again, and the archive answers alike.
+#[test]
+#[ignore = "a failure drill: run it with --ignored (docs/DRILLS.md)"]
+fn eviction_restored() {
+    let program = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("eviction_restored needs {name}"))
+    };
+    let (archive, evict) = (program("MARKETS_DRILL_ARCHIVE"), program("MARKETS_DRILL_EVICT"));
+    let _turn = one_at_a_time();
+    let scratch = store();
+    let mut admin = scratch.admin();
+    let originals = tempfile::tempdir().unwrap();
+    let feed = Feed::new([PRE, POST]);
+    let feed_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = free_port();
+    let settings = drill_settings(
+        &feed_server,
+        originals.path(),
+        port,
+        scratch.as_login(LOGIN, PASSWORD),
+    );
+    let s3 = MemoryS3::start();
+    let work = tempfile::tempdir().unwrap();
+    let (config, password) = archive_config(&scratch, &s3, work.path());
+    let run = |program: &Path, args: &[&str], log: &str| {
+        let log = work.path().join(log);
+        let mut command = python_program(program, args, &config, password.as_deref(), &log);
+        let status = command.status().unwrap();
+        let said = format!(
+            "{}{}",
+            fs::read_to_string(log.with_extension("out")).unwrap(),
+            fs::read_to_string(&log).unwrap()
+        );
+        eprintln!("{}: {status}\n{said}", log.display());
+        (status, said)
+    };
+    // The nightly run, over batches committed (as if) a day earlier.
+    let publish = |admin: &mut Client, log: &str| {
+        admin
+            .execute(
+                "UPDATE ingestion.batches SET committed_ns = committed_ns - 86400000000000",
+                &[],
+            )
+            .unwrap();
+        let (status, _) = run(&archive, &[], log);
+        assert!(status.success(), "markets-archive publishes the release");
+        age_releases(admin);
+    };
+    let evictions = |admin: &mut Client| -> Vec<(i32, i64, bool)> {
+        admin
+            .query(
+                "SELECT day, through_batch, restored_ns IS NOT NULL FROM ingestion.evictions
+                  ORDER BY eviction_id",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    };
+    let day: i32 = 1_767_571_200 / 86_400;
+    // A sixth report of the day, published four minutes after the others, in a file of its own.
+    let late = (
+        "XLON-post-2026-01-05T10_05.csv",
+        POST.1
+            .lines()
+            .take(2)
+            .map(|line| line.replace("T-0001", "T-0006").replace("T10:01:00", "T10:05:00"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    );
+
+    let feed_stop = Stop::default();
+    let stop = Stop::default();
+    thread::scope(|scope| {
+        let stops = [&stop, &feed_stop];
+        let _stop_all = StopAll(&stops);
+        scope.spawn(|| feed.serve(&feed_server, &feed_stop));
+        let engine = scope.spawn(|| run_until(&settings, &stop));
+        eventually(60, "I = Q = 2", || {
+            (heads(&mut admin) == (Some(2), Some(2))).then_some(())
+        });
+        publish(&mut admin, "archive.log");
+        let (status, said) = run(&evict, &[], "evict.log");
+        assert!(
+            status.success() && said.contains(&format!("{DAY}: evicted")),
+            "{said}"
+        );
+        assert_eq!(event_rows(&mut admin), (0, 0, 0));
+        assert_eq!(evictions(&mut admin), [(day, 2, false)]);
+
+        // The correction is taken in, and not projected over the evicted day.
+        feed.publish(late.0, late.1.as_bytes());
+        eventually(120, "I = 3", || (heads(&mut admin).0 == Some(3)).then_some(()));
+        thread::sleep(Duration::from_secs(5));
+        assert_eq!(
+            heads(&mut admin),
+            (Some(3), Some(2)),
+            "Q stays before the evicted day"
+        );
+        assert_eq!(event_rows(&mut admin), (0, 1, 0));
+
+        // A dry run restores nothing; the restore puts the day back, and the projector goes on.
+        let (status, said) = run(&evict, &["--dry-run", "--restore", DAY], "restore-dry.log");
+        assert!(
+            status.success() && said.contains(&format!("{DAY}: would restore")),
+            "{said}"
+        );
+        assert_eq!(event_rows(&mut admin), (0, 1, 0));
+        let (status, said) = run(&evict, &["--restore", DAY], "restore.log");
+        assert!(status.success(), "{said}");
+        assert!(
+            said.contains(&format!("{DAY}: restored {} quote_events", rows(PRE.1))),
+            "{said}"
+        );
+        assert_eq!(evictions(&mut admin), [(day, 2, true)]);
+        eventually(120, "Q = 3 after the restore", || {
+            (heads(&mut admin) == (Some(3), Some(3))).then_some(())
+        });
+        assert_eq!(event_rows(&mut admin), (rows(PRE.1), rows(POST.1) + 1, 0));
+        assert_serving_matches_events(&scratch, &mut admin);
+        let (quotes, trades) = warm_read(&scratch);
+        let mut with_late: Vec<String> = POST_TRADES.iter().map(|&id| id.to_owned()).collect();
+        with_late.push("T-0006".to_owned());
+        assert_eq!(trade_ids(&trades), with_late);
+        let released = Some(market_core::BatchId::new(2).unwrap());
+        assert_eq!(
+            archive_read(&scratch, &s3),
+            (quotes.clone(), trades.clone(), released)
+        );
+
+        // Released, the day goes again, and the archive alone answers as the store did.
+        publish(&mut admin, "archive-2.log");
+        let (status, said) = run(&evict, &[], "evict-2.log");
+        assert!(
+            status.success() && said.contains(&format!("{DAY}: evicted")),
+            "{said}"
+        );
+        assert_eq!(event_rows(&mut admin), (0, 0, 0));
+        assert_eq!(evictions(&mut admin), [(day, 2, true), (day, 3, false)]);
+        let released = Some(market_core::BatchId::new(3).unwrap());
+        assert_eq!(archive_read(&scratch, &s3), (quotes, trades, released));
 
         stop.stop();
         assert!(engine.join().unwrap().is_ok());

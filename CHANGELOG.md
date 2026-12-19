@@ -34,6 +34,34 @@ no stable API: a minor version may change any public item, and the entry says ho
   statement deadline, `Database::connect` returns a `market_service::ConnectError`, and
   `market_service::Settings` has the field `database_ca`. `market_collector::local_path` is new. `market_ingest::LandingError` has the variant
   `Damaged`.
+- `markets-evict --restore YYYY-MM-DD`: puts an evicted day's event rows back into the store
+  from the release files that hold them (each read in the version the archive retained and
+  checked against its record), so that a correction to an evicted day, on which the projector
+  stops (`ProjectError::Evicted`), can be projected. The rows then in the store are compared
+  with the files, series by series, before the restore commits; `--dry-run` rolls it back. A
+  restored day is evicted again once a release holds every row of it.
+- `markets-evict` keeps a day while a release holding rows of it was verified less than the new
+  option `evict.overlap_days` ago (default 7, at least 1), while the release B names has no
+  catalog backup recorded, while an open reconciliation defect touches it (a file version held
+  for review, an unresolved identifier, coverage expected or a gap), or while the projector has
+  not caught up since the day was restored. It checks the recorded catalog backup out in S3
+  before any day, and stops (exit status 1) on one that does not.
+- `markets-archive` records the catalog backup of each release in the store, and keeps release
+  files for good: it extends a recorded version's Object Lock retention to
+  `archive.retain_days` once less than half of it is left. With retained files recorded, a run
+  without `archive.retain_days` fails rather than let their retention lapse.
+- `market-archive` reads each release file in the version recorded as retained, so a newer
+  version or a delete marker under its key no longer changes or fails a read. Breaking (Rust):
+  `Objects::get` takes the version (`Option<&str>`), and `market_store::release::ReleaseFile`
+  has the field `version`.
+- Store migration 10: `ingestion.releases.recorded_ns` (set by the store only; existing
+  releases count from the migration), `ingestion.catalog_backups`, `ingestion.restoring`,
+  `market.eviction_hold(day, overlap_days)` and `market.restore_day(day)`; evictions can be
+  marked restored (`restored_ns`, `restored_at_batch`) and only those in force count for
+  readers and the projector. Breaking: `market.evict_day` takes the overlap period as a third
+  argument (`market.evict_day(day, through, overlap_days)`), and `markets_publish` can no longer
+  set a release's `recorded_ns`.
+- Failure drill `eviction_restored`: a report for an evicted day, then a restore.
 
 ## [0.3.1] - 2026-12-19
 
