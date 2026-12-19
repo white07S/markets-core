@@ -1,0 +1,370 @@
+"""The archive against the store's own schema (the Rust migrations of market-store) in a
+database of its own, a fake S3 store on 127.0.0.1 that returns no SHA-256 on HEAD, and DuckDB.
+
+MARKETS_TEST_DATABASE_URL names a TimescaleDB server where these tests may create and drop the
+database `markets_archive_test` and the store's four roles. Unset, they are skipped; set, a
+server that cannot be reached is a failure. DuckDB's extensions must be installed beforehand
+(`markets-archive --install-extensions`); the tests never download them.
+"""
+
+import os
+import resource
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+from botocore.exceptions import ClientError
+from fake_s3 import FakeS3
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+from markets_core import archive, lake
+from markets_core.settings import ROOT, load
+
+URL = os.environ.get("MARKETS_TEST_DATABASE_URL")
+
+DATABASE = "markets_archive_test"
+ROLES = ("markets_ingest", "markets_read", "markets_publish", "markets_evict")
+MIGRATIONS = ROOT / "rust" / "crates" / "market-store" / "migrations"
+# The order of `MIGRATIONS` in rust/crates/market-store/src/lib.rs.
+ORDER = (
+    "002_ledger.sql",
+    "002_events.sql",
+    "002_serving.sql",
+    "002_roles.sql",
+    "003_ledger_writer.sql",
+    "004_projector.sql",
+)
+BUCKET = "example-archive"
+SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
+
+DAY_NS = 86_400 * 10**9
+JAN_5 = int(datetime(2026, 1, 5, tzinfo=UTC).timestamp()) * 10**9
+# Batches 1 and 2 are committed on 5 and 6 January, batch 3 on the 7th, the run's day.
+NOW = datetime(2026, 1, 7, 12, tzinfo=UTC)
+
+
+def store_sql() -> str:
+    """The store's schema as market_store::migrate applies it, without its version records."""
+    return "CREATE SCHEMA IF NOT EXISTS ingestion;\n" + "".join((MIGRATIONS / n).read_text() for n in ORDER)
+
+
+def test_the_migration_order_names_every_migration():
+    assert sorted(ORDER) == sorted(p.name for p in MIGRATIONS.glob("*.sql"))
+
+
+def admin() -> psycopg.Connection:
+    return psycopg.connect(URL, autocommit=True, connect_timeout=10)
+
+
+def drop(c: psycopg.Connection) -> None:
+    c.execute(f"DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)")
+    for role in ROLES:
+        c.execute(f"DROP ROLE IF EXISTS {role}")
+
+
+@pytest.fixture
+def store_url():
+    if not URL:
+        pytest.skip("MARKETS_TEST_DATABASE_URL is not set")
+    parts = conninfo_to_dict(URL) | {"dbname": DATABASE}
+    with admin() as c:
+        drop(c)
+        c.execute(f"CREATE DATABASE {DATABASE}")
+    url = make_conninfo(**parts)
+    with psycopg.connect(url) as c:
+        c.execute(store_sql())
+    yield url
+    with admin() as c:
+        drop(c)
+
+
+@pytest.fixture
+def s3():
+    fake = FakeS3(BUCKET)
+    yield fake
+    fake.close()
+
+
+@pytest.fixture
+def settings(tmp_path, store_url, s3, monkeypatch):
+    # botocore backs off between retries; the tests need not wait.
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    parts = conninfo_to_dict(store_url)
+    password = parts.pop("password", None)
+    env = SECRETS | ({"ARCHIVE_TEST_PASSWORD": password} if password else {})
+    path = tmp_path / "markets.toml"
+    path.write_text(
+        f"[database]\nurl = '{make_conninfo(**parts)}'\n"
+        + ("password_env = 'ARCHIVE_TEST_PASSWORD'\n" if password else "")
+        + f"[s3]\nbucket = '{BUCKET}'\nendpoint = '{s3.endpoint}'\nregion = 'us-east-1'\n"
+        "access_key_id_env = 'S3_ACCESS_KEY_ID'\nsecret_access_key_env = 'S3_SECRET_ACCESS_KEY'\n"
+        "[archive]\nwork_dir = 'work'\nduckdb_threads = 1\nduckdb_memory_mib = 256\n"
+    )
+    return load(path, env)
+
+
+def store(settings) -> psycopg.Connection:
+    return psycopg.connect(settings.database_url, autocommit=True)
+
+
+def add_batch(c: psycopg.Connection, batch: int, committed_ns: int, quotes=(), trades=(), late=()) -> None:
+    """One file version and its batch. A quote is (series, distributed_ns, bid, bid size); a trade
+    (series, published_ns, price, flags, digest); a late row (series, distributed_ns)."""
+    received = committed_ns - 10**9
+    version = c.execute(
+        "INSERT INTO ingestion.file_versions (feed_id, logical_name, sha256, header, received_ns,"
+        " available_ns, availability) VALUES ('example-feed', %s, sha256(%s::bytea), '{a,b}', %s, %s,"
+        " 'observed') RETURNING file_version_id",
+        [f"file-{batch}.csv", str(batch).encode(), received, received],
+    ).fetchone()[0]
+    c.execute(
+        "INSERT INTO ingestion.batches (batch_id, file_version_id, committed_ns, accepted, rejected, late)"
+        " VALUES (%s, %s, %s, %s, 0, %s)",
+        [batch, version, committed_ns, len(quotes) + len(trades) + len(late), len(late)],
+    )
+    line = 0
+    ranges = {}
+    for series, ns, bid, size in quotes:
+        line += 1
+        c.execute(
+            "INSERT INTO market.quote_events (chunk_time, batch_id, feed_id, series_id, file_version_id,"
+            " line, raw_line, source_sequence, received_ns, distributed_ns, bid, bid_unit, bid_notation,"
+            " bid_size) VALUES (market.floor_micros(%s), %s, 'example-feed', %s, %s, %s, %s,"
+            " 18446744073709551615, %s, %s, %s, 'EUR', 'MONE', %s)",
+            [ns, batch, series, version, line, f"Zürich;{bid};{line}", received, ns, bid, size],
+        )
+        ranges.setdefault((series, "quote"), []).append(ns)
+    for series, ns, price, flags, digest in trades:
+        line += 1
+        c.execute(
+            "INSERT INTO market.trade_reports (chunk_time, batch_id, feed_id, series_id, file_version_id,"
+            " line, raw_line, received_ns, published_ns, lifecycle, flags, price, price_unit, quantity,"
+            " line_digest) VALUES (market.floor_micros(%s), %s, 'example-feed', %s, %s, %s, %s, %s, %s,"
+            " 'new', %s, %s, 'GBX', 100, %s)",
+            [ns, batch, series, version, line, f"trade;{price}", received, ns, flags, price, digest],
+        )
+        ranges.setdefault((series, "trade"), []).append(ns)
+    for series, ns in late:
+        line += 1
+        c.execute(
+            "INSERT INTO market.late_events (chunk_time, batch_id, feed_id, series_id, file_version_id, line,"
+            " raw_line, received_ns, distributed_ns, stream) VALUES (market.floor_micros(%s), %s,"
+            " 'example-feed', %s, %s, %s, 'late;quote', %s, %s, 'quote')",
+            [received, batch, series, version, line, received, ns],
+        )
+        ranges.setdefault((series, "quote"), []).append(ns)
+    for (series, stream), times in ranges.items():
+        c.execute(
+            "INSERT INTO ingestion.affected_ranges (batch_id, series_id, stream, first_ns, last_ns)"
+            " VALUES (%s, %s, %s, %s, %s)",
+            [batch, series, stream, min(times), max(times)],
+        )
+    c.execute("UPDATE ingestion.heads SET ingested = %s, projected = %s", [batch, batch])
+
+
+def three_batches(settings) -> tuple[int, int]:
+    with store(settings) as c:
+        a, b = (
+            c.execute(
+                "INSERT INTO ref.event_series (feed_id, source_venue, book_id)"
+                " VALUES ('example-feed', 'XOFF', %s) RETURNING series_id",
+                [book],
+            ).fetchone()[0]
+            for book in ("BOOK1", "BOOK2")
+        )
+        add_batch(
+            c,
+            1,
+            JAN_5 + 20 * 3600 * 10**9,
+            quotes=[(a, JAN_5 + 1, "101.250", "0"), (b, JAN_5 + DAY_NS - 1, "0.000000000000000001", "5")],
+            trades=[
+                (a, JAN_5 + 5, "99.5", [], bytes(range(32))),
+                (b, JAN_5 + DAY_NS, "1E+3", ["DUPL"], None),
+            ],
+        )
+        # A correction to the first day, and a late quote.
+        add_batch(
+            c,
+            2,
+            JAN_5 + DAY_NS + 3600 * 10**9,
+            quotes=[(a, JAN_5 + 2, "101.3", "10")],
+            trades=[(a, JAN_5 + DAY_NS + 7, "100", ["RPRI", "TNCP"], None)],
+            late=[(b, JAN_5 - DAY_NS)],
+        )
+        add_batch(c, 3, JAN_5 + 2 * DAY_NS + 3600 * 10**9, quotes=[(b, JAN_5 + 2 * DAY_NS, "7", "1")])
+    return a, b
+
+
+def verified(settings) -> int | None:
+    with store(settings) as c:
+        return c.execute("SELECT verified FROM ingestion.heads").fetchone()[0]
+
+
+def lake_rows(settings, table: str) -> list[tuple]:
+    con = lake.connect(settings.archive, settings.s3)
+    try:
+        return con.execute(
+            f"SELECT batch_id, line, raw_line FROM lake.{table} ORDER BY batch_id, line"
+        ).fetchall()
+    finally:
+        con.close()
+
+
+def test_a_release_holds_the_closed_batches_and_moves_b(settings, s3):
+    three_batches(settings)
+    release = archive.run(settings, NOW)
+    # Batch 3 was committed today: its day is not closed.
+    assert release == archive.Release(1, 2) and verified(settings) == 2
+    assert [r[:2] for r in lake_rows(settings, "quote_events")] == [(1, 1), (1, 2), (2, 1)]
+    assert len(lake_rows(settings, "trade_reports")) == 3 and len(lake_rows(settings, "late_events")) == 1
+    con = lake.connect(settings.archive, settings.s3)
+    try:
+        # Amounts keep their exact text, flags and digests their values.
+        bids = con.execute(
+            "SELECT bid, source_sequence FROM lake.quote_events ORDER BY batch_id, line"
+        ).fetchall()
+        assert bids == [
+            ("101.250", "18446744073709551615"),
+            ("0.000000000000000001", "18446744073709551615"),
+            ("101.3", "18446744073709551615"),
+        ]
+        trades = con.execute(
+            "SELECT flags, line_digest FROM lake.trade_reports ORDER BY batch_id, line"
+        ).fetchall()
+        assert trades == [([], bytes(range(32))), (["DUPL"], None), (["RPRI", "TNCP"], None)]
+    finally:
+        con.close()
+    data = sorted(k for k in s3.store.objects if k.startswith("archive/data/"))
+    # One file per table and UTC day, named by release and content.
+    assert [k.split("/")[2:4] for k in data] == [
+        ["late_events", "2026-01-06"],
+        ["quote_events", "2026-01-05"],
+        ["trade_reports", "2026-01-05"],
+        ["trade_reports", "2026-01-06"],
+    ]
+    assert all(k.split("/")[-1].startswith("000000000001-000000000002-") for k in data)
+    assert f"archive/catalog/{release.id}/manifest.json" in s3.store.objects
+
+    assert archive.run(settings, NOW) is None and verified(settings) == 2
+    assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(3, 3)
+    assert verified(settings) == 3
+    assert len(lake_rows(settings, "quote_events")) == 4
+    # A batch without event rows (every line rejected) is released too.
+    with store(settings) as c:
+        add_batch(c, 4, JAN_5 + 3 * DAY_NS)
+    assert archive.run(settings, NOW + timedelta(days=2)) == archive.Release(4, 4)
+    assert verified(settings) == 4
+    con = lake.connect(settings.archive, settings.s3)
+    try:
+        releases = con.execute("SELECT * FROM lake.releases ORDER BY first_batch").fetchall()
+    finally:
+        con.close()
+    assert releases == [("000000000001-000000000002", 1, 2), ("000000000003-000000000003", 3, 3)] + [
+        ("000000000004-000000000004", 4, 4)
+    ]
+
+
+def test_a_failed_upload_is_retried(settings, s3):
+    three_batches(settings)
+    # One refusal: botocore tries again within the run.
+    s3.store.fail("PUT", "archive/data/quote_events/", times=1)
+    # Every try of the run fails: nothing is committed, and the next run starts again.
+    s3.store.fail("PUT", "archive/data/trade_reports/2026-01-06/", times=4)
+    with pytest.raises(ClientError):
+        archive.run(settings, NOW)
+    assert verified(settings) is None
+    con = lake.connect(settings.archive, settings.s3)
+    try:
+        assert lake.latest_release(con) is None
+    finally:
+        con.close()
+    assert archive.run(settings, NOW) == archive.Release(1, 2) and verified(settings) == 2
+    # Objects uploaded by the failed run are met again and verified, not written twice.
+    puts = [key for method, key in s3.store.requests if method == "PUT" and "/quote_events/" in key]
+    assert len(puts) == 3 and len(set(puts)) == 1
+
+
+def test_a_release_that_fails_verification_is_refused_and_blocks_newer_ones(settings, s3):
+    three_batches(settings)
+
+    # The store changes after the day's file was uploaded: the release no longer matches it.
+    def after_put(key: str) -> None:
+        if "/trade_reports/2026-01-06/" in key:
+            with store(settings) as c:
+                c.execute("UPDATE market.trade_reports SET raw_line = 'changed' WHERE batch_id = 2")
+
+    s3.store.after_put = after_put
+    with pytest.raises(
+        archive.Refused, match="trade_reports differs from the store on 2026-01-06 for 1 series"
+    ):
+        archive.run(settings, NOW)
+    s3.store.after_put = None
+    assert verified(settings) is None
+    # Committed but refused: every later run verifies it again, and publishes nothing newer.
+    with pytest.raises(archive.Refused, match="failed verification"):
+        archive.run(settings, NOW + timedelta(days=1))
+    assert verified(settings) is None
+    assert not any(k.startswith("archive/catalog/") for k in s3.store.objects)
+
+
+def test_a_release_committed_but_not_pointed_to_is_verified_by_the_next_run(settings, s3, monkeypatch):
+    three_batches(settings)
+    point = archive._point
+
+    def crash(*args):
+        raise OSError("lost connection")
+
+    monkeypatch.setattr(archive, "_point", crash)
+    with pytest.raises(OSError):
+        archive.run(settings, NOW)
+    assert verified(settings) is None
+    monkeypatch.setattr(archive, "_point", point)
+    assert archive.run(settings, NOW) is None and verified(settings) == 2
+
+
+def test_the_catalog_backup_restores_the_release(settings, s3):
+    three_batches(settings)
+    release = archive.run(settings, NOW)
+    before = lake_rows(settings, "trade_reports")
+    with store(settings) as c:
+        c.execute("DROP SCHEMA lake CASCADE")
+    archive.restore_catalog(settings, release.id)
+    assert lake_rows(settings, "trade_reports") == before
+    # The restored catalog names the release B names, so the next one follows it.
+    assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(3, 3)
+    with pytest.raises(archive.Refused, match="already holds tables"):
+        archive.restore_catalog(settings, release.id)
+
+
+def test_one_heavy_job_at_a_time(settings):
+    three_batches(settings)
+    with store(settings) as other:
+        other.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", [archive.HEAVY_JOB_LOCK])
+        with pytest.raises(archive.Refused, match="another heavy job"):
+            archive.run(settings, NOW)
+    assert verified(settings) is None
+
+
+def test_a_catalog_ahead_of_or_behind_b_is_refused(settings):
+    three_batches(settings)
+    archive.run(settings, NOW)
+    with store(settings) as c:
+        c.execute("UPDATE ingestion.heads SET verified = 1")
+    with pytest.raises(archive.Refused, match="does not follow B"):
+        archive.run(settings, NOW)
+
+
+def test_the_process_memory_is_bounded(tmp_path):
+    path = tmp_path / "markets.toml"
+    path.write_text(
+        "[database]\nurl = 'postgresql:///markets'\n[s3]\nbucket = 'example-archive'\n"
+        "endpoint = 'https://storage.example.com'\nregion = 'us-east-1'\n"
+        "access_key_id_env = 'S3_ACCESS_KEY_ID'\nsecret_access_key_env = 'S3_SECRET_ACCESS_KEY'\n"
+        "[archive]\nprocess_memory_mib = 2048\n"
+    )
+    before = resource.getrlimit(resource.RLIMIT_DATA)
+    try:
+        archive.limit_memory(load(path, SECRETS).archive)
+        assert resource.getrlimit(resource.RLIMIT_DATA) == (2048 * 1024 * 1024, before[1])
+    finally:
+        resource.setrlimit(resource.RLIMIT_DATA, before)

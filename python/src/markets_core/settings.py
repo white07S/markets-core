@@ -21,7 +21,16 @@ import httpx
 import psycopg
 from psycopg import pq
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from markets_core import __version__
 from markets_core.feeds import BY_ID, FEEDS, Feed
@@ -81,6 +90,21 @@ _SECRET_OPTIONS = {
 }
 
 
+def _conninfo(url: str, password_key: str) -> str:
+    try:
+        parts = conninfo_to_dict(url)
+    except psycopg.ProgrammingError:  # its message quotes the string, which may hold a password
+        raise ValueError("not a PostgreSQL connection string (a URL or key=value pairs)") from None
+    secret = sorted(_SECRET_OPTIONS & parts.keys())
+    if secret:
+        raise ValueError(f"holds {', '.join(secret)}, a secret; give the password through {password_key}")
+    # Without one, libpq falls back to defaults, and markets-migrate would change whatever
+    # database those name.
+    if not parts.get("dbname"):
+        raise ValueError("names no database; give one, as in postgresql://user@host:5432/markets")
+    return url
+
+
 class SettingsError(ValueError):
     pass
 
@@ -108,20 +132,7 @@ class Database(_Section):
     @field_validator("url")
     @classmethod
     def _no_secret(cls, url: str) -> str:
-        try:
-            parts = conninfo_to_dict(url)
-        except psycopg.ProgrammingError:  # its message quotes the string, which may hold a password
-            raise ValueError("not a PostgreSQL connection string (a URL or key=value pairs)") from None
-        secret = sorted(_SECRET_OPTIONS & parts.keys())
-        if secret:
-            raise ValueError(
-                f"holds {', '.join(secret)}, a secret; give the password through database.password_env"
-            )
-        # Without one, libpq falls back to defaults, and markets-migrate would change whatever
-        # database those name.
-        if not parts.get("dbname"):
-            raise ValueError("names no database; give one, as in postgresql://user@host:5432/markets")
-        return url
+        return _conninfo(url, "database.password_env")
 
 
 class Collector(_Section):
@@ -218,7 +229,7 @@ class Originals(_Section):
 class S3(_Section):
     bucket: Line = Field(
         pattern=r"^[a-zA-Z0-9._-]{3,63}$",
-        description="existing bucket for originals",
+        description="existing bucket for originals and, under `archive/`, the archive",
         examples=["example-originals"],
     )
     endpoint: Line = Field(
@@ -254,6 +265,74 @@ class S3Settings:
     region: str
     access_key_id: str = field(repr=False)
     secret_access_key: str = field(repr=False)
+
+
+class Archive(_Section):
+    url: Line | None = Field(
+        default=None,
+        description="the database login that publishes the archive (the `markets_publish` role, "
+        "allowed to create tables in `archive.catalog_schema`), as `database.url` and in the same "
+        "database; unset, `database.url`",
+        examples=["postgresql://markets_archive@db.example.com:5432/markets?sslmode=require"],
+    )
+    password_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds that login's password; unset, libpq "
+        "looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `archive.url` is unset)",
+        examples=["MARKETS_ARCHIVE_PASSWORD"],
+    )
+    catalog_schema: str = Field(
+        default="lake",
+        pattern=r"^[a-z_][a-z0-9_]{0,62}$",
+        description="the PostgreSQL schema that holds the DuckLake catalog of the archive",
+        examples=["archive_catalog"],
+    )
+    work_dir: Line = Field(
+        default="archive-work",
+        description="where a release's Parquet files are written before they are uploaded; "
+        "emptied after each release",
+        examples=["/srv/markets/archive-work"],
+    )
+    duckdb_threads: int = Field(
+        default=2, ge=1, le=64, description="threads DuckDB may use for a release", examples=[4]
+    )
+    duckdb_memory_mib: int = Field(
+        default=1024,
+        ge=64,
+        le=1048576,
+        description="MiB of memory DuckDB may use before it spills to `archive.work_dir`",
+        examples=[2048],
+    )
+    process_memory_mib: int = Field(
+        default=3072,
+        ge=256,
+        le=1048576,
+        description="MiB of data memory the whole `markets-archive` process may allocate "
+        "(`RLIMIT_DATA`), above `archive.duckdb_memory_mib`, since DuckDB's setting does not bound "
+        "every allocation",
+        examples=[4096],
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _no_secret(cls, url: str | None) -> str | None:
+        return None if url is None else _conninfo(url, "archive.password_env")
+
+    @model_validator(mode="after")
+    def _process_above_duckdb(self) -> "Archive":
+        if self.process_memory_mib <= self.duckdb_memory_mib:
+            raise ValueError("archive.process_memory_mib must be above archive.duckdb_memory_mib")
+        return self
+
+
+@dataclass(frozen=True)
+class ArchiveSettings:
+    database_url: str = field(repr=False)  # may hold the password
+    catalog_schema: str
+    work_dir: Path
+    duckdb_threads: int
+    duckdb_memory_mib: int
+    process_memory_mib: int
 
 
 class Retention(_Section):
@@ -319,6 +398,7 @@ class ConfigFile(_Section):
     collector: Collector = Collector()
     originals: Originals = Originals()
     s3: S3 | None = None
+    archive: Archive | None = None
     retention: Retention = Retention()
     api: Api = Api()
     names: Names = Names()
@@ -345,11 +425,13 @@ class Settings:
     web_dir: Path
     theme_css: Path | None
     s3: S3Settings | None = None
+    archive: ArchiveSettings | None = None
 
     def secrets(self) -> Sequence[str]:
         """The secret values held, for the logs to hide."""
-        password = conninfo_to_dict(self.database_url).get("password") or ""
-        values = [s for s in (password, self.openfigi_key) if s]
+        urls = (self.database_url, self.archive.database_url if self.archive else "")
+        passwords = [conninfo_to_dict(url).get("password") or "" for url in urls if url]
+        values = [s for s in (*passwords, self.openfigi_key) if s]
         if self.s3:
             values.extend((self.s3.access_key_id, self.s3.secret_access_key))
         return values
@@ -419,6 +501,11 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
             header_secret("s3.access_key_id_env", store.access_key_id_env),
             secret("s3.secret_access_key_env", store.secret_access_key_env),
         )
+    archive = None
+    if config.archive:
+        if s3 is None:
+            raise SettingsError("archive: needs the [s3] section, the bucket it publishes to")
+        archive = _archive(config.archive, config.database.url, password, secret, local)
     theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
         raise SettingsError(f"api.theme_css: no file at {theme}")
@@ -428,6 +515,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         else config.database.url,
         originals_dir=local("originals.dir", config.originals.dir),
         s3=s3,
+        archive=archive,
         feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
         recheck_days=config.collector.recheck_days,
@@ -441,6 +529,24 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         port=config.api.port,
         web_dir=local("api.web_dir", config.api.web_dir) if config.api.web_dir else ROOT / "web" / "dist",
         theme_css=theme,
+    )
+
+
+def _archive(archive: Archive, database_url: str, password: str, secret, local) -> ArchiveSettings:
+    """Without its own login, the archive uses the database's, and its password unless it names one."""
+    if archive.url is None:
+        url = database_url
+        if archive.password_env is not None:
+            password = secret("archive.password_env", archive.password_env)
+    else:
+        url, password = archive.url, secret("archive.password_env", archive.password_env)
+    return ArchiveSettings(
+        database_url=make_conninfo(url, password=password) if password else url,
+        catalog_schema=archive.catalog_schema,
+        work_dir=local("archive.work_dir", archive.work_dir),
+        duckdb_threads=archive.duckdb_threads,
+        duckdb_memory_mib=archive.duckdb_memory_mib,
+        process_memory_mib=archive.process_memory_mib,
     )
 
 

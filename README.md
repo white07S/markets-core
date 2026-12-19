@@ -296,6 +296,65 @@ once against it, with a scratch bucket and database:
    `uploaded_at` again. Do the same with another object without waiting the hour: its row must
    stay pending, logged as having no `x-amz-meta-sha256` after a PUT.
 
+## The archive
+
+`markets-archive` publishes closed days of the event store as Parquet, with a
+[DuckLake](https://ducklake.select) catalog in PostgreSQL, to the `[s3]` bucket under `archive/`.
+Run it nightly, from a timer or cron (in Compose: `docker compose run --rm api markets-archive`).
+It needs the event store's schema (`market_store::migrate`, schema v2), an `[archive]` section,
+and DuckDB's extensions, installed once with `markets-archive --install-extensions` (the image
+has them); a run never downloads them.
+
+A run, under one PostgreSQL advisory lock held by every heavy job, so that only one runs at a
+time:
+
+1. **Chooses the batches** B+1 … U, where B is the release head (`ingestion.heads.verified`) and
+   U the last batch committed before the current UTC day began, never beyond the projection head
+   Q. Corrections to days already archived come with the batches that carry them.
+2. **Writes and uploads** one Parquet file (ZSTD) per event table (`quote_events`,
+   `trade_reports`, `late_events`) and UTC day, in replay order, to
+   `archive/data/<table>/<day>/<release>-<sha256 prefix>.parquet`. Amounts, enums and sequence
+   numbers are kept as PostgreSQL's text, so nothing is rounded. Each upload is verified like an
+   original (see [Verifying originals](#verifying-originals)): on a store without SHA-256 on HEAD,
+   by length, the `ETag` as MD5 and `x-amz-meta-sha256`. A failed upload is retried with backoff;
+   a run that still fails commits nothing, and the next run starts the release again: its files
+   are named by content, so one uploaded before is verified and kept, never overwritten.
+3. **Commits** the files to the catalog in one snapshot, tagged with the release id
+   (`<first batch>-<last batch>`, twelve digits each) and a manifest of the files and their
+   digests, and adds the release to `lake.releases`.
+4. **Verifies** the snapshot: every object again, then, for every table, UTC day and series, the
+   number of rows and a digest of their values read back from the lake against the same in
+   PostgreSQL. The digest is the sum of the first 60 bits of each row's MD5, so it does not depend
+   on the order rows are read in.
+5. **Points** B to U, only if B is still the value it read. A release that fails verification is
+   refused and B stays: every later run verifies that release again and publishes nothing newer
+   until it passes (repair the object) or the catalog is restored from the previous release's
+   backup. A run that stopped after the commit finds the release in the catalog and finishes it.
+6. **Backs up the catalog**: every table of `archive.catalog_schema`, columns and rows from one
+   snapshot of the database, to `archive/catalog/<release>/`, with a `manifest.json` written last.
+   `markets-archive --restore-catalog <release>` loads a backup into an empty schema, checking
+   each file's SHA-256 against the manifest.
+
+DuckDB runs with `archive.duckdb_threads` threads and `archive.duckdb_memory_mib` of memory,
+spilling to `archive.work_dir`; the process's data memory is bounded by
+`archive.process_memory_mib` (`RLIMIT_DATA`), since DuckDB's limit does not cover every
+allocation. The publishing login needs the `markets_publish` role (it reads the store and may
+move B) and the right to create the catalog's schema. The run exits nonzero when it refuses or
+fails, naming why.
+
+**Reading the archive.** Attach the catalog with DuckDB and read only batches up to B: later
+batches belong to a release that is not verified yet.
+
+```sql
+INSTALL ducklake; INSTALL postgres; INSTALL httpfs;
+CREATE SECRET (TYPE s3, KEY_ID '...', SECRET '...', ENDPOINT 'storage.example.com', URL_STYLE 'path');
+ATTACH 'ducklake:postgres:host=db.example.com dbname=markets user=example_reader' AS lake
+    (METADATA_SCHEMA 'lake', READ_ONLY);
+SELECT feed_id, count(*) FROM lake.trade_reports
+WHERE batch_id <= 1234 -- B, from ingestion.heads.verified
+GROUP BY feed_id;
+```
+
 ## Configuration
 
 One TOML file configures a deployment: `markets.toml` in the working directory, or the path in
@@ -327,11 +386,18 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `collector.user_agent` | string | unset | the User-Agent sent to the feed and to OpenFIGI, naming you and a contact; unset, `markets-core/<version> (+https://github.com/white07S/markets-core)` | `"example-collector/1.0 (+https://example.com/contact)"` |
 | `collector.dmd_url` | string | `"https://dmd.lseg.com/api/web"` | the DMD site's API, where the collector asks for the catalogue (`/files`) and each file's download link (`/download`); change it only for a mirror or a test feed | `"http://feed.example.com:8080/api/web"` |
 | `originals.dir` | string | `"originals"` | where each file's original bytes are kept, as `<feed>/<date>/<name>` | `"/srv/markets/originals"` |
-| `s3.bucket` | string | required | existing bucket for originals | `"example-originals"` |
+| `s3.bucket` | string | required | existing bucket for originals and, under `archive/`, the archive | `"example-originals"` |
 | `s3.endpoint` | string | required | S3 endpoint URL without credentials, query or fragment | `"https://storage.example.com"` |
 | `s3.region` | string | required | region for signing requests | `"us-east-1"` |
 | `s3.access_key_id_env` | string | required | the environment variable holding the access key ID | `"S3_ACCESS_KEY_ID"` |
 | `s3.secret_access_key_env` | string | required | the environment variable holding the secret access key | `"S3_SECRET_ACCESS_KEY"` |
+| `archive.url` | string | unset | the database login that publishes the archive (the `markets_publish` role, allowed to create tables in `archive.catalog_schema`), as `database.url` and in the same database; unset, `database.url` | `"postgresql://markets_archive@db.example.com:5432/markets?sslmode=require"` |
+| `archive.password_env` | string | unset | the environment variable that holds that login's password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `archive.url` is unset) | `"MARKETS_ARCHIVE_PASSWORD"` |
+| `archive.catalog_schema` | string | `"lake"` | the PostgreSQL schema that holds the DuckLake catalog of the archive | `"archive_catalog"` |
+| `archive.work_dir` | string | `"archive-work"` | where a release's Parquet files are written before they are uploaded; emptied after each release | `"/srv/markets/archive-work"` |
+| `archive.duckdb_threads` | integer, 1 to 64 | `2` | threads DuckDB may use for a release | `4` |
+| `archive.duckdb_memory_mib` | integer, 64 to 1048576 | `1024` | MiB of memory DuckDB may use before it spills to `archive.work_dir` | `2048` |
+| `archive.process_memory_mib` | integer, 256 to 1048576 | `3072` | MiB of data memory the whole `markets-archive` process may allocate (`RLIMIT_DATA`), above `archive.duckdb_memory_mib`, since DuckDB's setting does not bound every allocation | `4096` |
 | `retention.days` | integer, 1 to 36500 | unset | drop rows, their day summaries and per-minute aggregates older than this many whole UTC days, applied by `markets-migrate`; unset, keep everything | `90` |
 | `api.host` | string | `"127.0.0.1"` | the IP address the API listens on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |
@@ -357,7 +423,7 @@ fonts, colours (light and dark), corners and spacing. Replace that file before b
 | `collector` | discovers, downloads, keeps and loads feed files; originals in the volume `originals` | no |
 | `api` | the HTTP API and the explorer, on `127.0.0.1:7100` of the host | no |
 | `engine-migrate`, `engine` | the Rust engine (`markets-engine`, below) and the one-shot that brings its schemas forward; only with `--profile engine` | yes; off until it replaces `collector` |
-| `s3`, `s3-bucket` | an S3-compatible store ([Versity S3 Gateway](https://github.com/versity/versitygw), objects as plain files in the volume `s3`) and a one-shot that creates its bucket; only with `--profile s3` | yes; nothing writes to it yet, it is there for the archive |
+| `s3`, `s3-bucket` | an S3-compatible store ([Versity S3 Gateway](https://github.com/versity/versitygw), objects as plain files in the volume `s3`) and a one-shot that creates its bucket; only with `--profile s3` | yes; for originals and the archive (`markets-archive`) |
 
 `markets.toml` beside `compose.yaml` is mounted read-only into every program
 (`/srv/markets/markets.toml`); start from [`examples/compose.toml`](examples/compose.toml), which

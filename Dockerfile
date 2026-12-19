@@ -1,5 +1,6 @@
 # One image for every program: `markets-migrate`, `markets-collect`, `markets-api` (the
-# default) or `markets-engine`, chosen by the container's command. compose.yaml runs them.
+# default), `markets-engine` or `markets-archive`, chosen by the container's command. compose.yaml
+# runs all but the archive, which a timer runs (`docker compose run --rm api markets-archive`).
 #
 # The layout inside mirrors a checkout (/app/python, /app/sql, /app/web/dist), so the programs
 # find the schema and the built explorer where they look for them in a checkout.
@@ -46,9 +47,10 @@ LABEL org.opencontainers.image.title="markets-core" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
 RUN groupadd --system --gid 10001 markets \
-    && useradd --system --uid 10001 --gid markets --no-create-home --shell /usr/sbin/nologin markets \
-    && mkdir -p /srv/markets/originals \
-    && chown markets:markets /srv/markets/originals
+    && useradd --system --uid 10001 --gid markets --create-home --home-dir /home/markets \
+        --shell /usr/sbin/nologin markets \
+    && mkdir -p /srv/markets/originals /srv/markets/archive-work \
+    && chown markets:markets /srv/markets/originals /srv/markets/archive-work
 COPY --from=python /app/python /app/python
 COPY --from=rust /usr/local/bin/markets-engine /usr/local/bin/markets-engine
 COPY sql /app/sql
@@ -61,5 +63,7 @@ ENV PATH=/app/python/.venv/bin:$PATH \
     MARKETS_CONFIG=/srv/markets/markets.toml
 WORKDIR /srv/markets
 USER markets
+# DuckDB's extensions for markets-archive, in the user's home: a run never downloads them.
+RUN markets-archive --install-extensions
 EXPOSE 8000
 CMD ["markets-api"]

@@ -6,6 +6,13 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `markets-archive`: publishes closed days of the event store as Parquet with a DuckLake catalog
+  in PostgreSQL to the `[s3]` bucket under `archive/`, verifies each release by rows and a digest
+  per table, UTC day and series (and every object as originals are verified), then advances the
+  release head B. A release that fails verification blocks newer ones; the catalog is backed up
+  after each release (`--restore-catalog`). One heavy job at a time, with DuckDB's threads and
+  memory and the process's memory bounded. New section `[archive]` in `markets.toml`; new
+  dependency `duckdb`.
 - `markets-engine` (crate `market-service`), the Rust engine as one program: it discovers,
   downloads and keeps a feed's files, commits them through the batch ledger (head I) and projects
   them into `serving_v2` (head Q), with `/livez`, `/readyz` and the Prometheus `/metrics` on

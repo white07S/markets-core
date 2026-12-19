@@ -1,4 +1,5 @@
 import json
+import re
 import tomllib
 import types
 import typing
@@ -9,11 +10,12 @@ from markdown_it import MarkdownIt
 from psycopg.conninfo import conninfo_to_dict
 
 from markets_core.feeds import BY_ID, FEEDS
-from markets_core.settings import ROOT, ConfigFile, S3Settings, Settings, SettingsError, load
+from markets_core.settings import ROOT, ArchiveSettings, ConfigFile, S3Settings, Settings, SettingsError, load
 
 EXAMPLES = ROOT / "examples"
 SECRETS = {
     "MARKETS_DATABASE_PASSWORD": "example-password",
+    "MARKETS_ARCHIVE_PASSWORD": "example-archive-password",
     "OPENFIGI_API_KEY": "example-key",
     "S3_ACCESS_KEY_ID": "example-access",
     "S3_SECRET_ACCESS_KEY": "example-secret",
@@ -86,7 +88,17 @@ def test_the_full_example_sets_every_option():
         port=8080,
         web_dir=Path("/srv/markets/web"),
         theme_css=EXAMPLES / "theme.css",
+        archive=ArchiveSettings(
+            database_url=s.archive.database_url,
+            catalog_schema="archive_catalog",
+            work_dir=Path("/srv/markets/archive-work"),
+            duckdb_threads=4,
+            duckdb_memory_mib=2048,
+            process_memory_mib=4096,
+        ),
     )
+    assert conninfo_to_dict(s.archive.database_url)["user"] == "markets_archive"
+    assert conninfo_to_dict(s.archive.database_url)["password"] == "example-archive-password"
     assert conninfo_to_dict(s.database_url)["password"] == "example-password"
     assert conninfo_to_dict(s.database_url)["sslmode"] == "require"
 
@@ -372,3 +384,43 @@ def test_a_user_agent_that_cannot_be_sent_as_a_header_is_refused(tmp_path, agent
 def test_a_path_under_an_unknown_user_is_refused_naming_the_key(tmp_path):
     with pytest.raises(SettingsError, match="originals.dir"):
         load(write(tmp_path, DB + '[originals]\ndir = "~no-such-user-here/originals"\n'), {})
+
+
+S3_SECTION = (
+    "[s3]\nbucket = 'example-archive'\nendpoint = 'https://storage.example.com'\nregion = 'us-east-1'\n"
+    "access_key_id_env = 'S3_ACCESS_KEY_ID'\nsecret_access_key_env = 'S3_SECRET_ACCESS_KEY'\n"
+)
+
+
+def test_the_archive_uses_the_database_login_unless_it_names_its_own(tmp_path):
+    text = '[database]\nurl = "postgresql:///m"\npassword_env = "MARKETS_DATABASE_PASSWORD"\n' + S3_SECTION
+    s = load(write(tmp_path, text + "[archive]\n"), SECRETS)
+    assert s.archive.database_url == s.database_url
+    assert (s.archive.catalog_schema, s.archive.work_dir) == ("lake", tmp_path / "archive-work")
+    assert (s.archive.duckdb_threads, s.archive.duckdb_memory_mib, s.archive.process_memory_mib) == (
+        2,
+        1024,
+        3072,
+    )
+    s = load(write(tmp_path, text + "[archive]\npassword_env = 'MARKETS_ARCHIVE_PASSWORD'\n"), SECRETS)
+    assert conninfo_to_dict(s.archive.database_url) == {"dbname": "m", "password": "example-archive-password"}
+    assert "example-archive-password" in s.secrets()
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("[archive]\n", "archive: needs the [s3] section"),
+        (S3_SECTION + "[archive]\nduckdb_memory_mib = 4096\n", "must be above archive.duckdb_memory_mib"),
+        (
+            S3_SECTION + "[archive]\nurl = 'postgresql://a:hunter2@h/m'\n",
+            "give the password through archive.password_env",
+        ),
+        (S3_SECTION + "[archive]\ncatalog_schema = 'Lake; DROP'\n", "archive.catalog_schema"),
+        (S3_SECTION + "[archive]\nduckdb_threads = 0\n", "archive.duckdb_threads"),
+    ],
+)
+def test_a_bad_archive_section_is_refused(tmp_path, text, message):
+    with pytest.raises(SettingsError, match=re.escape(message)) as refused:
+        load(write(tmp_path, DB + text), SECRETS)
+    assert "hunter2" not in str(refused.value)

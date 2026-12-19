@@ -303,6 +303,14 @@ answer names it, so pinning it repeats the answer.
 The database transaction and the lake snapshot are separate commits even on one server; the
 release log bridges them.
 
+**Decided** (`markets-archive`, [README](../README.md#the-archive)): U is the last batch committed
+before the run's UTC day began, at most Q. Files are one per event table and UTC day, named by
+release and content, and registered in the catalog after their upload has been verified. The
+release id is the batch range; the release log is the catalog's tagged snapshots and its
+`releases` table, and B in `ingestion.heads` is the only pointer. Verification compares row
+counts and an order-independent digest of the row values per table, UTC day and series, and
+re-reads every object's length and digest by HEAD. Eviction is not implemented yet.
+
 ## 10. Research from Python and Rust
 
 The Python package exposes `latest`, `bars`, `events`, `snapshot` and `replay`. Bulk results are

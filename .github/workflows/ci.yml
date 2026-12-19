@@ -82,6 +82,9 @@ jobs:
         run: uv run ruff format --check .
       - name: ruff check
         run: uv run ruff check .
+      # The archive's tests load these and never download them.
+      - name: DuckDB extensions
+        run: uv run markets-archive --install-extensions
       - name: pytest
         run: uv run pytest -v -rs
 

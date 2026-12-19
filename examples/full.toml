@@ -43,6 +43,21 @@ region = "us-east-1"
 access_key_id_env = "S3_ACCESS_KEY_ID"
 secret_access_key_env = "S3_SECRET_ACCESS_KEY"
 
+# The nightly archive (`markets-archive`); needs [s3]. Leave out the whole section to run without it.
+[archive]
+# The login that publishes (the markets_publish role, allowed to create tables in catalog_schema),
+# in the same database as [database]; database.url when left out.
+url = "postgresql://markets_archive@db.example.com:5432/markets?sslmode=require"
+password_env = "MARKETS_ARCHIVE_PASSWORD"
+# The PostgreSQL schema of the DuckLake catalog.
+catalog_schema = "archive_catalog"
+# Where a release's Parquet files wait for their upload, and DuckDB spills.
+work_dir = "/srv/markets/archive-work"
+# DuckDB's threads and memory, and the bound of the whole process (above DuckDB's).
+duckdb_threads = 4
+duckdb_memory_mib = 2048
+process_memory_mib = 4096
+
 [retention]
 # Drop rows, their day summaries and per-minute aggregates older than this many whole UTC days
 # (1 to 36500); leave out to keep everything.

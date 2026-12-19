@@ -95,6 +95,18 @@ class Bucket:
             raise OSError(f"{key}: no S3 SHA-256 and no x-amz-meta-sha256 after a PUT")
         return digest
 
+    def exists(self, key: str) -> bool:
+        try:
+            self.client.head_object(Bucket=self.name, Key=key)
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+                return False
+            raise
+        return True
+
+    def read(self, key: str) -> bytes:
+        return self.client.get_object(Bucket=self.name, Key=key)["Body"].read()
+
     def keys(self, day: str) -> set[str]:
         """Include feeds no longer collected, without listing every day of their history."""
         pages = self.client.get_paginator("list_objects_v2")
@@ -111,13 +123,19 @@ def _older(modified: datetime | None, than: datetime | None) -> bool:
     return modified is not None and than is not None and modified < than - CLOCK_MARGIN
 
 
-def local_md5(path: Path, digest: str) -> str:
-    """Read the file once, refuse it unless its SHA-256 is `digest`, and return its MD5."""
+def file_digests(path: Path) -> tuple[str, str]:
+    """The SHA-256 and the MD5 of a file, read once."""
     sha256, md5 = hashlib.sha256(), hashlib.md5()
     with path.open("rb") as file:
         while chunk := file.read(1 << 20):
             sha256.update(chunk)
             md5.update(chunk)
-    if sha256.hexdigest() != digest:
+    return sha256.hexdigest(), md5.hexdigest()
+
+
+def local_md5(path: Path, digest: str) -> str:
+    """Read the file once, refuse it unless its SHA-256 is `digest`, and return its MD5."""
+    sha256, md5 = file_digests(path)
+    if sha256 != digest:
         raise OSError(f"{path}: local SHA-256 differs from database")
-    return md5.hexdigest()
+    return md5
