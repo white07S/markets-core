@@ -1412,6 +1412,68 @@ def test_uploads_and_audits_every_kept_version_even_after_a_failed_load(
     assert error.value.code == 1
 
 
+def bare_object(bucket, monkeypatch, content: bytes, modified: datetime, puts: list) -> None:
+    """A bucket already holding `content` without x-amz-meta-sha256 or a store SHA-256."""
+
+    def put_object(**params):
+        puts.append(params["Key"])
+        error = {"HTTPStatusCode": 412, "RetryAttempts": 0}
+        raise ClientError({"ResponseMetadata": error}, "PutObject")
+
+    def head_object(**params):
+        etag = f'"{hashlib.md5(content).hexdigest()}"'
+        return {"ContentLength": len(content), "ETag": etag, "LastModified": modified}
+
+    monkeypatch.setattr(bucket.client, "put_object", put_object)
+    monkeypatch.setattr(bucket.client, "head_object", head_object)
+
+
+def test_a_first_put_claimed_by_another_uploader_is_left_to_it(conn, store, tmp_path, monkeypatch):
+    """Two uploaders read the row before either claimed its first PUT. The other one's PUT is
+    in the bucket and the store kept no metadata; this one must not take the 412 to its own
+    first try as proof that the object predates every PUT."""
+    feed = BY_ID["lse-pre"]
+    store(conn, feed, PRE_FILE, PRE)
+    bucket = uploads.Bucket(
+        S3Settings("example-originals", "https://storage.example.com", "us-east-1", "i", "s")
+    )
+    puts = []
+    bare_object(bucket, monkeypatch, PRE.encode(), datetime.now(UTC), puts)
+    local = uploads.Record.local
+
+    def claimed_meanwhile(record, root):
+        conn.execute("UPDATE files SET put_at = now() WHERE put_at IS NULL")
+        return local(record, root)
+
+    monkeypatch.setattr(uploads.Record, "local", claimed_meanwhile)
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    assert conn.execute("SELECT uploaded_at FROM files").fetchone()["uploaded_at"] is None
+
+
+def test_a_receipt_follows_an_original_loaded_while_it_was_verified(conn, tmp_path, monkeypatch):
+    """The original moves from unloaded_originals to files during its upload; the receipt
+    must land on the row it moved to, or the next round could never verify it again."""
+    feed = BY_ID["lse-pre"]
+    ref = dmd.FileRef(PRE_FILE, "key", "2026-01-05", "10:00")
+    original = ingest.land(tmp_path, feed, ref, PRE.encode())
+    conn.execute(
+        "INSERT INTO unloaded_originals (feed, name, day, sha256, bytes) VALUES (%s, %s, %s, %s, %s)",
+        (feed.id, PRE_FILE, date(2026, 1, 5), original.sha256, len(original.content)),
+    )
+    bucket = uploads.Bucket(
+        S3Settings("example-originals", "https://storage.example.com", "us-east-1", "i", "s")
+    )
+
+    def upload(key, path, digest, size, *, put_at, earlier_put):
+        ingest.store(conn, original)
+        return digest
+
+    monkeypatch.setattr(bucket, "upload", upload)
+    uploads.upload_pending(conn, tmp_path, bucket, threading.Event())
+    row = conn.execute("SELECT uploaded_at, remote_sha256, put_at FROM files").fetchone()
+    assert row["uploaded_at"] and row["put_at"] and row["remote_sha256"] == original.sha256
+
+
 @pytest.mark.parametrize("uploaded", [True, False])
 @pytest.mark.parametrize("table", ["files", "file_versions"])
 def test_a_failed_original_keeps_its_upload_state_when_it_loads(conn, store, tmp_path, table, uploaded):
