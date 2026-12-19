@@ -648,7 +648,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                 "INSERT INTO serving_v2.latest_trade (series_id, batch_id, file_version_id, line, status,
                      published_ns, executed_ns, execution_mic, lifecycle, transaction_id, flags, price, price_unit,
                      notation, missing_price, quantity, notional, notional_currency)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text, $9::text::market.lifecycle, $10::text, $11::text[],
+                 VALUES ($1, $2, $3, $4::bigint, $5, $6, $7, $8::text, $9::text::market.lifecycle, $10::text, $11::text[],
                      $12::numeric, $13::text, $14::text::market.notation, $15::text::market.missing_price,
                      $16::numeric, $17::numeric, $18::text)
                  ON CONFLICT (series_id) DO UPDATE SET
@@ -904,7 +904,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                 "INSERT INTO serving_v2.latest_quote (series_id, batch_id, file_version_id, line, distributed_ns,
                      status, source_sequence, bid, bid_unit, bid_notation, bid_size, offer, offer_unit,
                      offer_notation, offer_size)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7::numeric, $8::numeric, $9::text, $10::text::market.notation,
+                 VALUES ($1, $2, $3, $4::bigint, $5, $6, $7::numeric, $8::numeric, $9::text, $10::text::market.notation,
                      $11::numeric, $12::numeric, $13::text, $14::text::market.notation, $15::numeric)
                  ON CONFLICT (series_id) DO UPDATE SET
                      (batch_id, file_version_id, line, distributed_ns, status, source_sequence, bid, bid_unit,
