@@ -43,7 +43,11 @@ no stable API: a minor version may change any public item, and the entry says ho
   time, logging each day and how many are left, and no longer holds loads back while it does.
   The rebuild of the serving summaries logs how many days are left too.
 - A retention change that fails schedules again the older version's policies it paused, instead of
-  leaving them paused until the next `markets-migrate`.
+  leaving them paused until the next `markets-migrate`. It, and a failed rebuild of a per-minute
+  aggregate, schedules again only the jobs that were scheduled: a policy someone had unscheduled
+  stays so.
+- Upgrading from schema version 3 or earlier also rebuilds the days that have summaries but no
+  longer any rows or files, so summaries an older version's retention left behind are emptied.
 - `markets-sizes` reports `file_days`.
 - docs/DESIGN.md records the decision to keep day summaries per kind of row (`quotes_day`,
   `trades_day`) rather than `feed_day`, `instrument_day`, `venue_day` and `currency_day`.
