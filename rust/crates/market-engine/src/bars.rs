@@ -348,12 +348,14 @@ pub enum QuoteStatus {
 
 impl QuoteStatus {
     /// The status of a quote.
-    #[must_use]
-    pub fn of(quote: &QuoteEvent) -> Self {
+    ///
+    /// # Errors
+    /// [`BarError::Decimal`] when the spread of two comparable sides needs more than 28 digits.
+    pub fn of(quote: &QuoteEvent) -> Result<Self, BarError> {
         let fields = quote.fields();
-        match (&fields.bid, &fields.offer) {
+        Ok(match (&fields.bid, &fields.offer) {
             (Some(bid), Some(offer)) => {
-                if spread(bid, offer).is_some() {
+                if spread(bid, offer)?.is_some() {
                     Self::TwoSided
                 } else {
                     Self::Crossed
@@ -362,7 +364,7 @@ impl QuoteStatus {
             (Some(_), None) => Self::BidOnly,
             (None, Some(_)) => Self::OfferOnly,
             (None, None) => Self::Empty,
-        }
+        })
     }
 
     /// The stored code.
@@ -378,11 +380,14 @@ impl QuoteStatus {
     }
 }
 
-/// The spread of a valid quote: same unit and notation, offer not below bid.
-fn spread(bid: &BookLevel, offer: &BookLevel) -> Option<Decimal> {
-    let comparable = bid.price.unit == offer.price.unit && bid.price.notation == offer.price.notation;
-    let spread = offer.price.value.checked_sub(bid.price.value).ok()?;
-    (comparable && !spread.is_negative()).then_some(spread)
+/// The spread of a valid quote: same unit and notation, offer not below bid. A spread that does
+/// not fit is an error, never taken for a crossed quote.
+fn spread(bid: &BookLevel, offer: &BookLevel) -> Result<Option<Decimal>, BarError> {
+    if bid.price.unit != offer.price.unit || bid.price.notation != offer.price.notation {
+        return Ok(None);
+    }
+    let spread = offer.price.value.checked_sub(bid.price.value)?;
+    Ok((!spread.is_negative()).then_some(spread))
 }
 
 /// Quotes of one key over an interval.
@@ -433,7 +438,7 @@ pub fn quote_bars(
         let held = until.checked_sub(at.nanos()).ok_or(BarError::OutsideMinute)?;
         let fields = quote.fields();
         let valid = match (&fields.bid, &fields.offer) {
-            (Some(bid), Some(offer)) => spread(bid, offer).map(|spread| (bid, offer, spread)),
+            (Some(bid), Some(offer)) => spread(bid, offer)?.map(|spread| (bid, offer, spread)),
             (Some(_) | None, None) | (None, Some(_)) => None,
         };
         let (mid, spread_time, valid_ns) = match valid {

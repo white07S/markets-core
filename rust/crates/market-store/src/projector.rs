@@ -919,7 +919,7 @@ impl<'a, 'c> Projection<'a, 'c> {
                     &key.source.file_version.get(),
                     &i64::from(key.source.line.get()),
                     &key.at.nanos(),
-                    &QuoteStatus::of(quote).code(),
+                    &QuoteStatus::of(quote)?.code(),
                     &sequence(&key)?,
                     &bid.0,
                     &bid.1,

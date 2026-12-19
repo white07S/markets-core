@@ -250,9 +250,9 @@ fn a_quote_minute() {
     let mids = bar.mids.unwrap();
     assert_eq!((mids.open, mids.close), (dec("10.1"), dec("10.15")));
     assert_eq!(bar.bid, Some(level("10.1")));
-    assert_eq!(QuoteStatus::of(&quotes[1]), QuoteStatus::Crossed);
-    assert_eq!(QuoteStatus::of(&quotes[2]), QuoteStatus::BidOnly);
-    assert_eq!(QuoteStatus::of(&quote(5, 50, None, None)), QuoteStatus::Empty);
+    assert_eq!(QuoteStatus::of(&quotes[1]), Ok(QuoteStatus::Crossed));
+    assert_eq!(QuoteStatus::of(&quotes[2]), Ok(QuoteStatus::BidOnly));
+    assert_eq!(QuoteStatus::of(&quote(5, 50, None, None)), Ok(QuoteStatus::Empty));
 }
 
 #[test]
@@ -284,4 +284,12 @@ fn day_breakdowns() {
     let currencies = currency_day(&day).unwrap();
     assert_eq!(currencies.len(), 2);
     assert_eq!(currencies[&(Currency::parse("GBP").unwrap(), Some(m))].series, 1);
+}
+
+/// A spread that needs more than 28 digits is an error, not a crossed or invalid quote.
+#[test]
+fn a_spread_beyond_28_digits_is_an_error() {
+    let wide = quote(1, 10, Some("0.000000000000001"), Some("100000000000000"));
+    assert!(QuoteStatus::of(&wide).is_err());
+    assert!(quote_bars(UtcNanos::from_nanos(T0), &[&wide]).is_err());
 }
