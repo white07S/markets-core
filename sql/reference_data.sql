@@ -689,6 +689,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS ref.pending_check (
     valid   daterange NOT NULL DEFAULT 'empty',
     known   tstzrange NOT NULL DEFAULT 'empty',
     locked  boolean   NOT NULL DEFAULT false,   -- what it is validated under is locked
+    waiting jsonb,                              -- rows a lock phase could not see, passing it over
     UNIQUE (xact, kind, key, valid, known)
 );
 CREATE INDEX IF NOT EXISTS pending_check_unlocked ON ref.pending_check (xact, row_seq) WHERE NOT locked;
@@ -1288,9 +1289,9 @@ $$;
 
 -- At every moment the database's belief changed, each link it then held to the listing lies
 -- within the periods it then held for that listing: a listing corrected without its links (or a
--- link reaching past the listing) is refused. A period written after a link that relied on it is
--- named in the link's basis.
-CREATE OR REPLACE FUNCTION ref.check_listing(p_listing_id bigint) RETURNS void
+-- link reaching past the listing) is refused. A period written (p_period) after a link that
+-- relied on it is named in the link's basis.
+CREATE OR REPLACE FUNCTION ref.check_listing(p_listing_id bigint, p_period boolean) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE t timestamptz; bad bigint; missing bigint[];
 BEGIN
@@ -1311,6 +1312,7 @@ BEGIN
                                  t, bad, p_listing_id);
         END IF;
     END LOOP;
+    IF NOT p_period THEN RETURN; END IF;
     SELECT sl.series_id, ref.link_basis_missing(sl) INTO bad, missing FROM ref.series_link sl
      WHERE sl.listing_id = p_listing_id AND ref.link_basis_missing(sl) IS NOT NULL LIMIT 1;
     IF missing IS NOT NULL THEN
@@ -1461,8 +1463,11 @@ BEGIN
         WHEN 'link' THEN    -- told apart by its series, range and start of belief (ref.current_link)
             IF ins THEN key := jsonb_build_object('series_id', r->'series_id'); valid := p_valid; known := p_known; END IF;
         WHEN 'link_isin' THEN key := jsonb_build_object('series_id', r->'series_id');
-        WHEN 'listing' THEN
-            IF r->>'listing_id' IS NOT NULL THEN key := jsonb_build_object('listing_id', r->'listing_id'); END IF;
+        WHEN 'listing' THEN    -- a new period also asks for the basis of the links over it
+            IF r->>'listing_id' IS NOT NULL THEN
+                key := jsonb_build_object('listing_id', r->'listing_id',
+                                          'period', p_table = 'listing_period' AND ins);
+            END IF;
         WHEN 'venue' THEN key := jsonb_build_object('venue_id', r->'venue_id');
         WHEN 'convention_source' THEN
             IF ins THEN key := jsonb_build_object('resolution_id', r->'resolution_id'); END IF;
@@ -1554,29 +1559,59 @@ BEGIN
 END
 $$;
 
--- Whether every row an entry's locks are worked out from is written (ref.check_lock_keys would
--- raise otherwise): a series, an instrument, a listing and its venue. An entry that is not ready
--- stays unlocked until it is, or until its own check runs and fails for the missing row.
-CREATE OR REPLACE FUNCTION ref.check_lock_ready(e ref.pending_check) RETURNS boolean
+-- The rows an entry's locks are worked out from that this transaction cannot see, as
+-- [{"table": …, "id": …}]: a series, an instrument, a listing or its venue, not written yet, or
+-- written by a transaction not committed. ref.check_lock_keys would raise for them. An entry with
+-- such rows stays unlocked until it has none, or until its own check runs and fails for them.
+CREATE OR REPLACE FUNCTION ref.check_lock_missing(e ref.pending_check) RETURNS jsonb
 LANGUAGE plpgsql STABLE AS $$
-DECLARE cur ref.series_link;
+DECLARE cur ref.series_link; l ref.listing; out jsonb := '[]';
 BEGIN
     CASE e.kind
     WHEN 'link_isin' THEN
-        RETURN EXISTS (SELECT 1 FROM ref.series WHERE series_id = (e.key->>'series_id')::bigint);
+        IF NOT EXISTS (SELECT 1 FROM ref.series WHERE series_id = (e.key->>'series_id')::bigint) THEN
+            out := out || jsonb_build_object('table', 'series', 'id', e.key->'series_id');
+        END IF;
     WHEN 'scope' THEN
-        RETURN EXISTS (SELECT 1 FROM ref.identifier i JOIN ref.listing l ON l.listing_id = i.listing_id
-                        WHERE i.identifier_id = (e.key->>'identifier_id')::bigint);
+        SELECT l2.* INTO l FROM ref.identifier i JOIN ref.listing l2 ON l2.listing_id = i.listing_id
+         WHERE i.identifier_id = (e.key->>'identifier_id')::bigint;
+        IF NOT FOUND THEN
+            out := out || jsonb_build_object('table', 'listing', 'id', (SELECT listing_id FROM ref.identifier
+                                              WHERE identifier_id = (e.key->>'identifier_id')::bigint));
+        END IF;
     WHEN 'link' THEN
         cur := ref.current_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
-        RETURN EXISTS (SELECT 1 FROM ref.series WHERE series_id = cur.series_id)
-           AND EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = cur.instrument_id)
-           AND (cur.listing_id IS NULL
-                OR EXISTS (SELECT 1 FROM ref.listing l JOIN ref.venue v ON v.venue_id = l.venue_id
-                            WHERE l.listing_id = cur.listing_id));
-    ELSE RETURN true;
+        IF NOT EXISTS (SELECT 1 FROM ref.series WHERE series_id = cur.series_id) THEN
+            out := out || jsonb_build_object('table', 'series', 'id', cur.series_id);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = cur.instrument_id) THEN
+            out := out || jsonb_build_object('table', 'instrument', 'id', cur.instrument_id);
+        END IF;
+        IF cur.listing_id IS NOT NULL THEN
+            SELECT * INTO l FROM ref.listing WHERE listing_id = cur.listing_id;
+            IF NOT FOUND THEN
+                out := out || jsonb_build_object('table', 'listing', 'id', cur.listing_id);
+            ELSIF NOT EXISTS (SELECT 1 FROM ref.venue WHERE venue_id = l.venue_id) THEN
+                out := out || jsonb_build_object('table', 'venue', 'id', l.venue_id);
+            END IF;
+        END IF;
+    ELSE NULL;
     END CASE;
+    RETURN out;
 END
+$$;
+
+-- Whether this transaction wrote every row of p_rows (as ref.check_lock_missing lists them) at
+-- its top level, rather than another transaction that committed since.
+CREATE OR REPLACE FUNCTION ref.written_here(p_rows jsonb) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT coalesce(bool_and(CASE x->>'table'
+        WHEN 'series' THEN (SELECT t.xmin = xid(pg_current_xact_id()) FROM ref.series t WHERE t.series_id = (x->>'id')::bigint)
+        WHEN 'instrument' THEN (SELECT t.xmin = xid(pg_current_xact_id()) FROM ref.instrument t WHERE t.instrument_id = (x->>'id')::bigint)
+        WHEN 'listing' THEN (SELECT t.xmin = xid(pg_current_xact_id()) FROM ref.listing t WHERE t.listing_id = (x->>'id')::bigint)
+        WHEN 'venue' THEN (SELECT t.xmin = xid(pg_current_xact_id()) FROM ref.venue t WHERE t.venue_id = (x->>'id')::bigint)
+    END), true)
+    FROM jsonb_array_elements(p_rows) x
 $$;
 
 -- The commit check. One function, wired as the deferred constraint triggers g90_<check> (below),
@@ -1587,7 +1622,7 @@ $$;
 --   2. when one of them is not locked yet, locks what the entries not locked yet of its row, and
 --      of every row written after it, are validated under (ref.check_lock_keys), each key once,
 --      in ascending order of its 64-bit lock id. Its own entries fail for a row they need that is
---      not written yet; another row's entry in that state stays unlocked (ref.check_lock_ready)
+--      not written yet; another row's entry in that state stays unlocked (ref.check_lock_missing)
 --      until a later run, so a check run early is not refused for what it does not check. At
 --      commit, every row being written, the first firing finds every entry and takes every lock,
 --      so two writers checking at commit take their locks in the same order and never deadlock
@@ -1601,7 +1636,8 @@ $$;
 CREATE OR REPLACE FUNCTION ref.run_checks() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE me xid8 := pg_current_xact_id(); v daterange; k tstzrange; x record;
-        e ref.pending_check; taken ref.pending_check[] := '{}'; low bigint; lock_id bigint; v_isin text;
+        e ref.pending_check; taken ref.pending_check[] := '{}'; low bigint; lock_id bigint; is_late boolean;
+        v_isin text;
 BEGIN
     IF TG_TABLE_SCHEMA <> 'ref' THEN    -- it acts as the owner: only on ref's own tables
         RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege',
@@ -1628,17 +1664,32 @@ BEGIN
     -- there: below lie the entries earlier phases locked, which the index keeps until the
     -- transaction ends.
     IF low IS NOT NULL THEN
-        FOR lock_id IN
+        -- Entries with rows this run cannot see wait for a later run, noting which rows.
+        UPDATE ref.pending_check p SET waiting = ref.check_lock_missing(p)
+         WHERE p.xact = me AND NOT p.locked AND p.waiting IS NULL AND p.row_seq >= low
+           AND ref.check_lock_missing(p) <> '[]';
+        FOR lock_id, is_late IN
             WITH fresh AS (UPDATE ref.pending_check p SET locked = true
-                            WHERE p.xact = me AND NOT p.locked AND p.row_seq >= low AND ref.check_lock_ready(p)
+                            WHERE p.xact = me AND NOT p.locked AND p.row_seq >= low
+                              AND ref.check_lock_missing(p) = '[]'
                             RETURNING p.*),
-                 todo AS (SELECT ROW(f.seq, f.xact, f.row_seq, f.kind, f.key, f.valid, f.known, f.locked)::ref.pending_check AS t
+                 todo AS (SELECT ROW(f.seq, f.xact, f.row_seq, f.kind, f.key, f.valid, f.known, f.locked, f.waiting)::ref.pending_check AS t
                             FROM fresh f
                           UNION ALL
-                          SELECT t FROM unnest(taken) t WHERE NOT t.locked)
-            SELECT DISTINCT hashtextextended(lk, 0) FROM todo, LATERAL ref.check_lock_keys(todo.t) lk
-             ORDER BY 1 LOOP
-            PERFORM pg_advisory_xact_lock(lock_id);
+                          SELECT t FROM unnest(taken) t WHERE NOT t.locked),
+                 marked AS (SELECT t, (t).waiting IS NOT NULL AND NOT ref.written_here((t).waiting) AS late FROM todo)
+            SELECT hashtextextended(lk, 0), bool_and(marked.late)
+              FROM marked, LATERAL ref.check_lock_keys(marked.t) lk
+             GROUP BY 1 ORDER BY bool_and(marked.late), 1 LOOP
+            IF NOT is_late THEN
+                PERFORM pg_advisory_xact_lock(lock_id);
+            -- A lock found only because another transaction committed a row after this one began
+            -- locking: waiting for it could close a cycle with a writer that took it in order, so
+            -- it is taken now or never.
+            ELSIF NOT pg_try_advisory_xact_lock(lock_id) THEN
+                RAISE EXCEPTION USING ERRCODE = 'serialization_failure',
+                    MESSAGE = 'a row this transaction relies on was committed by another while its checks were locking, and a lock it then needs is held; retry the transaction';
+            END IF;
         END LOOP;
     END IF;
     FOR e IN SELECT * FROM unnest(taken) ORDER BY seq LOOP
@@ -1655,7 +1706,7 @@ BEGIN
             SELECT s.isin INTO v_isin FROM ref.series s WHERE s.series_id = (e.key->>'series_id')::bigint;
             IF NOT FOUND THEN PERFORM ref.missing(format('series %s', e.key->>'series_id')); END IF;
             PERFORM ref.check_isin(v_isin);
-        WHEN 'listing' THEN PERFORM ref.check_listing((e.key->>'listing_id')::bigint);
+        WHEN 'listing' THEN PERFORM ref.check_listing((e.key->>'listing_id')::bigint, (e.key->>'period')::boolean);
         WHEN 'link' THEN PERFORM ref.check_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
         WHEN 'scope' THEN PERFORM ref.check_identifier_scope((e.key->>'identifier_id')::bigint);
         WHEN 'venue' THEN PERFORM ref.check_venue((e.key->>'venue_id')::bigint);

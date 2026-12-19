@@ -41,7 +41,9 @@ no stable API: a minor version may change any public item, and the entry says ho
   (before, two transactions linking series to two listings in opposite orders could, and one was
   refused). The checks keep their names, so `SET CONSTRAINTS ref.g90_check_series_link
   IMMEDIATE` still runs that one early, and their error codes. Applying `sql/reference_data.sql`
-  replaces the per-row checks of an existing schema. Writing costs more: about a fifth more for
+  replaces the per-row checks of an existing schema. A transaction whose links rely on a row
+  another transaction committed while its checks were locking may be refused with SQLSTATE 40001
+  (retry it) rather than wait out of order. Writing costs more: about a fifth more for
   a bulk load checked at commit, about two thirds more when it is checked per statement.
 - The Python collector resumes correction checks after a restart, distinguishes unknown
   predecessor digests from confirmed changes and refuses symbolic links in original paths.

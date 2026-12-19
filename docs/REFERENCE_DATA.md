@@ -698,7 +698,12 @@ refused. A writer that runs the check early (per statement, or one kind by name)
 run, what has been queued since the last, in the same order; across runs its locks follow its
 statements, as row locks do. An entry is locked only once every row its locks follow from is
 written (a link's series, instrument and listing): a link written before its instrument cannot
-have the lock of the convention its instrument's class needs counted as taken. The Python suite tests this with two connections, for a listing
+have the lock of the convention its instrument's class needs counted as taken. A row another
+transaction commits while this one is locking (a series it links to by id, say) can bring in a
+lock below one already taken. Waiting for it could close a cycle with a writer that took it in
+order, so such a lock is taken at once or not at all: when another writer holds it, the
+transaction is refused as a serialization failure (SQLSTATE 40001) and can be retried. A row
+this transaction wrote itself, after running a check early, is waited for as usual. The Python suite tests this with two connections, for a listing
 correction, a venue correction and an ISIN assignment, and with three for the lock order. The
 queue costs a little on every row: a bulk load checked at commit takes about a fifth longer than
 with the per-row checks this design replaced, and one checked per statement about two thirds
