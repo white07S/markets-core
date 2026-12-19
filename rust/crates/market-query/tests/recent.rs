@@ -95,7 +95,7 @@ fn commit(writer: &mut Client, version: &FileVersion, events: &[Event]) -> Resul
 fn review(writer: &mut Client, previous: &FileVersion, replacement: &FileVersion) -> Result {
     writer.execute(
         "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)
-         VALUES ('example', $1, $2, $3, 0)",
+         VALUES ('example', $1::text, $2, $3, 0)",
         &[
             &previous.key.name.as_str(),
             &previous.id.get(),
