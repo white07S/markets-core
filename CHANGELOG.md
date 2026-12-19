@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 - `markets-archive`: publishes closed days of the event store as Parquet with a DuckLake catalog
   in PostgreSQL to the `[s3]` bucket under `archive/`, verifies each release by rows and a digest
   per table, UTC day and series (and every object as originals are verified), then advances the
