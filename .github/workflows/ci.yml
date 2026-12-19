@@ -228,10 +228,12 @@ jobs:
 
   # The Docker Compose stack, as a user starts it: the image built from a clean checkout, then
   # `docker compose up` with a stand-in feed (ci/smoke) until the API is healthy and rows have
-  # arrived. Run twice: with the stack's own database and the profile s3, and with a database
-  # outside the stack (examples/compose.external-db.yaml), and with the stack's own database on a
-  # slow first start (ci/smoke/slow-db-init.yaml), which `migrate` must wait out. The image size
-  # and the times go to the job's summary.
+  # arrived. Run three times: with the stack's own database and the profiles s3 and engine, with
+  # a database outside the stack (examples/compose.external-db.yaml) and the profile engine, and
+  # with the stack's own database on a slow first start (ci/smoke/slow-db-init.yaml), which
+  # `migrate` must wait out. With the profile engine, `markets-engine` must become ready, commit
+  # the feed's files (head I) and project them (head Q = I). The image size and the times go to
+  # the job's summary.
   compose:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -243,11 +245,11 @@ jobs:
           - database: bundled
             config: ci/smoke/bundled-db.toml
             compose_file: compose.yaml:ci/smoke/compose.yaml
-            profiles: s3
+            profiles: s3,engine
           - database: external
             config: ci/smoke/external-db.toml
             compose_file: compose.yaml:ci/smoke/compose.yaml:examples/compose.external-db.yaml:ci/smoke/external-db.yaml
-            profiles: ""
+            profiles: engine
           - database: slow-first-start
             config: ci/smoke/bundled-db.toml
             compose_file: compose.yaml:ci/smoke/compose.yaml:ci/smoke/slow-db-init.yaml
@@ -310,6 +312,41 @@ jobs:
             sleep 1
           done
           echo "::error::no rows within 120 seconds"; exit 1
+      - name: The engine is ready, commits the feed's files and projects them
+        if: contains(matrix.profiles, 'engine')
+        run: |
+          ready='
+          import urllib.request
+          print(urllib.request.urlopen("http://127.0.0.1:8100/readyz", timeout=3).read().decode().strip())
+          '
+          for _ in $(seq 120); do
+            if docker compose exec -T engine python -c "$ready" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          docker compose exec -T engine python -c "$ready" || { echo "::error::the engine was not ready within 120 seconds"; exit 1; }
+          heads='
+          from markets_core import db, settings
+          with db.connect(settings.load().database_url) as conn:
+              print(*conn.execute(
+                  "SELECT (SELECT count(*) FROM market.quote_events), (SELECT count(*) FROM market.trade_reports),"
+                  " coalesce((SELECT ingested FROM ingestion.heads), 0), coalesce((SELECT projected FROM ingestion.heads), 0)"
+              ).fetchone())
+          '
+          for _ in $(seq 120); do
+            read -r quotes trades ingested projected < <(docker compose exec -T engine python -c "$heads") || true
+            echo "engine: quotes $quotes, trades $trades, I $ingested, Q $projected"
+            if [ "${quotes:-0}" -gt 0 ] && [ "${trades:-0}" -gt 0 ] && [ "${ingested:-0}" -ge 2 ] && [ "${projected:-0}" = "${ingested:-0}" ]; then
+              echo "ENGINE_SECONDS=$(( $(date +%s) - UP_START ))" >> "$GITHUB_ENV"
+              metrics='
+          import urllib.request
+          print(urllib.request.urlopen("http://127.0.0.1:8100/metrics", timeout=10).read().decode())
+          '
+              docker compose exec -T engine python -c "$metrics" | tee /dev/stderr | grep -q 'markets_projection_lag_batches{feed="lse-pre"} 0'
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::the engine did not commit and project the feed within 120 seconds"; exit 1
       - name: The explorer and the API serve them
         run: |
           curl -fsS http://127.0.0.1:7100/ | grep -q '<div id="root">'
@@ -332,7 +369,7 @@ jobs:
           for _ in $(seq 60); do curl -fsS http://127.0.0.1:7100/healthz && exit 0; sleep 1; done
           echo "::error::the API did not come back"; exit 1
       - name: The profile s3 made its bucket and refuses unsigned requests
-        if: matrix.profiles == 's3'
+        if: contains(matrix.profiles, 's3')
         run: |
           test "$(docker compose ps --all --format '{{.ExitCode}}' s3-bucket)" = 0
           docker compose logs s3-bucket
@@ -352,6 +389,7 @@ jobs:
             echo "| image build, no cache | ${BUILD_SECONDS} s |"
             echo "| \`compose up\` to /healthz answering | ${HEALTHY_SECONDS} s |"
             echo "| \`compose up\` to rows in the database | ${ROWS_SECONDS} s |"
+            if [ -n "${ENGINE_SECONDS:-}" ]; then echo "| \`compose up\` to the engine's rows projected | ${ENGINE_SECONDS} s |"; fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compose refuses to start without a database password
         if: ${{ !cancelled() }}

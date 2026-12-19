@@ -14,3 +14,8 @@ url = "postgresql://markets@db:5432/markets"
 [api]
 # Inside the container, every interface; compose.yaml publishes the port on the host.
 host = "0.0.0.0"
+
+[engine]
+# Inside the container, every interface, for a Prometheus on the Compose network; compose.yaml
+# publishes nothing of it on the host.
+host = "0.0.0.0"

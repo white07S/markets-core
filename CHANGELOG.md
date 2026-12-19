@@ -6,6 +6,25 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `markets-engine` (crate `market-service`), the Rust engine as one program: it discovers,
+  downloads and keeps a feed's files, commits them through the batch ledger (head I) and projects
+  them into `serving_v2` (head Q), with `/livez`, `/readyz` and the Prometheus `/metrics` on
+  `engine.host` and `engine.port` (new options, default `127.0.0.1:8100`), logs as JSON lines on
+  standard error, and a graceful stop on SIGTERM. It reads `markets.toml` (`[database]`,
+  `[collector]`, `[originals]`, `[engine]`), waits for the database at start and refuses a store
+  schema that is not its own; `markets-engine migrate` brings that schema forward. The image
+  holds it, and `compose.yaml` runs it as the services `engine-migrate` and `engine` under the
+  profile `engine`, off by default, beside the Python collector and sharing its landing area.
+- Breaking (Rust): `market_ingest::Ledger::commit` takes a `Version` (id, key, received time, the
+  listing time the scheduler saw, and the bytes parsed) instead of the id alone; `markets-engine`
+  stores each file version's availability as observed at that listing, or estimated by
+  `dmd-minute-plus-delay` v1 for a file taken from the landing area at start
+  (`market_ingest::dmd_availability`). `market_collector::collect` is replaced by `Collector`,
+  whose `scheduler` a caller can sample while `run` drives it. New: `market_ingest::lines`,
+  `FileDate::utc`, `DMD_DELAY`, and `market_store::verify`, which checks the schema without
+  changing it.
+- The Compose smoke test's stand-in feed uses made-up ISINs with valid check digits.
+
 - `markets-bench`: `generate` fills a database of its own with synthetic days (N days of M
   instruments, through the collector's path; it refuses a database holding other files), and
   `run` replays the explorer's calls against an API and reports p50 and p95 per call against

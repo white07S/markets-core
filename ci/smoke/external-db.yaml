@@ -7,3 +7,7 @@ services:
     extra_hosts: ["host.docker.internal:host-gateway"]
   api:
     extra_hosts: ["host.docker.internal:host-gateway"]
+  engine-migrate:
+    extra_hosts: ["host.docker.internal:host-gateway"]
+  engine:
+    extra_hosts: ["host.docker.internal:host-gateway"]

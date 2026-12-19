@@ -54,6 +54,8 @@ struct File {
     api: Option<toml::Table>,
     #[expect(dead_code, reason = "validated by the programs that use it")]
     names: Option<toml::Table>,
+    #[expect(dead_code, reason = "validated by the programs that use it")]
+    engine: Option<toml::Table>,
 }
 
 #[derive(Deserialize, Default)]

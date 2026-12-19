@@ -338,6 +338,8 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `api.web_dir` | string | unset | the built explorer (`npm run build` in `web/`); unset, `web/dist` in the checkout | `"/srv/markets/web"` |
 | `api.theme_css` | string | unset | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding | `"theme.css"` |
 | `names.openfigi_key_env` | string | unset | the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups; unset, no key | `"OPENFIGI_API_KEY"` |
+| `engine.host` | string | `"127.0.0.1"` | the IP address `markets-engine` serves its health (`/livez`, `/readyz`) and Prometheus metrics (`/metrics`) on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
+| `engine.port` | integer, 1 to 65535 | `8100` | the port of `markets-engine`'s health and metrics endpoints | `9100` |
 
 **The explorer's look** is the CSS variables in [`web/src/theme/default.css`](web/src/theme/default.css):
 fonts, colours (light and dark), corners and spacing. Replace that file before building, or set
@@ -354,6 +356,7 @@ fonts, colours (light and dark), corners and spacing. Replace that file before b
 | `migrate` | brings the schema forward, then exits; `collector` and `api` start only once it has succeeded | no |
 | `collector` | discovers, downloads, keeps and loads feed files; originals in the volume `originals` | no |
 | `api` | the HTTP API and the explorer, on `127.0.0.1:7100` of the host | no |
+| `engine-migrate`, `engine` | the Rust engine (`markets-engine`, below) and the one-shot that brings its schemas forward; only with `--profile engine` | yes; off until it replaces `collector` |
 | `s3`, `s3-bucket` | an S3-compatible store ([Versity S3 Gateway](https://github.com/versity/versitygw), objects as plain files in the volume `s3`) and a one-shot that creates its bucket; only with `--profile s3` | yes; nothing writes to it yet, it is there for the archive |
 
 `markets.toml` beside `compose.yaml` is mounted read-only into every program
@@ -390,13 +393,24 @@ docker compose up --detach
 ```
 
 A database on the Docker host itself is `host.docker.internal`, with
-`extra_hosts: ["host.docker.internal:host-gateway"]` added to `migrate`, `collector` and `api` in
-an override of your own.
+`extra_hosts: ["host.docker.internal:host-gateway"]` added to `migrate`, `collector` and `api`
+(and `engine-migrate` and `engine` with the profile `engine`) in an override of your own.
 
 **The S3 store** runs with `docker compose --profile s3 up --detach` (or `COMPOSE_PROFILES=s3`
 in `.env`) and `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` set; `s3-bucket` creates
 `S3_BUCKET` and leaves an existing one alone. A bucket elsewhere needs nothing from this file:
 leave the profile off.
+
+**The Rust engine** runs with `docker compose --profile engine up --detach` (or
+`COMPOSE_PROFILES=engine` in `.env`). `markets-engine` collects the configured feeds into its own
+schemas (`ingestion`, `market`, `serving_v2`), commits each file once and projects it into the
+serving tables, beside the Python collector and sharing its landing area; the explorer does not
+read those tables yet. `engine-migrate` brings them forward first (`markets-engine migrate`), and
+the engine refuses to start on a schema that is not its own. Its health (`/livez`, `/readyz`)
+and Prometheus metrics (`/metrics`) are on port 8100 inside the Compose network (`engine.host`,
+`engine.port`), published nowhere; logs are JSON lines. On `docker compose stop` it finishes its
+round and its batch (up to two minutes); a harder stop loses nothing. Its use of `database.url`
+and the details are in [`rust/crates/market-service`](rust/crates/market-service/README.md).
 
 **Upgrading** is pulling a newer tag (or `git pull` and a rebuild) and `docker compose up
 --detach`: `migrate` brings the schema forward first, and refuses a database whose schema is
@@ -409,7 +423,7 @@ configuration when it starts.
 
 The image runs as an unprivileged user (uid 10001) and holds the programs, the schema
 (`sql/`) and the built explorer; its command is `markets-api`, `markets-collect`,
-`markets-migrate`, `markets-rebuild` or `markets-sizes`. Without Docker, the same programs run under systemd
+`markets-migrate`, `markets-rebuild`, `markets-sizes` or `markets-engine`. Without Docker, the same programs run under systemd
 against an existing PostgreSQL ([Without Docker](#without-docker)).
 
 ## Extending

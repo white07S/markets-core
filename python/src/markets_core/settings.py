@@ -298,6 +298,22 @@ class Names(_Section):
     )
 
 
+class Engine(_Section):
+    host: Annotated[str, AfterValidator(_ip)] = Field(
+        default="127.0.0.1",
+        description="the IP address `markets-engine` serves its health (`/livez`, `/readyz`) and "
+        "Prometheus metrics (`/metrics`) on; `0.0.0.0` or `::` for every interface",
+        examples=["0.0.0.0"],
+    )
+    port: int = Field(
+        default=8100,
+        ge=1,
+        le=65535,
+        description="the port of `markets-engine`'s health and metrics endpoints",
+        examples=[9100],
+    )
+
+
 class ConfigFile(_Section):
     database: Database
     collector: Collector = Collector()
@@ -306,6 +322,7 @@ class ConfigFile(_Section):
     retention: Retention = Retention()
     api: Api = Api()
     names: Names = Names()
+    engine: Engine = Engine()
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,37 @@
+[package]
+name = "market-service"
+description = "The `markets-engine` program: landing, scheduler, batch ledger and projector in one process, with health, metrics, logs and a graceful stop."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "markets-engine"
+path = "src/main.rs"
+
+[dependencies]
+market-collector = { path = "../market-collector" }
+market-core.workspace = true
+market-engine.workspace = true
+market-ingest.workspace = true
+market-store.workspace = true
+postgres.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+signal-hook = "0.4"
+tiny_http = "0.12"
+tokio-postgres-rustls = "0.14"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }
+webpki-roots = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+ureq = { version = "3", default-features = false }

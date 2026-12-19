@@ -1,6 +1,6 @@
-//! The collector's composition root: reads `markets.toml`, builds the HTTP client, the clock,
-//! the DMD adapters and the landing area, and runs the scheduler of `market-ingest` with a
-//! ledger the caller supplies.
+//! The collector's part of the composition: reads `markets.toml`, builds the HTTP client, the
+//! clock, the DMD adapters and the landing area, and runs the scheduler of `market-ingest` with a
+//! ledger the caller supplies (`markets-engine`, in `market-service`, supplies the batch ledger).
 //!
 //! Every port here is blocking (HTTP, the file system, the PostgreSQL client), so the scheduler
 //! runs on threads it owns and joins; no async runtime is started.
@@ -60,36 +60,69 @@ impl Stop {
     }
 }
 
-/// Collects the configured feeds into `ledger` until `stop`: recovery from the landing area,
-/// then a round every `collector.round_seconds`, each round's report given to `on_round`. On
-/// stop, the files already kept are committed before this returns.
-///
-/// # Errors
-/// A feed id that is not valid (never for the built-in feeds).
-pub fn collect<L: Ledger>(
-    settings: &Settings,
-    ledger: &L,
-    stop: &Stop,
-    mut on_round: impl FnMut(&Report),
-) -> Result<Report, IdError> {
-    let http = Http::new(&settings.user_agent, HttpLimits::default());
-    let sources = settings
-        .feeds
-        .iter()
-        .map(|feed| {
-            Ok(Source {
-                feed: feed.feed()?.id,
-                adapter: Dmd::new(&settings.dmd_url, feed, http.clone())?,
+/// The collector's parts, built from the settings: one DMD adapter per configured feed over one
+/// HTTP client, the landing area at `originals.dir`, the clock and the limits. It builds the
+/// [`Scheduler`] for a ledger the caller supplies, which the caller may also sample (its queue
+/// and discovery times, for metrics) while [`Collector::run`] drives it.
+#[derive(Debug)]
+pub struct Collector {
+    sources: Vec<Source<Dmd<Http>>>,
+    landing: Landing,
+    clock: SystemClock,
+    settings: Settings,
+}
+
+impl Collector {
+    /// The collector `settings` describe.
+    ///
+    /// # Errors
+    /// A feed id that is not valid (never for the built-in feeds).
+    pub fn new(settings: &Settings) -> Result<Self, IdError> {
+        let http = Http::new(&settings.user_agent, HttpLimits::default());
+        let sources = settings
+            .feeds
+            .iter()
+            .map(|feed| {
+                Ok(Source {
+                    feed: feed.feed()?.id,
+                    adapter: Dmd::new(&settings.dmd_url, feed, http.clone())?,
+                })
             })
+            .collect::<Result<Vec<_>, IdError>>()?;
+        Ok(Self {
+            sources,
+            landing: Landing::new(&settings.originals_dir),
+            clock: SystemClock,
+            settings: settings.clone(),
         })
-        .collect::<Result<Vec<_>, IdError>>()?;
-    let landing = Landing::new(&settings.originals_dir);
-    let clock = SystemClock;
-    let scheduler = Scheduler::new(&sources, &landing, ledger, &clock, settings.limits);
-    Ok(scheduler.run(|report| {
-        on_round(report);
-        !stop.wait(settings.round)
-    }))
+    }
+
+    /// The scheduler over these feeds, committing into `ledger`.
+    #[must_use]
+    pub fn scheduler<'a, L: Ledger>(&'a self, ledger: &'a L) -> Scheduler<'a, Dmd<Http>, L, SystemClock> {
+        Scheduler::new(
+            &self.sources,
+            &self.landing,
+            ledger,
+            &self.clock,
+            self.settings.limits,
+        )
+    }
+
+    /// Runs `scheduler` until `stop`: recovery from the landing area, then a round every
+    /// `collector.round_seconds`, each round's report given to `on_round`. On stop, the files
+    /// already kept are committed before this returns.
+    pub fn run<L: Ledger>(
+        &self,
+        scheduler: &Scheduler<'_, Dmd<Http>, L, SystemClock>,
+        stop: &Stop,
+        mut on_round: impl FnMut(&Report),
+    ) -> Report {
+        scheduler.run(|report| {
+            on_round(report);
+            !stop.wait(self.settings.round)
+        })
+    }
 }
 
 #[cfg(test)]

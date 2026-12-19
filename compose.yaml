@@ -74,6 +74,37 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # The Rust engine (`markets-engine`): collects, commits and projects into its own schemas
+  # (ingestion, market, serving_v2) beside the Python collector, sharing its landing area; only
+  # with `--profile engine` until it replaces the collector. `engine-migrate` brings those
+  # schemas forward first, then exits. Health and metrics on port 8100 inside the network
+  # (engine.port), published nowhere.
+  engine-migrate:
+    <<: *markets
+    profiles: [engine]
+    command: ["markets-engine", "migrate"]
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  engine:
+    <<: *markets
+    profiles: [engine]
+    command: ["markets-engine"]
+    # On SIGTERM it finishes its round and its batch; what a harder stop cuts short is taken up
+    # again at the next start.
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/readyz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      engine-migrate:
+        condition: service_completed_successfully
+
   # An S3-compatible store, the Versity S3 Gateway keeping objects as plain files in its volume;
   # only with `--profile s3`. Nothing in markets-core writes to it yet; it is there for the
   # archive. Its S3 API is published on the host's loopback.

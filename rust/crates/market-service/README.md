@@ -1,0 +1,87 @@
+# market-service
+
+`markets-engine`: the Rust engine as one program, and its composition root. It is the one place
+that reads the clock, opens sockets, installs signal handlers and starts threads; every thread is
+scoped and joined before it returns.
+
+```text
+signals ─▶ stop ─┬─▶ collector: discover ─▶ download ─▶ keep ─▶ parse ─▶ ledger (head I) ─┐ ring
+                 └─▶ projector: project_next until Q = I, then wait for a ring ◀─────────────┘
+http: /livez /readyz /metrics
+```
+
+- **Collector:** the scheduler of `market-ingest`, built by `market-collector` from
+  `[collector]` and `[originals]`, keeping originals in the landing area the Python collector
+  also uses.
+- **Ledger:** `StoreLedger` implements the scheduler's `Ledger` port over the batch ledger of
+  `market-store`: each file version is committed once, with its events, their raw lines, its
+  rejections and its availability (observed at the catalogue listing the scheduler saw, or
+  estimated by `dmd-minute-plus-delay` v1 for a file found in the landing area at start).
+  Sessions come from a small pool; a session that failed is dropped, so a restarted database
+  costs one failed commit, which the scheduler retries from the landing area.
+- **Projector:** `market_store::projector::project_next` one batch per transaction until Q
+  reaches I, woken by each commit or every second. Every error is retried after a pause that
+  doubles up to a minute; a batch that keeps failing holds Q there, visible as I − Q.
+
+## Running it
+
+```sh
+markets-engine            # until SIGTERM or SIGINT
+markets-engine migrate    # bring the store's schema forward, then exit
+```
+
+The configuration is `markets.toml` in the working directory, or the file `MARKETS_CONFIG`
+names: `[database]`, `[collector]`, `[originals]` and `[engine]` of the README's Configuration
+table, checked as the Python programs check them; anything refused stops it with exit status 2
+and a message naming the key.
+
+- `database.url` is read by the Rust PostgreSQL client, which takes libpq URLs and `key=value`
+  strings with the options it knows; one it does not know is refused at start. The password
+  comes from `database.password_env`, or else from `PGPASSWORD`; `~/.pgpass` is not read. With
+  `sslmode=prefer` (the default) or `require`, the server's certificate is verified against the
+  Mozilla roots and its host name, which is stricter than libpq: a server with a self-signed
+  certificate needs `sslmode=disable` on a network you trust.
+- The login needs the rights of `markets_ingest` (or to own the store); `migrate` needs the
+  owner's, as `market_store::migrate` says.
+
+**Start.** It listens on `engine.host:engine.port` at once, then waits for the database (not
+ready meanwhile, retrying with a pause up to 30 s) and checks the store's schema
+(`market_store::verify`): a schema not migrated, newer than this build or changed stops it with
+exit status 1, naming `markets-engine migrate`. Then the collector, after recovering the landing
+area, and the projector start.
+
+**Stop.** On SIGTERM or SIGINT it is no longer ready; the collector finishes its round (the files
+it kept are committed) and the projector its batch; then the endpoints close and it exits 0. A
+harder stop loses nothing: the landing area and the ledger hold what was kept, and the next
+start takes it up. A worker that panics stops the others and the engine exits 1.
+
+## Endpoints
+
+| Path | Answer |
+|---|---|
+| `GET /livez` | `200 live`; `503 failed` once a worker failed |
+| `GET /readyz` | `200 ready` while running and the projector's last query succeeded; otherwise `503` and `starting`, `stopping`, `failed` or `database unavailable` |
+| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections and queue bytes per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason when the store cannot be read, at once while the projector cannot reach it (the endpoints answer one request at a time) |
+
+They carry no secret and change nothing; publish them only where the monitoring needs them.
+
+## Logs
+
+JSON lines on standard error, one object per event with `timestamp`, `level`, `target`,
+`message` and its fields: each commit (`feed`, `file`, `batch`, `late`), each quarantined file,
+each projected batch, each collector round's totals and failures (`feed`, `file`, `stage`), and
+every retry with its error. Errors from PostgreSQL never hold the password.
+
+## Tests
+
+- Unit tests: each refusal of `Settings` names its option, and no secret is shown; readiness and
+  liveness by phase.
+- `tests/examples.rs`: the repository's example and smoke-test configurations load, and the
+  Compose smoke test's stand-in feed parses without a refused row.
+- `tests/engine.rs`: without a database, the engine is live and not ready, `/metrics` answers
+  `503`, a stop ends it, and a port in use is refused naming the options. With
+  `MARKETS_TEST_DATABASE_URL` (it creates and drops the database `markets_engine_test` and the
+  `markets_*` roles, and refuses a cluster where they exist): an unmigrated store is refused,
+  then a stand-in feed on the loopback interface is taken in end to end until Q = I = 2, with
+  rows in the event and serving tables, both versions' availability observed, the originals
+  kept, and the metrics read back.

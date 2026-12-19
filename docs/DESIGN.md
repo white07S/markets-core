@@ -313,7 +313,11 @@ market-py ─▶ market-query ─▶ market-engine ─▶ market-core
                  │                 ▲
                  └─▶ market-store ─┘─▶ market-core
 market-collector ─▶ market-ingest ─▶ market-core
+market-service ─▶ market-collector, market-store, market-engine
 ```
+
+- `market-service` is the composition root of the `markets-engine` program: the one crate that
+  wires the clock, sockets, signals and threads to the others.
 
 - `market-core` depends on no I/O, database client, clock or runtime. Time is an argument.
 - Adapters depend on the core through narrow ports, never the reverse.
@@ -342,7 +346,9 @@ archive age, last successful restore, query p95.
 
 The supported deployment for someone starting their own is the `compose.yaml` at the root:
 `db` (PostgreSQL with TimescaleDB), a one-shot `migrate`, `collector`, `api` (which also serves
-the explorer) and, under the profile `s3`, an S3-compatible store. One image runs every program
+the explorer), under the profile `engine` the Rust engine (`markets-engine`: landing, scheduler,
+batch ledger and projector in one process, with readiness, liveness and metrics) and its one-shot
+`engine-migrate`, and under the profile `s3` an S3-compatible store. One image runs every program
 with a different command; it is built and smoke-tested in CI and published for each release tag.
 
 - **Everything per deployment is configuration**, in one validated file: which feeds, where the

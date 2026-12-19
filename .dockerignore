@@ -1,4 +1,4 @@
-# What the image build never needs: build output, local state, the Rust workspace, git.
+# What the image build never needs: build output, local state, git.
 **/node_modules
 **/dist
 **/.venv
@@ -7,4 +7,3 @@
 **/originals
 **/markets.toml
 .git
-rust

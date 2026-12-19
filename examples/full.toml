@@ -60,3 +60,9 @@ theme_css = "theme.css"
 [names]
 # The environment variable that holds an OpenFIGI API key, for larger and faster lookups.
 openfigi_key_env = "OPENFIGI_API_KEY"
+
+[engine]
+# The IP address and port of markets-engine's health (/livez, /readyz) and Prometheus metrics
+# (/metrics); 0.0.0.0 is every interface.
+host = "0.0.0.0"
+port = 9100

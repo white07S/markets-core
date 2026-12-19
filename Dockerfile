@@ -1,5 +1,5 @@
-# One image for every program: `markets-migrate`, `markets-collect` or `markets-api` (the
-# default), chosen by the container's command. compose.yaml runs all three.
+# One image for every program: `markets-migrate`, `markets-collect`, `markets-api` (the
+# default) or `markets-engine`, chosen by the container's command. compose.yaml runs them.
 #
 # The layout inside mirrors a checkout (/app/python, /app/sql, /app/web/dist), so the programs
 # find the schema and the built explorer where they look for them in a checkout.
@@ -13,7 +13,18 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-# 2. The Python environment, from the lock file; uv stays in this stage.
+# 2. The Rust engine (`markets-engine`), from the lock file, with the toolchain
+#    rust/rust-toolchain.toml names (RUSTUP_TOOLCHAIN: the image's own, no components to fetch).
+FROM rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f AS rust
+ENV RUSTUP_TOOLCHAIN=1.97.1 CARGO_TERM_COLOR=never
+WORKDIR /app/rust
+COPY rust/ ./
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/app/rust/target,sharing=locked \
+    cargo build --locked --release -p market-service --bin markets-engine \
+    && install -m 0755 target/release/markets-engine /usr/local/bin/markets-engine
+
+# 3. The Python environment, from the lock file; uv stays in this stage.
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS python
 COPY --from=uv /uv /usr/local/bin/uv
@@ -25,11 +36,12 @@ RUN uv sync --locked --no-dev --no-install-project
 COPY python/src ./src
 RUN uv sync --locked --no-dev
 
-# 3. The runtime: Python, the environment, the schema and the explorer; no build tools.
+# 4. The runtime: Python, the environment, the engine, the schema and the explorer; no build
+#    tools.
 FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="markets-core" \
-      org.opencontainers.image.description="Collector, HTTP API and explorer for delayed market data files" \
+      org.opencontainers.image.description="Collector, engine, HTTP API and explorer for delayed market data files" \
       org.opencontainers.image.source="https://github.com/white07S/markets-core" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}"
@@ -38,6 +50,7 @@ RUN groupadd --system --gid 10001 markets \
     && mkdir -p /srv/markets/originals \
     && chown markets:markets /srv/markets/originals
 COPY --from=python /app/python /app/python
+COPY --from=rust /usr/local/bin/markets-engine /usr/local/bin/markets-engine
 COPY sql /app/sql
 COPY --from=web /app/web/dist /app/web/dist
 # The configuration is mounted at /srv/markets/markets.toml; originals.dir's default

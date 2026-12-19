@@ -11,3 +11,7 @@ services:
     depends_on:
       feed:
         condition: service_started
+  engine:
+    depends_on:
+      feed:
+        condition: service_started
