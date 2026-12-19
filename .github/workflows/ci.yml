@@ -1,7 +1,8 @@
 # What every pull request and every release must pass: formatting, clippy with warnings as
 # errors, the tests (doc-tests included), and no tracked build output. The toolchain is the one
 # rust/rust-toolchain.toml names. The Python package (python/) is formatted, linted and tested,
-# its database tests against TimescaleDB in a service container, and its latency benchmark run
+# its database tests against TimescaleDB in a service container, the explorer against a store the
+# engine fills, and its latency benchmark run
 # on synthetic data; the Python bindings (rust/crates/market-py) are built into a wheel and
 # tested the same way; the explorer (web/) is type-checked and built; the reference-data SQL and
 # its tests run on PostgreSQL 17; the engine connects over TLS to a server whose certificate a
@@ -218,8 +219,51 @@ jobs:
       # The archive's tests load these and never download them.
       - name: DuckDB extensions
         run: uv run markets-archive --install-extensions
+      # The tests marked `engine` need a built markets-engine: the explorer job runs them.
       - name: pytest
-        run: uv run pytest -v -rs
+        run: uv run pytest -v -rs -m "not engine"
+
+  # The explorer against a store only markets-engine writes (python/tests/test_explorer_engine.py):
+  # the engine is built, then the parity fixtures are taken in by the collector and by the engine
+  # from one landing area, and the API's day views of both are compared.
+  explorer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MARKETS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (rust-toolchain.toml)
+        working-directory: rust
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build markets-engine
+        working-directory: rust
+        run: |
+          cargo build --locked -p market-service --bin markets-engine
+          echo "MARKETS_TEST_ENGINE=$PWD/target/debug/markets-engine" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: uv sync --locked
+        working-directory: python
+        run: uv sync --locked
+      - name: pytest -m engine
+        working-directory: python
+        run: uv run pytest -v -rs -m engine
 
   # The Python bindings (rust/crates/market-py): formatted and linted, the wheel built with
   # maturin and kept as an artifact, then installed and its tests run against TimescaleDB in a

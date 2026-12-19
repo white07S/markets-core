@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
 import type { ReactNode } from "react";
 
-import type { Glossary, Kind, QuoteRow, Rows, TradeRow } from "../lib/api";
+import type { Glossary, Kind, Pick, QuoteRow, Rows, TradeRow } from "../lib/api";
 
 /** The instrument: its name and ticker when OpenFIGI knows it, always its ISIN. */
 function Instrument({ r }: { r: QuoteRow | TradeRow }) {
@@ -17,8 +17,15 @@ function Instrument({ r }: { r: QuoteRow | TradeRow }) {
 }
 import { bps, clock, compact, count, pct, price } from "../lib/format";
 
-/** A row of the instrument table: an instrument, and for trades one currency of it. */
-export const rowKey = (r: QuoteRow | TradeRow) => ("currency" in r ? `${r.isin}|${r.currency ?? ""}` : r.isin);
+/** A row of the instrument table: an instrument (a series, from the engine's store), and for trades one currency of it. */
+export const rowKey = (r: QuoteRow | TradeRow) =>
+  instrumentKey({ isin: r.isin, series: r.series ?? null }, "currency" in r ? (r.currency ?? "") : null);
+
+/** The key of an opened instrument, in one currency for trades: as `rowKey` names its row. */
+export const instrumentKey = (p: Pick, currency: string | null) => {
+  const id = p.series !== null ? `series:${p.series}` : (p.isin ?? "");
+  return currency === null ? id : `${id}|${currency}`;
+};
 
 type Column<T> = { key: string; label: string; align?: "right"; sortable?: boolean; cell: (row: T) => ReactNode; title?: string };
 
@@ -78,7 +85,7 @@ export function InstrumentTable({
   sort: string;
   desc: boolean;
   onSort: (key: string) => void;
-  onOpen: (isin: string, currency: string | null) => void;
+  onOpen: (pick: Pick, currency: string | null) => void;
   selected: string | null;
 }) {
   const columns = (kind === "pre" ? QUOTES : TRADES) as Column<QuoteRow | TradeRow>[];
@@ -110,7 +117,7 @@ export function InstrumentTable({
           {items.map((row) => (
             <tr
               key={rowKey(row)}
-              onClick={() => onOpen(row.isin, "currency" in row ? (row.currency ?? "") : null)}
+              onClick={() => onOpen({ isin: row.isin, series: row.series ?? null }, "currency" in row ? (row.currency ?? "") : null)}
               aria-selected={selected === rowKey(row)}
               className="cursor-pointer transition-colors duration-100 hover:bg-subtle aria-selected:bg-subtle"
             >

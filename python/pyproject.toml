@@ -46,3 +46,4 @@ extend-select = ["I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["engine: needs a built markets-engine (MARKETS_TEST_ENGINE); CI's explorer job runs them"]

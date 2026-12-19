@@ -484,6 +484,63 @@ the store's rows, which is possible only while they are still there, so `markets
 to run while B names a release the store has not recorded. Test a restore of the database and of
 the catalog first, too: after eviction the archive is the only copy of those rows.
 
+## The explorer on the engine's store
+
+`markets-api` reads the tables `markets-collect` fills unless `api.store = "engine"`: it then
+reads the store `markets-engine` fills (`serving_v2`, `market` and `ingestion`), so a deployment
+can stop `markets-collect` and keep its explorer current. Give it a login of its own granted the
+`markets_read` role and nothing else (`api.url`, `api.password_env`):
+
+```toml
+[api]
+store = "engine"
+collector_before = "2026-01-05"   # optional: earlier days from the collector's tables
+url = "postgresql://markets_reader@db.example.com:5432/markets?sslmode=require"
+password_env = "MARKETS_API_PASSWORD"
+```
+
+```sql
+CREATE ROLE markets_reader LOGIN PASSWORD '…' IN ROLE markets_read;
+```
+
+**Every answer names the revision it is as of**: the projection head Q and the number of reviews
+the projector has applied, as `"revision": {"batch": Q, "reviews": n}` in an answer that is an
+object (and in each day of `/api/feeds`), and as the header `Markets-Revision: Q.n`. Each answer
+is read in one snapshot, so all of it is of that revision; a cache keys on it.
+
+**Days before the engine started.** Choose one:
+
+- **Read them where they are.** `api.collector_before` names the first UTC day read from the
+  engine's store; earlier days are read from the collector's tables, which nothing writes once
+  `markets-collect` is stopped. `markets-migrate` grants `markets_read` what the API reads there
+  once that role exists, so run it after `markets-engine migrate` (a later run does it too).
+- **Take the kept originals in.** The engine keeps originals in the same layout as the collector
+  (`<originals.dir>/<feed>/<date>/<name>`), and at every start it takes in each kept file of its
+  feeds that its store does not hold. Pointing `originals.dir` at the collector's, or copying
+  files there (from the bucket, say), brings those days into the engine's store, each file once;
+  leave `api.collector_before` unset then. Files are committed as found, so a long history takes
+  a while and its availability is estimated (`dmd-minute-plus-delay`), not observed.
+
+**What the views are, read from the engine's store.** The same endpoints and shapes, with these
+differences by design (`python/tests/test_explorer_engine.py` compares both on the same files
+and lists each one):
+
+- An instrument is a **series** (`series`, with its instrument code as `isin`): an order book, or
+  an instrument at one MIC of execution in one currency. `/candles` and `/rows` take `series=`
+  where the collector's days take `isin=`.
+- **Counts are as published** (rows, distinct series, activity per minute): quotes by
+  distribution time, trade reports by publication time, or by execution time for a report that
+  gives none. A file version held for review counts nowhere.
+- **Trade figures are effective trades by execution minute**: a cancellation takes its trade
+  out, an amendment replaces it, and a report of an older trade counts on the day it was
+  executed. `notional` is cash turnover (price × quantity of reports in monetary notation only);
+  an instrument's `last` is its last trade's execution time.
+- **Times are exact**: the original clock floored to the microsecond.
+- **Rows of an evicted day** are in the archive only: `/rows` answers `409` for them, while the
+  day's figures still come from the serving tables.
+- A day's ranking sums the day's minute rows (no table per series and day is kept); names come
+  from the collector's `instruments` table where it exists, which the engine does not fill.
+
 ## Configuration
 
 One TOML file configures a deployment: `markets.toml` in the working directory, or the path in
@@ -541,6 +598,10 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `api.port` | integer, 1 to 65535 | `8000` | the port the API listens on | `8080` |
 | `api.web_dir` | string | unset | the built explorer (`npm run build` in `web/`); unset, `web/dist` in the checkout | `"/srv/markets/web"` |
 | `api.theme_css` | string | unset | a CSS file served as `/theme.css` after the built-in theme, to restyle the explorer without rebuilding | `"theme.css"` |
+| `api.store` | string | `"collector"` | what the API reads: `collector`, the tables `markets-collect` fills, or `engine`, the store `markets-engine` fills (its serving, event and ledger tables), with every answer naming the revision it is as of | `"engine"` |
+| `api.collector_before` | string | unset | with `api.store = "engine"`, a UTC day (`YYYY-MM-DD`): days before it are read from the tables `markets-collect` filled, read-only, and this day and later from the engine's store; unset, every day from the engine's store | `"2026-01-05"` |
+| `api.url` | string | unset | the database login the API reads with, as `database.url` and in the same database; with `api.store = "engine"` a login granted the `markets_read` role and nothing else; unset, `database.url` | `"postgresql://markets_reader@db.example.com:5432/markets?sslmode=require"` |
+| `api.password_env` | string | unset | the environment variable that holds that login's password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `api.url` is unset) | `"MARKETS_API_PASSWORD"` |
 | `names.openfigi_key_env` | string | unset | the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups; unset, no key | `"OPENFIGI_API_KEY"` |
 | `engine.host` | string | `"127.0.0.1"` | the IP address `markets-engine` serves its health (`/livez`, `/readyz`) and Prometheus metrics (`/metrics`) on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `engine.port` | integer, 1 to 65535 | `8100` | the port of `markets-engine`'s health and metrics endpoints | `9100` |

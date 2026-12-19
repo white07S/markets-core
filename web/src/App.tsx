@@ -5,7 +5,7 @@ import { useSearchParams } from "react-router";
 import { ActivityChart } from "./components/ActivityChart";
 import { GuidePanel, InstrumentPanel } from "./components/Panels";
 import { SchemeSwitch } from "./components/SchemeSwitch";
-import { InstrumentTable, RawTable, rowKey } from "./components/Tables";
+import { InstrumentTable, RawTable, instrumentKey, rowKey } from "./components/Tables";
 import { Card, CursorPager, Empty, Pager, Segmented, Stat } from "./components/ui";
 import {
   PAGE,
@@ -20,6 +20,7 @@ import {
   type Coverage,
   type Day,
   type Feed,
+  type Pick,
   type QuoteRow,
   type Scope,
   type Summary,
@@ -56,6 +57,8 @@ function useView() {
     // The same `page`, on the rows tab: where the page of rows starts.
     cursor: rowsCursor(params.get("page")),
     isin: params.get("isin"),
+    // The opened instrument's series, on a day read from the engine's store.
+    series: params.get("series"),
     ccy: params.get("ccy"),
     interval: params.get("iv") ?? "5m",
     set,
@@ -119,7 +122,7 @@ export function App() {
                   key={id}
                   type="button"
                   aria-current={feed?.id === id ? "page" : undefined}
-                  onClick={() => view.set({ feed: id, page: null, isin: null, ccy: null, q: null, sort: null, desc: null, tab: null })}
+                  onClick={() => view.set({ feed: id, page: null, isin: null, series: null, ccy: null, q: null, sort: null, desc: null, tab: null })}
                   className="flex h-9 w-full cursor-pointer items-center rounded-small px-3 text-left text-sm text-muted transition-colors duration-100 hover:bg-subtle hover:text-ink aria-[current=page]:bg-subtle aria-[current=page]:font-medium aria-[current=page]:text-ink"
                 >
                   {kind === "pre" ? "Quotes" : "Trades"}
@@ -176,7 +179,7 @@ function FeedView({ feed, view }: { feed: Feed; view: View }) {
           label="Day"
           value={day.day}
           options={feed.days.map((d) => ({ value: d.day, label: dayLabel(d.day) }))}
-          onChange={(d) => view.set({ day: d, page: null, isin: null, ccy: null })}
+          onChange={(d) => view.set({ day: d, page: null, isin: null, series: null, ccy: null })}
         />
       </div>
       {waiting ? (
@@ -323,7 +326,7 @@ function FileView({ feed, scope, day, coverage, view }: { feed: Feed; scope: Sco
               { value: "rows", label: "Rows as published" },
             ]}
             // The instrument panel belongs to the list: leaving the list closes it.
-            onChange={(tab) => view.set({ tab: tab === "instruments" ? null : tab, page: null, isin: null, ccy: null })}
+            onChange={(tab) => view.set({ tab: tab === "instruments" ? null : tab, page: null, isin: null, series: null, ccy: null })}
           />
           {view.tab === "instruments" && (
             <form
@@ -374,8 +377,9 @@ function InstrumentsView({ feed, scope, view }: { feed: Feed; scope: Scope; view
   const sort = view.sort || (feed.kind === "pre" ? "updates" : "notional");
   const instruments = outcome(useInstruments<QuoteRow | TradeRow>(scope, { q: view.q, sort, desc: view.desc, page: view.page }));
   // A trades instrument is opened in one currency: "" for trades that state none.
-  const currency = feed.kind === "post" && view.isin ? (view.ccy ?? "") : null;
-  const selectedKey = view.isin === null ? null : currency === null ? view.isin : `${view.isin}|${currency}`;
+  const pick: Pick | null = view.isin === null && view.series === null ? null : { isin: view.isin, series: view.series === null ? null : Number(view.series) };
+  const currency = feed.kind === "post" && pick ? (view.ccy ?? "") : null;
+  const selectedKey = pick === null ? null : instrumentKey(pick, currency);
   const selected = instruments.state === "ready" ? instruments.data.items.find((i) => rowKey(i) === selectedKey) : undefined;
 
   return (
@@ -395,7 +399,7 @@ function InstrumentsView({ feed, scope, view }: { feed: Feed; scope: Scope; view
             desc={view.desc}
             selected={selectedKey}
             onSort={(key) => view.set({ sort: key, desc: key === sort && view.desc ? "0" : null, page: null })}
-            onOpen={(isin, ccy) => view.set({ isin, ccy })}
+            onOpen={(p, ccy) => view.set({ isin: p.isin, series: p.series === null ? null : String(p.series), ccy })}
           />
           <Pager page={view.page} total={instruments.data.total} size={PAGE} onPage={(p) => view.set({ page: String(p) })} />
         </>
@@ -404,12 +408,12 @@ function InstrumentsView({ feed, scope, view }: { feed: Feed; scope: Scope; view
         key={selectedKey ?? ""}
         feed={feed}
         scope={scope}
-        isin={view.isin}
+        pick={pick}
         currency={currency}
         row={selected}
         interval={view.interval}
         onInterval={(iv) => view.set({ iv })}
-        onClose={() => view.set({ isin: null, ccy: null })}
+        onClose={() => view.set({ isin: null, series: null, ccy: null })}
       />
     </>
   );

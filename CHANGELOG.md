@@ -6,6 +6,14 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `markets-api` can read the store `markets-engine` fills (`api.store = "engine"`), so a
+  deployment can stop `markets-collect`: every endpoint answers from `serving_v2`, `market` and
+  `ingestion` in one snapshot, naming its revision (`revision` in the body, the
+  `Markets-Revision` header). Instruments are series (`series=` on `/candles` and `/rows`).
+  `api.collector_before` reads earlier days from the collector's tables; `api.url` and
+  `api.password_env` give the API a login of its own (`markets_read` for the engine's store).
+  `markets-migrate` grants `markets_read` what the API reads of the collector's tables. The
+  explorer asks for a series where an answer gives one.
 - market-ingest keeps a trade report priced in percent of nominal (`PERC`) without a price
   currency on the instrument-keyed feeds (Turquoise Europe post-trade, the TRADEcho reports),
   as the Python parser does, instead of refusing it (`series key: currency blank`). Its price

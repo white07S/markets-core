@@ -265,6 +265,17 @@ coverage, pending corrections and the last available time, so a cache key is (sc
 never just the day. Applying a review changes serving rows without moving Q, so the serving
 tables' revision is Q and the number of reviews the projector has applied, never Q alone.
 
+**Decided** for the explorer's API on the engine's store (`markets-api` with `api.store =
+"engine"`, [README](../README.md#the-explorer-on-the-engines-store)): a day's counts come from
+`serving_v2.feed_day` (a shorter window from `series_minute`), its activity from `feed_minute`,
+its ranking and trade breakdowns from `quote_minute` and `trade_minute` summed at read time, and
+its coverage from the committed file versions. `venue_day` and `currency_day` are not read: they
+leave out bars without a MIC or a currency, which the explorer shows as groups of their own, and
+the ranking needs the minute rows anyway. A table per series and day (the per-kind day tables of
+section 5) is added once that sum is measured to be too slow. Each answer is read in one
+snapshot and names its revision. Days before a deployment's engine started are read from the
+collector's tables, read-only, up to a configured day, or taken in from the kept originals.
+
 Targets, p95 on a warm cache during ingestion: latest quote 10 ms, chart 50 ms, a day's dashboard
 or a raw page 100 ms, an arbitrary window ranking 250 ms; a file visible within 10 s of discovery.
 

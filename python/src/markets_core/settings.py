@@ -14,6 +14,7 @@ import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Annotated
 
@@ -477,6 +478,53 @@ class Api(_Section):
         "explorer without rebuilding",
         examples=["theme.css"],
     )
+    store: str = Field(
+        default="collector",
+        pattern=r"^(collector|engine)$",
+        description="what the API reads: `collector`, the tables `markets-collect` fills, or "
+        "`engine`, the store `markets-engine` fills (its serving, event and ledger tables), with "
+        "every answer naming the revision it is as of",
+        examples=["engine"],
+    )
+    collector_before: str | None = Field(
+        default=None,
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description='with `api.store = "engine"`, a UTC day (`YYYY-MM-DD`): days before it are '
+        "read from the tables `markets-collect` filled, read-only, and this day and later from "
+        "the engine's store; unset, every day from the engine's store",
+        examples=["2026-01-05"],
+    )
+    url: Line | None = Field(
+        default=None,
+        description="the database login the API reads with, as `database.url` and in the same "
+        'database; with `api.store = "engine"` a login granted the `markets_read` role and '
+        "nothing else; unset, `database.url`",
+        examples=["postgresql://markets_reader@db.example.com:5432/markets?sslmode=require"],
+    )
+    password_env: EnvName | None = Field(
+        default=None,
+        description="the environment variable that holds that login's password; unset, libpq "
+        "looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `api.url` is unset)",
+        examples=["MARKETS_API_PASSWORD"],
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _no_secret(cls, url: str | None) -> str | None:
+        return None if url is None else _conninfo(url, "api.password_env")
+
+    @field_validator("collector_before")
+    @classmethod
+    def _a_day(cls, day: str | None) -> str | None:
+        if day is not None:
+            date.fromisoformat(day)  # raises ValueError for a day the calendar does not have
+        return day
+
+    @model_validator(mode="after")
+    def _boundary_needs_the_engine(self) -> "Api":
+        if self.collector_before is not None and self.store != "engine":
+            raise ValueError('api.collector_before: needs api.store = "engine"')
+        return self
 
 
 class Names(_Section):
@@ -518,6 +566,19 @@ class ConfigFile(_Section):
 
 
 @dataclass(frozen=True)
+class ApiSettings:
+    """Where the API reads (`api.store`, `api.collector_before`) and with which login."""
+
+    database_url: str = field(repr=False)  # may hold the password
+    engine: bool = False
+    collector_before: date | None = None
+
+    def reads_engine(self, day: date) -> bool:
+        """Whether `day` is read from the engine's store, else from the collector's tables."""
+        return self.engine and (self.collector_before is None or day >= self.collector_before)
+
+
+@dataclass(frozen=True)
 class Settings:
     """What the programs use: the file's values with secrets read and paths resolved."""
 
@@ -537,6 +598,7 @@ class Settings:
     web_dir: Path
     theme_css: Path | None
     s3: S3Settings | None = None
+    api: "ApiSettings | None" = None
     archive: ArchiveSettings | None = None
     evict: EvictSettings | None = None
 
@@ -546,6 +608,7 @@ class Settings:
             self.database_url,
             self.archive.database_url if self.archive else "",
             self.evict.database_url if self.evict else "",
+            self.api.database_url if self.api else "",
         )
         passwords = [conninfo_to_dict(url).get("password") or "" for url in urls if url]
         values = [s for s in (*passwords, self.openfigi_key) if s]
@@ -649,6 +712,17 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
             lock_timeout_seconds=config.evict.lock_timeout_seconds,
             overlap_days=config.evict.overlap_days,
         )
+    url, api_password = _login(
+        config.api.url, config.api.password_env, "api.password_env", config.database.url, password, secret
+    )
+    _check_own_url("api.url", config.api.url, ca)
+    api = ApiSettings(
+        database_url=_with(url, api_password, ca),
+        engine=config.api.store == "engine",
+        collector_before=(
+            date.fromisoformat(config.api.collector_before) if config.api.collector_before else None
+        ),
+    )
     theme = local("api.theme_css", config.api.theme_css) if config.api.theme_css else None
     if theme and not theme.is_file():
         raise SettingsError(f"api.theme_css: no file at {theme}")
@@ -658,6 +732,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         s3=s3,
         archive=archive,
         evict=evict,
+        api=api,
         feeds=tuple(BY_ID[i] for i in config.collector.feeds) if config.collector.feeds else FEEDS,
         round_seconds=config.collector.round_seconds,
         recheck_days=config.collector.recheck_days,

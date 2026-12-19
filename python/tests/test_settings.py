@@ -3,6 +3,7 @@ import re
 import tomllib
 import types
 import typing
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from psycopg.conninfo import conninfo_to_dict
 from markets_core.feeds import BY_ID, FEEDS
 from markets_core.settings import (
     ROOT,
+    ApiSettings,
     ArchiveSettings,
     ConfigFile,
     EvictSettings,
@@ -26,6 +28,7 @@ SECRETS = {
     "MARKETS_DATABASE_PASSWORD": "example-password",
     "MARKETS_ARCHIVE_PASSWORD": "example-archive-password",
     "MARKETS_EVICT_PASSWORD": "example-evict-password",
+    "MARKETS_API_PASSWORD": "example-api-password",
     "OPENFIGI_API_KEY": "example-key",
     "S3_ACCESS_KEY_ID": "example-access",
     "S3_SECRET_ACCESS_KEY": "example-secret",
@@ -114,14 +117,17 @@ def test_the_full_example_sets_every_option():
             lock_timeout_seconds=10,
             overlap_days=14,
         ),
+        api=ApiSettings(database_url=s.api.database_url, engine=True, collector_before=date(2026, 1, 5)),
     )
+    assert conninfo_to_dict(s.api.database_url)["user"] == "markets_reader"
+    assert conninfo_to_dict(s.api.database_url)["password"] == "example-api-password"
     assert conninfo_to_dict(s.evict.database_url)["user"] == "markets_evict"
     assert conninfo_to_dict(s.evict.database_url)["password"] == "example-evict-password"
     assert conninfo_to_dict(s.archive.database_url)["user"] == "markets_archive"
     assert conninfo_to_dict(s.archive.database_url)["password"] == "example-archive-password"
     assert conninfo_to_dict(s.database_url)["password"] == "example-password"
     # database.ca_file: libpq checks the chain against it, and the host name.
-    for url in (s.database_url, s.archive.database_url):
+    for url in (s.database_url, s.archive.database_url, s.api.database_url):
         assert conninfo_to_dict(url)["sslmode"] == "verify-full"
         assert conninfo_to_dict(url)["sslrootcert"] == str(EXAMPLES / "database-ca.pem")
 
@@ -518,4 +524,37 @@ def test_an_unknown_feed_is_named_by_position_not_quoted(tmp_path):
     with pytest.raises(SettingsError) as e:
         load(write(tmp_path, text), {})
     assert "collector.feeds" in str(e.value)
+    assert "hunter2" not in str(e.value)
+
+
+def test_the_api_reads_the_collector_tables_with_the_database_login_by_default(tmp_path):
+    s = load(write(tmp_path, '[database]\nurl = "postgresql:///m"\npassword_env = "P"\n'), {"P": "pw"})
+    assert s.api == ApiSettings(database_url=s.database_url)
+    assert not s.api.reads_engine(date(2026, 1, 5))
+
+
+def test_the_api_reads_the_engine_from_its_boundary_on(tmp_path):
+    text = DB + '[api]\nstore = "engine"\ncollector_before = "2026-01-05"\nurl = "postgresql:///m?user=r"\n'
+    s = load(write(tmp_path, text), {})
+    assert conninfo_to_dict(s.api.database_url)["user"] == "r"
+    assert not s.api.reads_engine(date(2026, 1, 4))
+    assert s.api.reads_engine(date(2026, 1, 5)) and s.api.reads_engine(date(2026, 1, 6))
+    s = load(write(tmp_path, DB + '[api]\nstore = "engine"\n'), {})
+    assert s.api.reads_engine(date(1970, 1, 1))
+
+
+@pytest.mark.parametrize(
+    "api, message",
+    [
+        ('collector_before = "2026-01-05"', 'api.collector_before: needs api.store = "engine"'),
+        ('store = "engine"\ncollector_before = "2026-02-30"', "api.collector_before"),
+        ('store = "engine"\ncollector_before = "5 Jan 2026"', "api.collector_before"),
+        ('store = "both"', "api.store"),
+        ('url = "postgresql://r:hunter2@db.example.com/m"', "api.url: holds password, a secret"),
+        ('url = "postgresql:///m"\npassword_env = "UNSET"', "api.password_env"),
+    ],
+)
+def test_api_options_are_refused_naming_the_key(tmp_path, api, message):
+    with pytest.raises(SettingsError, match=message) as e:
+        load(write(tmp_path, DB + f"[api]\n{api}\n"), {})
     assert "hunter2" not in str(e.value)

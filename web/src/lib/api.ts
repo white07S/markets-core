@@ -6,7 +6,14 @@ import { sameView } from "./view";
 export type Kind = "pre" | "post";
 
 /** A UTC day on which the feed holds rows: the minute files with rows held that day, how many of them the per-minute aggregates cover yet, their rows, the first and last minute. */
-export type Day = { day: string; files: number; aggregated: number; rows: number; first: string | null; last: string | null };
+/** The state of the engine's store an answer is as of: the projected batch and the reviews applied. */
+export type Revision = { batch: number; reviews: number };
+
+/**
+ * A UTC day on which the feed holds rows: the minute files with rows held that day, how many of them the per-minute aggregates cover yet, their rows, the first and last minute;
+ * read from the engine's store, the revision it is as of.
+ */
+export type Day = { day: string; files: number; aggregated: number; rows: number; first: string | null; last: string | null; revision?: Revision };
 
 export type Feed = { id: string; title: string; kind: Kind; venue: string; region: string; days: Day[] };
 
@@ -39,7 +46,12 @@ export type Summary = {
   columns: string[];
 };
 
-type Named = { isin: string; name: string | null; ticker: string | null; exch_code: string | null; security_type: string | null };
+/** An instrument of the ranking: by ISIN, or, read from the engine's store, a series (`series`) with its instrument code as `isin`. */
+type Named = { isin: string | null; series?: number; name: string | null; ticker: string | null; exch_code: string | null; security_type: string | null };
+
+/** An instrument opened: its series where the day is read from the engine's store, else its ISIN. */
+export type Pick = { isin: string | null; series: number | null };
+const picked = (p: Pick | null) => (p === null ? {} : p.series !== null ? { series: p.series } : { isin: p.isin });
 
 export type QuoteRow = Named & {
   updates: number;
@@ -99,8 +111,14 @@ export type Glossary = { flags: Record<string, string>; mics: Record<string, str
  * when the aggregates are refreshed over it, and with it the key of every query about that day:
  * totals read in between are not kept as the final ones.
  */
-export type Edition = readonly [files: number, aggregated: number, first: string | null, last: string | null];
-export const edition = (day: Day): Edition => [day.files, day.aggregated, day.first, day.last];
+export type Edition = readonly [files: number, aggregated: number, first: string | null, last: string | null, revision: string | null];
+export const edition = (day: Day): Edition => [
+  day.files,
+  day.aggregated,
+  day.first,
+  day.last,
+  day.revision ? `${day.revision.batch}.${day.revision.reviews}` : null,
+];
 
 /** One feed, one UTC day as /feeds reported it, and a window in it ("HH:MM", both optional: the whole day). */
 export type Scope = { feed: string; day: string; edition: Edition; start: string; end: string };
@@ -232,20 +250,21 @@ export function useWholeDay(feed: string, day: Day, wanted: boolean): boolean {
 }
 
 /** Rows as published: the whole feed's, or one instrument's (in one currency, for trades); the page at `cursor`, or the first. */
-export const useRows = (s: Scope, isin: string | null, currency: string | null, cursor: string | null, size = 200) =>
+export const useRows = (s: Scope, pick: Pick | null, currency: string | null, cursor: string | null, size = 200) =>
   useQuery({
-    ...scoped("rows", s, [isin, currency, size], [cursor]),
+    ...scoped("rows", s, [pick?.isin ?? null, pick?.series ?? null, currency, size], [cursor]),
     queryFn: ({ signal }) =>
-      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { isin, limit: size, cursor }), currency)}`, signal),
+      get<Rows>(`/feeds/${s.feed}/rows?${withCurrency(params(s, { ...picked(pick), limit: size, cursor }), currency)}`, signal),
     enabled: !!s.day,
   });
 
 /** Candles of one instrument; for trades, in one currency. */
-export const useCandles = (s: Scope, isin: string | null, currency: string | null, interval: string) =>
+export const useCandles = (s: Scope, pick: Pick, currency: string | null, interval: string) =>
   useQuery({
-    ...scoped("candles", s, [isin, currency, interval]),
-    queryFn: ({ signal }) => get<Candle[]>(`/feeds/${s.feed}/candles?${withCurrency(params(s, { isin, interval }), currency)}`, signal),
-    enabled: !!s.day && !!isin,
+    ...scoped("candles", s, [pick.isin, pick.series, currency, interval]),
+    queryFn: ({ signal }) =>
+      get<Candle[]>(`/feeds/${s.feed}/candles?${withCurrency(params(s, { ...picked(pick), interval }), currency)}`, signal),
+    enabled: !!s.day && (pick.series !== null || !!pick.isin),
     refetchInterval: live(s.day),
   });
 

@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Drawer } from "vaul";
 
-import { useCandles, useGlossary, useRows, type Feed, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
+import { useCandles, useGlossary, useRows, type Feed, type Pick, type QuoteRow, type Scope, type TradeRow } from "../lib/api";
 import { bps, compact, count, pct, price } from "../lib/format";
 import { outcome } from "../lib/view";
 import { CandleChart, INTERVALS } from "./CandleChart";
@@ -45,7 +45,8 @@ function Side({ open, onClose, title, sub, children }: { open: boolean; onClose:
 type InstrumentProps = {
   feed: Feed;
   scope: Scope;
-  isin: string | null;
+  /** The instrument opened, if any. */
+  pick: Pick | null;
   /** For trades, the one currency shown ("" for trades that state none); null for quotes. */
   currency: string | null;
   row: QuoteRow | TradeRow | undefined;
@@ -56,24 +57,25 @@ type InstrumentProps = {
 
 /** The panel of one instrument; it asks for its prices and rows only while it is open. */
 export function InstrumentPanel(props: InstrumentProps) {
-  const { feed, isin, currency, row, onClose } = props;
-  const title = row?.name ?? isin ?? "";
+  const { feed, pick, currency, row, onClose } = props;
+  const isin = pick?.isin ?? null;
+  const title = row?.name ?? isin ?? (pick?.series ? `Series ${pick.series}` : "");
   const shownCurrency = currency === null ? null : currency || "no currency stated";
   const sub = [row?.name ? isin : null, row?.ticker, row?.security_type, shownCurrency, feed.title].filter(Boolean).join(" · ");
 
   return (
-    <Side open={!!isin} onClose={onClose} title={title} sub={sub}>
-      {isin && <InstrumentDetail {...props} isin={isin} />}
+    <Side open={pick !== null} onClose={onClose} title={title} sub={sub}>
+      {pick && <InstrumentDetail {...props} pick={pick} />}
     </Side>
   );
 }
 
-function InstrumentDetail({ feed, scope, isin, currency, row, interval, onInterval }: InstrumentProps & { isin: string }) {
-  const candles = useCandles(scope, isin, currency, interval);
+function InstrumentDetail({ feed, scope, pick, currency, row, interval, onInterval }: InstrumentProps & { pick: Pick }) {
+  const candles = useCandles(scope, pick, currency, interval);
   // A cursor holds for the rows it came from: another instrument, currency or window starts at its first page.
-  const view = JSON.stringify([scope.feed, scope.day, scope.start, scope.end, isin, currency]);
+  const view = JSON.stringify([scope.feed, scope.day, scope.start, scope.end, pick.isin, pick.series, currency]);
   const [at, setAt] = useState<{ view: string; cursor: string | null }>({ view, cursor: null });
-  const rows = useRows(scope, isin, currency, at.view === view ? at.cursor : null, 100);
+  const rows = useRows(scope, pick, currency, at.view === view ? at.cursor : null, 100);
   const glossary = useGlossary();
   const shownCandles = outcome(candles);
   const shownRows = outcome(rows);

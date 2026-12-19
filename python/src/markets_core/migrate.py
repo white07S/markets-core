@@ -84,11 +84,38 @@ def migrate(conn: psycopg.Connection, retention_days: int | None, sql: Path = SQ
     serving.schedule_compression(conn)
     if found is None or found < SERVING_SINCE:
         serving.rebuild_all(conn)
+    grant_reading(conn)
     conn.execute(
         "INSERT INTO schema_version (version) VALUES (%s)"
         " ON CONFLICT (only_row) DO UPDATE SET version = excluded.version, applied_at = now()",
         [SCHEMA_VERSION],
     )
+
+
+# What markets-api reads of these tables (markets_core.queries).
+READ_TABLES = (
+    "files",
+    "file_days",
+    "quotes",
+    "trades",
+    "quotes_1m",
+    "trades_1m",
+    "instruments",
+    "serving.feed_minute",
+    "serving.quotes_day",
+    "serving.trades_day",
+)
+
+
+def grant_reading(conn: psycopg.Connection) -> None:
+    """Lets the store's read role (`markets_read`, created by `markets-engine migrate`) read what
+    the API reads here, so an API that reads the engine's store under a login granted only that
+    role can still show the days before `api.collector_before` from these tables. Without the
+    role, nothing: run this again after `markets-engine migrate` has created it."""
+    if not _one(conn, "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'markets_read')"):
+        return
+    conn.execute("GRANT USAGE ON SCHEMA serving TO markets_read")
+    conn.execute(f"GRANT SELECT ON {', '.join(READ_TABLES)} TO markets_read")
 
 
 def schema_version(conn: psycopg.Connection) -> int | None:

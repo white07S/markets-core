@@ -321,6 +321,19 @@ describe("an instrument's panel", () => {
     expect(requestOf("/api/feeds/acme-post/rows")).toBeDefined();
   });
 
+  it("asks for a series, not an ISIN, when the day is read from the engine's store", async () => {
+    const series: TradeRow = { ...INSTRUMENT, series: 42 };
+    answers["/api/feeds/acme-post/day"] = { ...WHOLE_DAY, instruments: { ...WHOLE_DAY.instruments, items: [series] } };
+    await open("/");
+    await until(() => expect(container.textContent).toContain("Example plc"));
+    await click("Example plc");
+    await until(() => expect(requestOf("/api/feeds/acme-post/candles")).toBeDefined());
+    for (const path of ["/api/feeds/acme-post/candles", "/api/feeds/acme-post/rows"]) {
+      const query = requestOf(path)?.query;
+      expect([query?.get("series"), query?.get("isin"), query?.get("currency")]).toEqual(["42", null, "EUR"]);
+    }
+  });
+
   it("stops asking once closed, and nothing replaces its requests", async () => {
     await open(`/?isin=${INSTRUMENT.isin}&ccy=EUR`);
     const candles = requestOf("/api/feeds/acme-post/candles");

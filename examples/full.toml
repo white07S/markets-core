@@ -96,6 +96,15 @@ port = 8080
 web_dir = "/srv/markets/web"
 # A stylesheet served after the built-in theme, to restyle the explorer without rebuilding.
 theme_css = "theme.css"
+# What the API reads: "collector" (the tables markets-collect fills) or "engine" (markets-engine's
+# store), and, reading the engine's, the first UTC day taken from it: earlier days come from the
+# collector's tables, read-only.
+store = "engine"
+collector_before = "2026-01-05"
+# The login the API reads with (granted markets_read only, for the engine's store), in the same
+# database as [database]; database.url when left out.
+url = "postgresql://markets_reader@db.example.com:5432/markets?sslmode=require"
+password_env = "MARKETS_API_PASSWORD"
 
 [names]
 # The environment variable that holds an OpenFIGI API key, for larger and faster lookups.
