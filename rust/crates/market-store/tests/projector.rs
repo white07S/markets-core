@@ -27,6 +27,7 @@ use market_core::{
     Notation, Price, PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, ReceivedAt, SeriesKeyRule,
     Sha256, SourceRow, TradeEvent, TradeFields, TradeFlags, TradePrice, TransactionId, UtcNanos,
 };
+use market_core::{MissingPrice, MissingPriceReason};
 use market_store::ledger::{self, Commit, Content, File, Opened, Row};
 use market_store::projector::{self, ProjectError, Step};
 use postgres::Client;
@@ -44,7 +45,12 @@ fn feed() -> FeedId {
 
 /// Reserves an id for a file named `name` and builds its version.
 fn version(client: &mut Client, name: &str) -> Result<FileVersion> {
-    let mut digest = [0_u8; 32];
+    version_of(client, name, 0)
+}
+
+/// As [`version`], for the version `salt` of a logical file: other bytes, another digest.
+fn version_of(client: &mut Client, name: &str, salt: u8) -> Result<FileVersion> {
+    let mut digest = [salt; 32];
     for (index, byte) in name.bytes().enumerate() {
         digest[index % 32] ^= byte;
     }
@@ -399,6 +405,129 @@ fn projector() -> Result {
     ))?;
     assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(4)?));
     assert_eq!(snapshot(&mut admin)?, projected);
+
+    unpriced_latest_trades(&mut admin, &mut writer)?;
+    reviewed_replacement(&mut admin, &mut writer)?;
+
+    // And again, with the replacement among what is replayed.
+    let projected = snapshot(&mut admin)?;
+    admin.batch_execute(&format!(
+        "TRUNCATE {}; UPDATE ingestion.heads SET projected = NULL",
+        TABLES.join(", ")
+    ))?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(9)?));
+    assert_eq!(snapshot(&mut admin)?, projected);
+    Ok(())
+}
+
+/// One report and one quote at 10:05 in a version of `trades-3`.
+fn replaced_file(writer: &mut Client, salt: u8) -> Result<FileVersion> {
+    let version = version_of(writer, "trades-3", salt)?;
+    let events = [
+        trade(
+            version.id,
+            &report(1, None, Lifecycle::New, (300, 300), "12", "100"),
+        ),
+        quote(version.id, 2, 300, "11", Some("11.5")),
+    ];
+    commit(writer, &version, &events)?;
+    Ok(version)
+}
+
+/// Two versions of one logical file count twice until a review names the second the replacement
+/// of the first; from the batch after the review, the first counts nowhere.
+fn reviewed_replacement(admin: &mut Client, writer: &mut Client) -> Result {
+    let minute = "market.floor_micros(1767607500000000000)";
+    let first = replaced_file(writer, 1)?;
+    let second = replaced_file(writer, 2)?;
+    assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(8)?));
+    let counted = |admin: &mut Client, reports: i64, quantity: i64, quotes: i64| {
+        check(
+            admin,
+            &format!(
+                "SELECT (SELECT sum(reports) = {reports} AND sum(quantity) = {quantity}
+                           FROM serving_v2.trade_minute WHERE minute = {minute})
+                    AND (SELECT sum(updates) = {quotes} FROM serving_v2.quote_minute WHERE minute = {minute})
+                    AND (SELECT reports = {reports} AND quotes = {quotes}
+                           FROM serving_v2.feed_minute WHERE minute = {minute})"
+            ),
+        )
+    };
+    counted(admin, 2, 200, 2)?;
+    writer.execute(
+        "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)
+         VALUES ('example', 'trades-3', $1, $2, 0)",
+        &[&first.id.get(), &second.id.get()],
+    )?;
+    // Visible with the next batch, not before.
+    counted(admin, 2, 200, 2)?;
+    let next = version(writer, "trades-4")?;
+    let events = [trade(
+        next.id,
+        &report(1, None, Lifecycle::New, (400, 400), "12", "1"),
+    )];
+    commit(writer, &next, &events)?;
+    assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(9)?));
+    counted(admin, 1, 100, 1)?;
+    assert_eq!(statuses(admin, &first)?, ["replaced"]);
+    assert_eq!(statuses(admin, &second)?, ["effective"]);
+    // As published: 7 reports and 3 quotes before, 2 unpriced, one each of trades-3, one more.
+    check(
+        admin,
+        "SELECT reports = 11 AND quotes = 4 FROM serving_v2.feed_day WHERE day = '2026-01-05'",
+    )?;
+    Ok(())
+}
+
+/// A report without a price, with a reason and then without one, can be a series' latest trade:
+/// it keeps its currency and notation there as in the events.
+fn unpriced_latest_trades(admin: &mut Client, writer: &mut Client) -> Result {
+    for (batch, (name, reason)) in [
+        ("unpriced-1", Some(MissingPriceReason::Pending)),
+        ("unpriced-2", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = version(writer, name)?;
+        let second = 200 + i64::try_from(batch)?;
+        let mut fields = match trade(
+            version.id,
+            &report(1, None, Lifecycle::New, (second, second), "1", "5"),
+        ) {
+            Event::Trade(trade) => trade.into_fields(),
+            Event::Quote(_) => return Err("a trade fixture built a quote".into()),
+        };
+        fields.series = SeriesKeyRule::InstrumentMicCurrency.key(
+            &feed(),
+            &KeyFields {
+                source_venue: "",
+                book: "",
+                scheme: IdScheme::Isin,
+                instrument: "US0378331005",
+                mic: "ZXAA",
+                currency: "EUR",
+            },
+        )?;
+        fields.price = TradePrice::Missing(MissingPrice {
+            reason,
+            notation: Some(Notation::Monetary),
+            unit: PriceUnit::Currency(Currency::parse("EUR")?),
+        });
+        commit(writer, &version, &[Event::Trade(TradeEvent::new(fields)?)])?;
+        let head = i64::try_from(batch)? + 5;
+        assert_eq!(projector::project_pending(writer)?, Some(BatchId::new(head)?));
+        let expected = reason.map_or("NULL", |_| "'PNDG'");
+        check(
+            admin,
+            &format!(
+                "SELECT count(*) = 1 AND bool_and(price IS NULL AND price_unit = 'EUR' AND notation = 'MONE'
+                        AND missing_price IS NOT DISTINCT FROM {expected})
+                   FROM serving_v2.latest_trade l JOIN ref.event_series e USING (series_id)
+                  WHERE e.instrument = 'US0378331005'"
+            ),
+        )?;
+    }
     Ok(())
 }
 
