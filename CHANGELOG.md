@@ -15,6 +15,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 - `markets-engine`: a login the server refuses at start (a wrong password or an unknown role,
   no such database, no right to connect) stops it with exit status 1 and the server's message,
   instead of being retried as an unreachable server is.
+- The Python programs name an unknown feed in `collector.feeds` by its position (`item 2 is
+  not a known feed`), as the engine does, instead of quoting it.
 - Breaking (Rust): `market_service::Database::new` takes the statement deadline, and
   `Database::connect` returns a `market_service::ConnectError`.
 

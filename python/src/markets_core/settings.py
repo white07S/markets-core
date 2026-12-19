@@ -219,9 +219,11 @@ class Collector(_Section):
     def _known_feeds(cls, ids: list[str] | None) -> list[str] | None:
         if ids is None:
             return None
-        unknown = [i for i in ids if i not in BY_ID]
-        if unknown:
-            raise ValueError(f"unknown feed {', '.join(unknown)}; known: {', '.join(BY_ID)}")
+        # Named by position, never quoted: the file is user input, and a value pasted in the
+        # wrong place (a secret, a long line) would be echoed into the error and the logs.
+        unknown = next((n for n, i in enumerate(ids, 1) if i not in BY_ID), None)
+        if unknown is not None:
+            raise ValueError(f"item {unknown} is not a known feed; known: {', '.join(BY_ID)}")
         if len(set(ids)) != len(ids):
             raise ValueError("a feed is named twice")
         return ids

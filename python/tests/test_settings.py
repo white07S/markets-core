@@ -158,7 +158,10 @@ def test_secrets_are_not_in_the_settings_repr():
         ('[database]\nurl = "postgresql:///m"\n[api]\nport = 70000\n', "api.port"),
         ('[database]\nurl = "postgresql:///m"\n[retention]\ndays = 0\n', "retention.days"),
         ('[database]\nurl = "postgresql:///m"\n[collector]\nconcurrency = 0\n', "collector.concurrency"),
-        ('[database]\nurl = "postgresql:///m"\n[collector]\nfeeds = ["lse-pre", "x"]\n', "unknown feed x"),
+        (
+            '[database]\nurl = "postgresql:///m"\n[collector]\nfeeds = ["lse-pre", "x"]\n',
+            "item 2 is not a known feed; known: ",
+        ),
         ('[database]\nurl = "postgresql:///m"\n[collector]\nfeeds = ["lse-pre", "lse-pre"]\n', "twice"),
         ('[database]\nurl = "postgresql:///m"\n[collector]\nfeeds = []\n', "collector.feeds"),
         ('[database]\nurl = "postgresql:///m"\n[api]\ntheme_css = "none.css"\n', "api.theme_css: no file"),
@@ -483,3 +486,12 @@ def test_a_bad_evict_section_is_refused(tmp_path, text, message):
     with pytest.raises(SettingsError, match=re.escape(message)) as refused:
         load(write(tmp_path, DB + text), SECRETS)
     assert "hunter2" not in str(refused.value)
+
+
+def test_an_unknown_feed_is_named_by_position_not_quoted(tmp_path):
+    # A value pasted in the wrong place (a secret, say) is never echoed into the error.
+    text = '[database]\nurl = "postgresql:///m"\n[collector]\nfeeds = ["lse-pre", "hunter2"]\n'
+    with pytest.raises(SettingsError) as e:
+        load(write(tmp_path, text), {})
+    assert "collector.feeds" in str(e.value)
+    assert "hunter2" not in str(e.value)
