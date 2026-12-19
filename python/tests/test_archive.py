@@ -34,6 +34,7 @@ ORDER = (
     "002_roles.sql",
     "003_ledger_writer.sql",
     "004_projector.sql",
+    "005_schema_version_read.sql",
 )
 BUCKET = "example-archive"
 SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
@@ -46,7 +47,11 @@ NOW = datetime(2026, 1, 7, 12, tzinfo=UTC)
 
 def store_sql() -> str:
     """The store's schema as market_store::migrate applies it, without its version records."""
-    return "CREATE SCHEMA IF NOT EXISTS ingestion;\n" + "".join((MIGRATIONS / n).read_text() for n in ORDER)
+    return (
+        "CREATE SCHEMA IF NOT EXISTS ingestion;\n"
+        "CREATE TABLE ingestion.schema_version (version integer PRIMARY KEY, checksum bytea NOT NULL);\n"
+        + "".join((MIGRATIONS / n).read_text() for n in ORDER)
+    )
 
 
 def test_the_migration_order_names_every_migration():
@@ -459,11 +464,15 @@ def test_a_publisher_that_lost_its_lock_cannot_commit_over_another(settings, s3,
     def lose_lock_then_commit(*args, **kwargs):
         if not interleaved:
             interleaved.append(True)
+            # Only the publisher's own session: the server may be shared with other work.
             with admin() as c:
-                c.execute(
-                    "SELECT pg_terminate_backend(pid) FROM pg_locks"
-                    " WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()"
-                )
+                ended = c.execute(
+                    "SELECT pg_terminate_backend(a.pid) FROM pg_stat_activity a"
+                    " WHERE a.datname = %s AND a.application_name = %s AND EXISTS (SELECT 1 FROM pg_locks l"
+                    " WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted)",
+                    [DATABASE, archive.APPLICATION_NAME],
+                ).fetchall()
+            assert ended == [(True,)]
             assert archive.run(settings, NOW + timedelta(days=1)) == archive.Release(1, 3)
         return commit(*args, **kwargs)
 
@@ -472,3 +481,73 @@ def test_a_publisher_that_lost_its_lock_cannot_commit_over_another(settings, s3,
         archive.run(settings, NOW)
     assert verified(settings) == 3
     assert [r[:2] for r in lake_rows(settings, "quote_events")] == [(1, 1), (1, 2), (2, 1), (3, 1)]
+
+
+# Second review.
+
+
+def test_a_file_keeps_the_store_replay_order(settings):
+    """Two quotes in one microsecond: the later one has the smaller file version. Replay order is
+    the original nanoseconds first, so the earlier quote must come first in the file."""
+    with store(settings) as c:
+        series = c.execute(
+            "INSERT INTO ref.event_series (feed_id, source_venue, book_id)"
+            " VALUES ('example-feed', 'XOFF', 'BOOK1') RETURNING series_id"
+        ).fetchone()[0]
+        add_batch(c, 1, JAN_5 + DAY_NS - 10**9, quotes=[(series, JAN_5 + 1_000_999, "2", "1")])
+        add_batch(c, 2, JAN_5 + DAY_NS - 10**9, quotes=[(series, JAN_5 + 1_000_001, "1", "1")])
+    assert archive.run(settings, NOW) == archive.Release(1, 2)
+    con = lake.connect(settings.archive, settings.s3)
+    try:
+        # One file, read by one thread, in the order it was written.
+        rows = con.execute("SELECT distributed_ns FROM lake.quote_events").fetchall()
+    finally:
+        con.close()
+    assert rows == [(JAN_5 + 1_000_001,), (JAN_5 + 1_000_999,)]
+
+
+def test_a_backup_of_other_contents_neither_counts_nor_restores(settings, s3):
+    """The store is restored to before batch 2 and a different batch 2 is taken in; the same
+    batch range is released again. The first backup checks out byte for byte but holds the
+    other release: it must not stand for the new one, nor be restored over it."""
+    three_batches(settings)
+    release = archive.run(settings, NOW)
+    first = {k for k in s3.store.objects if k.startswith("archive/catalog/")}
+    with store(settings) as c:
+        c.execute("UPDATE market.trade_reports SET raw_line = 'taken again' WHERE batch_id = 2")
+        c.execute("UPDATE ingestion.heads SET verified = NULL")
+        c.execute("DROP SCHEMA lake CASCADE")
+    assert archive.run(settings, NOW + timedelta(minutes=1)) == release
+    second = {k for k in s3.store.objects if k.startswith("archive/catalog/")} - first
+    assert any(k.endswith("/manifest.json") for k in second)
+    with store(settings) as c:
+        c.execute("DROP SCHEMA lake CASCADE")
+    for key in second:
+        del s3.store.objects[key]
+    # Only the first backup is left: it checks out, but not against the store.
+    with pytest.raises(archive.Refused, match="matches the store"):
+        archive.restore_catalog(settings, release.id)
+    with store(settings) as c:
+        assert c.execute("SELECT count(*) FROM pg_tables WHERE schemaname = 'lake'").fetchone() == (0,)
+
+
+def test_verification_finds_rows_out_of_replay_order(tmp_path):
+    """The row digests ignore order, so verification also reads each file's order. The source
+    sequence is text in the file and compared as a number (10 after 9, beyond BIGINT too)."""
+    import duckdb
+
+    quotes = next(t for t in lake.TABLES if t.name == "quote_events")
+    con = duckdb.connect()
+    rows = {
+        "in order": "(5, '9', 2, 1), (5, '10', 1, 1), (5, '18446744073709551615', 1, 2), (6, NULL, 1, 3)",
+        "out of order": "(5, '10', 1, 1), (5, '9', 2, 1), (6, NULL, 1, 3), (5, NULL, 1, 2)",
+    }
+    found = {}
+    for name, values in rows.items():
+        path = tmp_path / f"{name}.parquet"
+        con.execute(
+            f"COPY (SELECT * FROM (VALUES {values}) t(distributed_ns, source_sequence, file_version_id, line))"
+            f" TO '{path}' (FORMAT parquet)"
+        )
+        found[name] = lake.out_of_order(con, quotes, str(path))
+    assert found == {"in order": 0, "out of order": 3}  # all but the row with 9

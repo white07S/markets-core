@@ -93,17 +93,24 @@ _TRADE = _columns(
 class Table:
     """An event table of the store (`market.<name>`), published as `lake.<name>`. `stream` names
     the stream whose `ingestion.affected_ranges` bound its partition clock; late rows are
-    partitioned by receipt, bounded by their file versions' `received_ns` instead."""
+    partitioned by receipt, bounded by their file versions' `received_ns` instead. `clock` is
+    the original nanosecond clock that leads the store's replay order (market-store README)."""
 
     name: str
     columns: tuple[Column, ...]
     stream: str | None
+    clock: str
+
+    def replay_order(self, source_sequence: str = "source_sequence") -> str:
+        """The store's replay order: original clock, source sequence (nulls first), file version
+        and line. `chunk_time` is in microseconds and cannot order events within one."""
+        return f"{self.clock}, {source_sequence} NULLS FIRST, file_version_id, line"
 
 
 TABLES = (
-    Table("quote_events", _EVENT + _QUOTE, "quote"),
-    Table("trade_reports", _EVENT + _TRADE, "trade"),
-    Table("late_events", _EVENT + _QUOTE + _TRADE + _columns("stream:text"), None),
+    Table("quote_events", _EVENT + _QUOTE, "quote", "distributed_ns"),
+    Table("trade_reports", _EVENT + _TRADE, "trade", "coalesce(published_ns, executed_ns)"),
+    Table("late_events", _EVENT + _QUOTE + _TRADE + _columns("stream:text"), None, "received_ns"),
 )
 
 # A UTC day as the number of days since 1970-01-01.
@@ -222,7 +229,7 @@ def export(con: duckdb.DuckDBPyConnection, table: Table, first: int, last: int, 
     query = (
         f"SELECT {columns} FROM market.{table.name}"
         f" WHERE batch_id BETWEEN {int(first)} AND {int(last)} AND chunk_time >= {start} AND chunk_time < {end}"
-        " ORDER BY chunk_time, file_version_id, line"
+        f" ORDER BY {table.replay_order()}"
     )
     con.execute(
         f"COPY (SELECT * FROM postgres_query('store', {_literal(query)})) TO {_literal(str(path))}"
@@ -306,5 +313,18 @@ def rows(con: duckdb.DuckDBPyConnection, table: Table, snapshot: int, first: int
     row = con.execute(
         f"SELECT count(*) FROM lake.{table.name} AT (VERSION => ?) WHERE batch_id BETWEEN ? AND ?",
         [snapshot, first, last],
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def out_of_order(con: duckdb.DuckDBPyConnection, table: Table, url: str) -> int:
+    """Rows of a Parquet file that are not where the store's replay order puts them. The source
+    sequence is text in the file (it can exceed a BIGINT) and is compared as a number."""
+    order = table.replay_order("source_sequence::HUGEINT")
+    row = con.execute(
+        "SELECT count(*) FROM (SELECT file_row_number,"
+        f" row_number() OVER (ORDER BY {order}) - 1 AS place"
+        " FROM read_parquet(?, file_row_number = true)) WHERE place <> file_row_number",
+        [url],
     ).fetchone()
     return row[0] if row else 0

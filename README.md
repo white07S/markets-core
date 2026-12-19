@@ -306,13 +306,14 @@ and DuckDB's extensions, installed once with `markets-archive --install-extensio
 has them); a run never downloads them.
 
 A run, under one PostgreSQL advisory lock held by every heavy job, so that only one runs at a
-time:
+time (the run's session has the application name `markets-archive`):
 
 1. **Chooses the batches** B+1 … U, where B is the release head (`ingestion.heads.verified`) and
    U the last batch committed before the current UTC day began, never beyond the projection head
    Q. Corrections to days already archived come with the batches that carry them.
 2. **Writes and uploads** one Parquet file (ZSTD) per event table (`quote_events`,
-   `trade_reports`, `late_events`) and UTC day, in replay order, to
+   `trade_reports`, `late_events`) and UTC day, in the store's replay order (original
+   nanosecond clock, source sequence with nulls first, file version, line), to
    `archive/data/<table>/<day>/<release>-<sha256 prefix>.parquet`. Amounts, enums and sequence
    numbers are kept as PostgreSQL's text, so nothing is rounded. Each upload is verified like an
    original (see [Verifying originals](#verifying-originals)): on a store without SHA-256 on HEAD,
@@ -328,7 +329,7 @@ time:
 4. **Verifies** the snapshot: every object again, then, for every table, UTC day and series, the
    number of rows and a digest of their values read back from the lake against the same in
    PostgreSQL, and each table's total in the lake, over the days compared and in PostgreSQL
-   counted without days. The digest is the sum of the first 60 bits of each row's MD5, so it does
+   counted without days, and that every file keeps the replay order. The digest is the sum of the first 60 bits of each row's MD5, so it does
    not depend on the order rows are read in. Days are fixed 24-hour UTC ranges, whatever the
    database's time zone.
 5. **Points** B to U, only if B is still the value it read. A release that fails verification is
@@ -337,12 +338,15 @@ time:
    backup. A run that stopped after the commit finds the release in the catalog and finishes it.
 6. **Backs up the catalog**: every table of `archive.catalog_schema`, columns and rows from one
    snapshot of the database, to `archive/catalog/<release>/<time of the run>/`, with a
-   `manifest.json` written last. A release counts as backed up only when one of its manifests
-   reads back as uploaded and every file it lists is in the bucket as listed; otherwise the next
-   run writes another copy. The release B names is backed up before a newer one is published,
+   `manifest.json` written last, which records the digest of the release's contents. A release
+   counts as backed up only when one of its manifests reads back as uploaded, every file it lists
+   is in the bucket as listed, and it records the contents of the release in the catalog (the
+   same batch range taken in again with other rows, after the store was restored to an earlier
+   point, is other contents); otherwise the run writes another copy. The release B names is backed up before a newer one is published,
    so its backup exists when that one has to be undone. `markets-archive --restore-catalog
    <release>` loads the newest copy that checks out into an empty schema, checking each file's
-   SHA-256 against the manifest.
+   SHA-256 against the manifest, then verifies the restored release against the store as a run
+   would; a copy that does not match is removed again and the next older one tried.
 
 DuckDB runs with `archive.duckdb_threads` threads and `archive.duckdb_memory_mib` of memory,
 spilling to `archive.work_dir`; the process's data memory is bounded by

@@ -37,6 +37,8 @@ log = logging.getLogger("markets_core.archive")
 
 # Held by any job that scans history, so that two never run at once.
 HEAVY_JOB_LOCK = "markets-core:heavy-job"
+# The lock's session names itself, so that an operator can tell which backend holds it.
+APPLICATION_NAME = "markets-archive"
 CATALOG_PREFIX = "archive/catalog/"
 
 
@@ -62,7 +64,7 @@ def run(settings: Settings, now: datetime) -> Release | None:
     if archive is None or s3 is None:
         raise Refused("configure [archive] and [s3] to publish the archive")
     bucket = Bucket(s3)
-    with psycopg.connect(archive.database_url, autocommit=True) as pg:
+    with psycopg.connect(archive.database_url, autocommit=True, application_name=APPLICATION_NAME) as pg:
         locked = pg.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", [HEAVY_JOB_LOCK])
         if not locked.fetchone()[0]:
             raise Refused("another heavy job holds the lock; run again when it has finished")
@@ -73,11 +75,11 @@ def run(settings: Settings, now: datetime) -> Release | None:
             # The release B names is backed up before another is published: restoring that
             # backup is how a later release that fails verification is undone.
             if current:
-                _backup(pg, bucket, archive, current, now)
+                _backup(pg, con, bucket, archive, current, now)
             release = _next(pg, now)
             if release:
                 _publish(pg, con, bucket, archive.work_dir, release, now)
-                _backup(pg, bucket, archive, release, now)
+                _backup(pg, con, bucket, archive, release, now)
         finally:
             con.close()
     return release
@@ -234,11 +236,18 @@ def _verify(
     """Every object as uploaded, then every UTC day and series of every table with the same
     rows and digest in the snapshot as in PostgreSQL. Raises Refused on the first difference."""
     release = Release(info["first"], info["last"])
+    tables = {table.name: table for table in lake.TABLES}
     for f in info["files"]:
         try:
             bucket.verify(f["key"], f["sha256"], f["bytes"], f["md5"], legacy=False)
-        except (OSError, BotoCoreError, ClientError) as error:
+            # The digests below ignore order; a file must also keep the store's replay order.
+            misplaced = lake.out_of_order(con, tables[f["table"]], f"s3://{bucket.name}/{f['key']}")
+        except (OSError, BotoCoreError, ClientError, duckdb.Error) as error:
             raise Refused(f"release {release.id} failed verification: {error}") from error
+        if misplaced:
+            raise Refused(
+                f"release {release.id} failed verification: {f['key']} has {misplaced} rows out of replay order"
+            )
     for table in lake.TABLES:
         # One day at a time, so memory holds one day's series. A day with a file but no rows in
         # the store is compared too.
@@ -297,13 +306,29 @@ def _catalog_tables(cur: psycopg.Cursor, schema: str) -> list[tuple[str, list[tu
     return list(tables.items())
 
 
+def _release_sha256(info: dict) -> str:
+    """What a release holds: the digest of its manifest of files (each named by content). The
+    same batch range taken in again with other rows is another release under the same id."""
+    return hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
+
+
 def _backup(
-    pg: psycopg.Connection, bucket: Bucket, archive: ArchiveSettings, release: Release, now: datetime
+    pg: psycopg.Connection,
+    con: duckdb.DuckDBPyConnection,
+    bucket: Bucket,
+    archive: ArchiveSettings,
+    release: Release,
+    now: datetime,
 ) -> None:
     """Copy every table of the catalog, columns and rows, from one snapshot of the database, to
     a folder of its own under the release, manifest last. A release is backed up when one of its
-    manifests checks out with every file it lists; a damaged attempt is left and a new one made."""
-    if _backups(bucket, release.id):
+    manifests checks out with every file it lists and records this release's contents; a damaged
+    attempt, or one of another release under the same id, is left and a new one made."""
+    latest = lake.latest_release(con)
+    if latest is None or latest[1]["release"] != release.id:
+        raise Refused(f"the catalog's newest release is not {release.id}; it cannot be backed up as that")
+    contents = _release_sha256(latest[1])
+    if _backups(bucket, release.id, contents):
         return
     prefix = f"{CATALOG_PREFIX}{release.id}/{now.astimezone(UTC):%Y%m%dT%H%M%S%fZ}/"
     folder = archive.work_dir / "catalog"
@@ -329,22 +354,30 @@ def _backup(
         bucket.upload(key, path, sha256, path.stat().st_size, put_at=now)
         entries.append(table | {"key": key, "bytes": path.stat().st_size, "sha256": sha256, "md5": md5})
     manifest = folder / "manifest.json"
-    manifest.write_text(json.dumps({"release": release.id, "tables": entries}, indent=1, sort_keys=True))
+    manifest.write_text(
+        json.dumps(
+            {"release": release.id, "release_sha256": contents, "tables": entries}, indent=1, sort_keys=True
+        )
+    )
     sha256, _ = file_digests(manifest)
     bucket.upload(f"{prefix}manifest.json", manifest, sha256, manifest.stat().st_size, put_at=now)
     shutil.rmtree(folder)
     log.info("catalog backed up for release %s: %d tables, under %s", release.id, len(entries), prefix)
 
 
-def _backups(bucket: Bucket, release_id: str) -> list[dict]:
-    """The release's backups whose manifest and files check out, newest first."""
+def _backups(bucket: Bucket, release_id: str, contents: str | None = None) -> list[dict]:
+    """The release's backups whose manifest and files check out, newest first; with `contents`,
+    only those of the release with that digest."""
     found = []
     keys = bucket.keys_under(f"{CATALOG_PREFIX}{release_id}/")
     for key in sorted((k for k in keys if k.endswith("/manifest.json")), reverse=True):
         try:
-            found.append(_checked_manifest(bucket, key, release_id))
+            manifest = _checked_manifest(bucket, key, release_id)
         except (OSError, ValueError, KeyError, BotoCoreError, ClientError) as error:
             log.warning("catalog backup %s does not check out: %s", key, error)
+            continue
+        if contents is None or manifest.get("release_sha256") == contents:
+            found.append(manifest)
     return found
 
 
@@ -364,20 +397,33 @@ def _checked_manifest(bucket: Bucket, key: str, release_id: str) -> dict:
 
 
 def restore_catalog(settings: Settings, release_id: str) -> None:
-    """Load the newest backup of a release that checks out into `archive.catalog_schema`, which
-    must not hold any table. Every file is checked against the SHA-256 its manifest records."""
+    """Load a backup of a release into `archive.catalog_schema`, which must not hold any table:
+    the newest that checks out and whose release, read back from the restored catalog, matches
+    the store. A backup that does not (one made before the store was restored to an earlier
+    point and took in other rows) is removed again and the next older one tried."""
     archive, s3 = settings.archive, settings.s3
     if archive is None or s3 is None:
         raise Refused("configure [archive] and [s3] to restore the catalog")
     bucket = Bucket(s3)
-    backups = _backups(bucket, release_id)
-    if not backups:
-        raise Refused(f"no catalog backup of release {release_id} checks out")
-    manifest = backups[0]
-    with psycopg.connect(archive.database_url) as pg, pg.cursor() as cur:
-        schema = sql.Identifier(archive.catalog_schema)
+    with psycopg.connect(archive.database_url, autocommit=True) as pg, pg.cursor() as cur:
         if _catalog_tables(cur, archive.catalog_schema):
             raise Refused(f"schema {archive.catalog_schema} already holds tables; restore into an empty one")
+    for manifest in _backups(bucket, release_id):
+        _load_backup(archive, bucket, manifest)
+        try:
+            _check_restored(archive, s3, bucket)
+        except Refused as error:
+            log.warning("catalog backup of release %s does not match the store: %s", release_id, error)
+            _drop_tables(archive, [table["name"] for table in manifest["tables"]])
+            continue
+        log.info("catalog of release %s restored into schema %s", release_id, archive.catalog_schema)
+        return
+    raise Refused(f"no catalog backup of release {release_id} checks out and matches the store")
+
+
+def _load_backup(archive: ArchiveSettings, bucket: Bucket, manifest: dict) -> None:
+    with psycopg.connect(archive.database_url) as pg, pg.cursor() as cur:
+        schema = sql.Identifier(archive.catalog_schema)
         cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
         for table in manifest["tables"]:
             data = bucket.read(table["key"])
@@ -391,7 +437,29 @@ def restore_catalog(settings: Settings, release_id: str) -> None:
             cur.execute(sql.SQL("CREATE TABLE {}.{} ({})").format(schema, name, columns))
             with cur.copy(sql.SQL("COPY {}.{} FROM STDIN").format(schema, name)) as copy:
                 copy.write(data)
-    log.info("catalog of release %s restored into schema %s", release_id, archive.catalog_schema)
+
+
+def _check_restored(archive: ArchiveSettings, s3, bucket: Bucket) -> None:
+    """Verify the restored catalog's newest release against the store, as a run would."""
+    con = lake.connect(archive, s3)
+    try:
+        latest = lake.latest_release(con)
+        if latest is None:
+            raise Refused("the backup holds no release")
+        with psycopg.connect(archive.database_url, autocommit=True) as pg:
+            _verify(pg, con, bucket, *latest)
+    finally:
+        con.close()
+
+
+def _drop_tables(archive: ArchiveSettings, names: list[str]) -> None:
+    with psycopg.connect(archive.database_url) as pg:
+        for name in names:
+            pg.execute(
+                sql.SQL("DROP TABLE IF EXISTS {}.{}").format(
+                    sql.Identifier(archive.catalog_schema), sql.Identifier(name)
+                )
+            )
 
 
 def limit_memory(archive: ArchiveSettings) -> None:
