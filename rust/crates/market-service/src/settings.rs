@@ -2,8 +2,8 @@
 //!
 //! The schema is `python/src/markets_core/settings.py` (and the README's Configuration table).
 //! `[collector]` and `[originals]` are read by `market_collector::Settings`, which also refuses an
-//! unknown section; this module reads `[database]` and `[engine]` with the same types, bounds and
-//! defaults as that schema, and refuses what it refuses there, naming the key.
+//! unknown section; this module reads `[database]`, `[names]` and `[engine]` with the same types,
+//! bounds and defaults as that schema, and refuses what it refuses there, naming the key.
 
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -34,6 +34,8 @@ pub struct Settings {
     /// The bucket originals are uploaded to (`[s3]`), with its keys read from the environment;
     /// `None` without that section: then no original is uploaded.
     pub s3: Option<S3Settings>,
+    /// Where instrument names are looked up (`[names]`).
+    pub names: Names,
 }
 
 /// `[s3]`: the bucket, and the keys read from the variables the file names.
@@ -62,6 +64,26 @@ impl std::fmt::Debug for S3Settings {
     }
 }
 
+/// The naming source: OpenFIGI's mapping API at `url`, with the API key read from the
+/// environment variable `names.openfigi_key_env` names, if it names one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Names {
+    /// `names.openfigi_url`.
+    pub url: String,
+    /// The key, sent as `X-OPENFIGI-APIKEY`.
+    pub key: Option<String>,
+}
+
+impl std::fmt::Debug for Names {
+    /// Never the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Names")
+            .field("url", &self.url)
+            .field("key", &self.key.as_ref().map(|_| "<set>"))
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for Settings {
     /// Never the database's configuration: it holds the password.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -73,6 +95,7 @@ impl std::fmt::Debug for Settings {
             )
             .field("listen", &self.listen)
             .field("s3", &self.s3)
+            .field("names", &self.names)
             .finish_non_exhaustive()
     }
 }
@@ -120,6 +143,7 @@ impl Settings {
             database_ca,
             listen: listen(file.section("engine"))?,
             s3: file.optional("s3").map(|section| s3(section, &env)).transpose()?,
+            names: names(file.section("names"), &env)?,
         })
     }
 }
@@ -334,6 +358,60 @@ fn check_addresses(config: &postgres::Config) -> Result<(), &'static str> {
         );
     }
     Ok(())
+}
+
+/// `[names]`: the mapping API's URL, and the key from the variable `openfigi_key_env` names,
+/// printable ASCII without spaces (it is an HTTP header).
+fn names(section: Section<'_>, env: &impl Fn(&str) -> Option<String>) -> Result<Names, SettingsError> {
+    let refuse = |key: &str, why: &str| SettingsError(format!("names.{key}: {why}"));
+    section.only(&["openfigi_key_env", "openfigi_url"])?;
+    let url = market_collector::http_url(
+        "names.openfigi_url",
+        section
+            .string("openfigi_url")?
+            .unwrap_or(market_ingest::OPENFIGI_URL),
+    )?;
+    let key = match section.string("openfigi_key_env")? {
+        None => None,
+        // Never quote the name or the value: a secret pasted in its place would be shown.
+        Some(name) => {
+            let value = secret("names.openfigi_key_env", name, env)?;
+            if !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return Err(refuse(
+                    "openfigi_key_env",
+                    "the key it names holds a space or another character a header cannot",
+                ));
+            }
+            Some(value)
+        }
+    };
+    if key.is_some() && !private_channel(&url) {
+        return Err(refuse(
+            "openfigi_url",
+            "would send the key of names.openfigi_key_env in clear text; use an https:// URL (http:// only to this host)",
+        ));
+    }
+    Ok(Names { url, key })
+}
+
+/// Whether a request to `url` keeps its headers private: HTTPS, or plain HTTP to this host.
+fn private_channel(url: &str) -> bool {
+    let Ok(uri) = url.parse::<http::Uri>() else {
+        return false;
+    };
+    match uri.scheme_str() {
+        Some("https") => true,
+        Some("http") => match uri.host() {
+            Some("localhost") => true,
+            Some(host) => host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            None => false,
+        },
+        Some(_) | None => false,
+    }
 }
 
 fn listen(section: Section<'_>) -> Result<SocketAddr, SettingsError> {
@@ -651,5 +729,95 @@ mod tests {
     fn the_engine_listens_where_it_is_told() {
         let settings = parse(&format!("{DB}[engine]\nhost = \"::\"\nport = 9000\n")).unwrap();
         assert_eq!(settings.listen.to_string(), "[::]:9000");
+    }
+
+    /// `[names]`: OpenFIGI's own API without a key by default; a key from the variable named,
+    /// refused when unset or not a header value, never quoted.
+    #[test]
+    fn names_take_a_url_and_a_key_from_the_environment() {
+        let settings = parse(DB).unwrap();
+        assert_eq!(settings.names.url, "https://api.openfigi.com/v3/mapping");
+        assert_eq!(settings.names.key, None);
+        let text = format!(
+            "{DB}[names]\nopenfigi_key_env = \"FIGI_KEY\"\nopenfigi_url = \"https://openfigi.example.com/v3/mapping/\"\n"
+        );
+        let settings = parse_with(&text, &[("FIGI_KEY", "example-key")]).unwrap();
+        assert_eq!(settings.names.url, "https://openfigi.example.com/v3/mapping");
+        assert_eq!(settings.names.key.as_deref(), Some("example-key"));
+        assert!(!format!("{settings:?}").contains("example-key"));
+        for (env, expected) in [
+            (
+                &[][..],
+                "names.openfigi_key_env: the environment variable it names is not set, or blank",
+            ),
+            (
+                &[("FIGI_KEY", "  ")][..],
+                "names.openfigi_key_env: the environment variable it names is not set, or blank",
+            ),
+            (
+                &[("FIGI_KEY", "a secret")][..],
+                "names.openfigi_key_env: the key it names holds a space",
+            ),
+        ] {
+            let error = parse_with(&text, env).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        for (names, expected) in [
+            (
+                "openfigi_key_env = \"1KEY\"",
+                "names.openfigi_key_env: must be the name of an environment variable",
+            ),
+            (
+                "openfigi_url = \"ftp://example.com\"",
+                "names.openfigi_url: must be an http",
+            ),
+            (
+                "openfigi_url = \"https://u:p@example.com\"",
+                "names.openfigi_url: must not",
+            ),
+            ("openfigi_key = \"x\"", "names.openfigi_key"),
+        ] {
+            let error = parse(&format!("{DB}[names]\n{names}\n")).unwrap_err();
+            assert!(error.contains(expected), "{names}: {error}");
+        }
+    }
+
+    /// The key never travels in clear text: with a key, plain HTTP only to this host.
+    #[test]
+    fn a_key_is_refused_for_plain_http_to_another_host() {
+        let key = &[("FIGI_KEY", "example-key")][..];
+        let with = |url: &str| {
+            parse_with(
+                &format!("{DB}[names]\nopenfigi_key_env = \"FIGI_KEY\"\nopenfigi_url = \"{url}\"\n"),
+                key,
+            )
+        };
+        for url in [
+            "http://openfigi.example.com/v3/mapping",
+            "http://10.0.0.5:8080/v3/mapping",
+        ] {
+            let error = with(url).unwrap_err();
+            assert!(
+                error.contains("names.openfigi_url: would send the key"),
+                "{url}: {error}"
+            );
+            assert!(!error.contains("example-key"), "{error}");
+        }
+        for url in [
+            "https://openfigi.example.com/v3/mapping",
+            "http://127.0.0.1:8080/v3/mapping",
+            "http://[::1]:8080/v3/mapping",
+            "http://localhost:8080/v3/mapping",
+        ] {
+            assert!(with(url).is_ok(), "{url}");
+        }
+        // Without a key, any http(s) URL: nothing secret is sent.
+        assert!(
+            parse(&format!(
+                "{DB}[names]\nopenfigi_url = \"http://openfigi.example.com/v3/mapping\"\n"
+            ))
+            .is_ok()
+        );
     }
 }

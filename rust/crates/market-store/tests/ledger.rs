@@ -29,10 +29,10 @@ use std::time::Duration;
 use common::Scratch;
 use market_core::{
     AvailableAt, BatchId, BookLevel, Currency, Event, FeedId, FileName, FileVersion, FileVersionId,
-    FileVersionKey, IdScheme, KeyFields, Lifecycle, LineNumber, Mic, MissingPrice, MissingPriceReason,
-    Notation, Notional, Price, PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields, ReceivedAt,
-    SeriesKeyRule, Sha256, SourceRow, SourceSequence, TradeEvent, TradeFields, TradeFlags, TradePrice,
-    TransactionId, UtcNanos,
+    FileVersionKey, IdScheme, InstrumentCode, KeyFields, Lifecycle, LineNumber, Mic, MissingPrice,
+    MissingPriceReason, Notation, Notional, Price, PriceUnit, PublishedAt, Quantity, QuoteEvent, QuoteFields,
+    ReceivedAt, SeriesKeyRule, Sha256, SourceRow, SourceSequence, TradeEvent, TradeFields, TradeFlags,
+    TradePrice, TransactionId, UtcNanos,
 };
 use market_core::{DistributedAt, EventTime};
 use market_ingest::{dmd_feed, parse};
@@ -117,7 +117,9 @@ fn quote(feed: &FeedId, id: FileVersionId, line: u32, start: i64) -> Event {
         QuoteEvent::new(QuoteFields {
             source: source(id, line),
             series: SeriesKeyRule::VenueBook.key(feed, &fields).unwrap(),
-            instrument: None,
+            // One book's rows name their ISIN, which the ledger queues for naming.
+            instrument: (line % 50 == 1)
+                .then(|| InstrumentCode::parse(IdScheme::Isin, "QZ0000000017").unwrap()),
             distributed: DistributedAt::new(UtcNanos::from_nanos(start + i64::from(line) * 1_000)),
             sequence: Some(SourceSequence::new(u64::MAX - u64::from(line))),
             bid: Some(level("1.2300")),
@@ -424,6 +426,12 @@ fn first_commit_and_repeats(admin: &mut Client, writer: &mut Client) -> Result {
             .to_owned(),
         "SELECT batch_id = 1 AND projected_ns IS NULL FROM ingestion.projection_work".to_owned(),
         "SELECT ingested = 1 FROM ingestion.heads".to_owned(),
+        // The ISIN of the book that names one, queued once, due now.
+        "SELECT array_agg(isin) = '{QZ0000000017}' AND bool_and(next_attempt <= now())
+           FROM ingestion.name_queue"
+            .to_owned(),
+        "SELECT count(*) > 0 AND count(DISTINCT series_id) = 1 FROM market.quote_events WHERE instrument = 'QZ0000000017'"
+            .to_owned(),
     ] {
         check(admin, &sql)?;
     }

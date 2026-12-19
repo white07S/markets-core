@@ -33,8 +33,12 @@
 //! (`ref.event_series` among them); a writer that had inserted series and then waited for the
 //! heads row would hold a lock that conflicts, while the writer holding the heads row waited for
 //! it. A commit that fails afterwards leaves its new series behind, unused; a retry finds them.
+//!
+//! **Names.** The same transaction queues every ISIN of the file's rows for naming
+//! (`ingestion.name_queue`, see [`crate::names`]), whatever the series key; an ISIN queued
+//! before stays as it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use market_core::{
@@ -217,7 +221,10 @@ pub fn commit(client: &mut Client, file: &File<'_>) -> Result<Commit, LedgerErro
             return Ok(Commit::AlreadyCommitted(id));
         }
         let series = match file.content {
-            Content::Parsed { rows, .. } => series_ids(&mut tx, rows)?,
+            Content::Parsed { rows, .. } => {
+                queue_names(&mut tx, rows)?;
+                series_ids(&mut tx, rows)?
+            }
             Content::Refused { .. } => BTreeMap::new(),
         };
         tx.commit()?;
@@ -317,6 +324,30 @@ const fn scheme(code: &InstrumentCode) -> &'static str {
 
 /// The series id of every distinct key of `rows`, creating the new ones. Keys are inserted in
 /// their sorted order, so concurrent writers wait on each other's new keys without deadlock.
+/// Queues the rows' ISINs for naming, in order, so concurrent writers take their keys alike.
+fn queue_names(tx: &mut Transaction<'_>, rows: &[Row<'_>]) -> Result<(), LedgerError> {
+    let isins: BTreeSet<&str> = rows
+        .iter()
+        .filter_map(|row| match row.event {
+            Event::Quote(quote) => quote.fields().instrument.as_ref(),
+            Event::Trade(report) => report.fields().instrument.as_ref(),
+        })
+        .filter_map(|code| match code {
+            InstrumentCode::Isin(isin) => Some(isin.as_str()),
+            InstrumentCode::Upi(_) => None,
+        })
+        .collect();
+    if !isins.is_empty() {
+        tx.execute(
+            "INSERT INTO ingestion.name_queue (isin)
+             SELECT isin FROM unnest($1::text[]) AS isin WHERE ref.isin_is_valid(isin) ORDER BY isin COLLATE \"C\"
+             ON CONFLICT (isin) DO NOTHING",
+            &[&Vec::from_iter(isins)],
+        )?;
+    }
+    Ok(())
+}
+
 fn series_ids<'r>(
     tx: &mut Transaction<'_>,
     rows: &[Row<'r>],

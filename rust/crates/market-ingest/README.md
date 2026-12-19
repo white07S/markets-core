@@ -176,11 +176,26 @@ by `python/tests/test_ingest_parity.py`). This parser is stricter, and says so p
 
 ## Instrument names
 
-`OpenFigi(post_json)` implements `market_core::resolution::NamingSource`.
-Call `lookup(&isin)` for one ISIN. Supply a function taking the URL and JSON bytes
-and returning `Result<Vec<u8>, HttpError>` for a successful response. The caller handles
-timeouts, rate limiting, the user agent and the optional key from `names.openfigi_key_env`.
+`OpenFigi::new(url, post_json)` implements `market_core::resolution::NamingSource` for
+OpenFIGI's mapping API (`OPENFIGI_URL` is its own). `lookup_many(&isins)` asks for several ISINs
+in one request; `lookup(&isin)` for one. Supply a function taking the URL and JSON bytes and
+returning `Result<Vec<u8>, HttpError>` for a successful response; it handles time-outs, the user
+agent and the optional key from `names.openfigi_key_env` (header `X-OPENFIGI-APIKEY`). Pace the
+requests with `OpenFigiLimits::new(keyed)`: 10 ISINs a request and 2.4 s between requests without
+a key, 100 and 0.24 s with one, OpenFIGI's published limits.
 
-Keep the returned bytes and `ID_ISIN:<isin>` key as evidence, including for no match.
-A job failure, malformed answer or disagreement about the name returns an error.
-Exchange codes and tickers stay in the response. A name never selects a listing.
+Each ISIN's answer (`NameRecord`) keeps its own part of the response, byte for byte, and the key
+`ID_ISIN:<isin>` as evidence, whatever it says (`NameAnswer`):
+
+- `Named { name, class, passed_over }`: every listing gives the same name, or, where they
+  disagree, the name of the listing on the ISIN's home market (OpenFIGI's exchange code for the
+  ISIN's country, as the Python collector's table), else on London (`LN`), else of the first
+  listing; `passed_over` holds the other names. The class is what every listing's
+  market sector and security type agree on: `Corp`, `Govt`, `Muni`, `Mtge` or `M-Mkt` is debt,
+  `Index` an index, an `Equity` `Common Stock` or `Preference` a share class, an `Equity`
+  `Mutual Fund` a fund unit; anything else, or listings that disagree, `Other`.
+- `Unknown`: OpenFIGI does not know the ISIN (a warning, or no listing).
+
+A job failure or a malformed answer is an error for that ISIN alone; a failed request or an
+answer count that does not match the jobs fails them all. Exchange codes and tickers stay in the
+response. A name never selects a listing.

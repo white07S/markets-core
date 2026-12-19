@@ -5,7 +5,8 @@
 //!
 //! ```text
 //! signals ─▶ stop ─┬─▶ collector: discover ─▶ download ─▶ keep ─▶ parse ─▶ ledger (I) ─┐ ring
-//!                  └─▶ projector: project_next until Q = I, then wait for a ring ◀──────┘
+//!                  ├─▶ projector: project_next until Q = I, then wait for a ring ◀──────┘
+//!                  └─▶ namer: queued ISINs ─▶ OpenFIGI ─▶ names in `ref`
 //! http: /livez /readyz /metrics (heads, coverage, queue)
 //! ```
 //!
@@ -16,6 +17,7 @@ mod database;
 mod health;
 mod http;
 mod ledger;
+mod names;
 mod projector;
 mod settings;
 mod uploader;
@@ -37,7 +39,7 @@ use signal_hook::iterator::Signals;
 pub use database::{ConnectError, Database};
 pub use health::{Answer, Health, Phase};
 pub use ledger::{Committed, StoreLedger};
-pub use settings::{DEFAULT_PORT, S3Settings, Settings};
+pub use settings::{DEFAULT_PORT, Names, S3Settings, Settings};
 
 /// The longest pause between two attempts to reach the database at start.
 const MAX_START_BACKOFF: Duration = Duration::from_secs(30);
@@ -271,6 +273,14 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
                             let _guard = StopOnExit::new("projector", &health, stop, &committed);
                             projector::run(&database, &health, &committed, stop);
                             tracing::info!("projector stopped");
+                        }),
+                    ),
+                    (
+                        "namer",
+                        scope.spawn(|| {
+                            let _guard = StopOnExit::new("namer", &health, stop, &committed);
+                            names::run(&database, &settings.names, &settings.collector.user_agent, stop);
+                            tracing::info!("namer stopped");
                         }),
                     ),
                 ];

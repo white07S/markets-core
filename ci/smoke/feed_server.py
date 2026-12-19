@@ -4,6 +4,8 @@ in `feed/` through the same API the collector uses (collector.dmd_url):
   GET /api/web/files                      the catalogue, every file under its market title
   GET /api/web/download?fileName=<key>    a link to the file, as the site's signed links are
   GET /blob/<name>                        the file's bytes
+  POST /v3/mapping                        OpenFIGI's mapping API (names.openfigi_url): every ISIN
+                                          is an equity named "EXAMPLE <isin>"
 
 Each file is published under today's UTC date (in its name and its rows), so the explorer shows
 it as today's. Standard library only: it runs in the markets-core image.
@@ -55,6 +57,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, files[url.path.removeprefix("/blob/")], "text/csv")
         else:
             self.send(404, b"not found\n", "text/plain")
+
+    def do_POST(self) -> None:
+        if urlsplit(self.path).path != "/v3/mapping":
+            return self.send(404, b"not found\n", "text/plain")
+        jobs = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        answers = [
+            {"data": [{"name": f"EXAMPLE {job['idValue']}", "marketSector": "Equity", "securityType2": "Common Stock"}]}
+            for job in jobs
+        ]
+        self.send(200, json.dumps(answers).encode(), "application/json")
 
     def send(self, status: int, body: bytes, kind: str) -> None:
         self.send_response(status)

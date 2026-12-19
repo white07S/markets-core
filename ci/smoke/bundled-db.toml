@@ -9,6 +9,10 @@ feeds = ["lse-pre", "lse-post"]
 round_seconds = 5
 dmd_url = "http://feed:8080/api/web"
 
+[names]
+# The stand-in answers for OpenFIGI too: the smoke test asks nothing of the network.
+openfigi_url = "http://feed:8080/v3/mapping"
+
 [api]
 host = "0.0.0.0"
 

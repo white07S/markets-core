@@ -18,7 +18,8 @@ use std::thread;
 use std::time::Duration;
 
 use common::{
-    DAY, Feed, LOGIN, ObjectStore, POST, PRE, Scratch, eventually, free_port, get, settings, test_server,
+    DAY, Feed, LOGIN, ObjectStore, OpenFigi, POST, PRE, Scratch, eventually, free_port, get, settings,
+    test_server,
 };
 use market_collector::Stop;
 use market_service::{Failure, run_until};
@@ -172,6 +173,12 @@ fn a_feed_is_taken_in_committed_and_projected() {
     let bucket_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let mut settings = settings(&feed_url, originals.path(), port, scratch.config.clone());
     settings.s3 = Some(ObjectStore::settings(&bucket_server));
+    let openfigi = OpenFigi::default();
+    let openfigi_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    settings.names.url = format!(
+        "http://{}/v3/mapping",
+        openfigi_server.server_addr().to_ip().unwrap()
+    );
 
     // Not migrated: refused at start, naming the remedy.
     let error = run_until(&settings, &Stop::default()).unwrap_err();
@@ -189,6 +196,7 @@ fn a_feed_is_taken_in_committed_and_projected() {
     thread::scope(|scope| {
         scope.spawn(|| stand_in.serve(&feed, &feed_stop));
         scope.spawn(|| bucket.serve(&bucket_server, &feed_stop));
+        scope.spawn(|| openfigi.serve(&openfigi_server, &feed_stop));
         let engine = scope.spawn(|| run_until(&settings, &stop));
         let ready = eventually(60, "/readyz is 200", || {
             get(port, "/readyz").filter(|(status, _)| *status == 200)
@@ -266,6 +274,47 @@ fn a_feed_is_taken_in_committed_and_projected() {
         ] {
             assert!(metrics.contains(line), "{line}: {metrics}");
         }
+
+        // Every ISIN of the feed is named, under the engine's ingestion login, as a reader of the
+        // store sees names: a new instrument each, with the ISIN, the name and the rule's decision.
+        let named = eventually(60, "the feed's ISINs are named", || {
+            let row = client
+                .query_one(
+                    "SELECT array_agg(isin ORDER BY isin), bool_and(next_attempt IS NULL) FROM ingestion.name_queue",
+                    &[],
+                )
+                .ok()?;
+            let (isins, done): (Option<Vec<String>>, Option<bool>) = (row.get(0), row.get(1));
+            (done == Some(true)).then_some(isins?)
+        });
+        assert_eq!(named, ["ZZ0000000016", "ZZ0000000024", "ZZ0000000099"]);
+        let names: Vec<(String, String)> = client
+            .query(
+                "SELECT n.isin, n.name FROM ref.isin_names_as_of(current_date, now()) n
+                   JOIN ref.instrument i USING (instrument_id)
+                   JOIN ref.resolution r ON r.resolution_id = n.resolution_id
+                  WHERE i.class = 'share_class' AND r.rule_name = 'openfigi-isin-name'
+                  ORDER BY n.isin",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        let expected: Vec<(String, String)> = named
+            .iter()
+            .map(|isin| (isin.clone(), format!("EXAMPLE {isin}")))
+            .collect();
+        assert_eq!(names, expected);
+        // Without a key: no key header, and at most ten ISINs a request.
+        let requests = openfigi.requests.lock().unwrap().clone();
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|(isins, key)| isins.len() <= 10 && key.is_none()),
+            "{requests:?}"
+        );
 
         // Stopping: no longer ready, then closed; the next start finds everything committed.
         stop.stop();

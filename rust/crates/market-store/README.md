@@ -12,6 +12,12 @@ login needs permission to install the extension if absent, create schemas,
 tables and roles, and own TimescaleDB policy jobs. Keep it separate from
 application logins. Use an empty database or one with the prototype installed.
 
+Each run first applies the reference-data schema, [`sql/reference_data.sql`](../../../sql/reference_data.sql)
+(schema `ref`: instruments, identifiers and the resolution record), whole: the file can run
+again without harm and changes on its own, so its SHA-256 is kept apart, in
+`ingestion.reference_schema`. It needs the `btree_gist` extension (shipped with PostgreSQL)
+and the right to create the role `ref_writer` when it is missing.
+
 The runner serializes migrations with a transaction advisory lock, checks the
 ordered versions and SHA-256 digests in `ingestion.schema_version`, then commits
 pending DDL and history together with synchronous commit enabled. Retry after an
@@ -20,14 +26,15 @@ Never edit the files of an applied migration.
 
 A program that writes to the store checks it at start with
 `market_store::verify(&mut client)?`, which changes nothing: every embedded
-migration applied with its digest and nothing newer, or `Pending`,
-`UnexpectedVersion` or `ChecksumMismatch` naming the version. Each of the group
-roles below may read the history it checks (migration 5).
+migration applied with its digest and nothing newer, and this build's reference-data schema, or
+`Pending`, `UnexpectedVersion` or `ChecksumMismatch` naming the version, or `ReferenceSchema`.
+Each of the group roles below may read the history it checks (migrations 5 and 14).
 
 | Schema | Contents |
 | --- | --- |
 | `ref.event_series` | Numeric series by feed and venue/book or scheme/identifier/MIC/currency; the currency is NULL for a key priced in percent of nominal that reports none (migration 12), one such series per feed, identifier and MIC. The prototype's `ref.series` includes notation and cannot represent both keys. Its links stay separate. |
-| `ingestion` | File identity, receipt and availability, reviewed replacements, batches, heads, affected ranges, seals, coverage, errors, work queues, and the upload of each version's original (migration 13). |
+| `ref` (the rest) | The reference data of [REFERENCE_DATA.md](../../../docs/REFERENCE_DATA.md): instruments, identifiers, names and the resolution record of every link. The store writes instrument names there ([Name instruments](#name-instruments)). |
+| `ingestion` | File identity, receipt and availability, reviewed replacements, batches, heads, affected ranges, seals, coverage, errors, work queues, the upload of each version's original (migration 13), and the ISINs to name (`name_queue`, migration 14). |
 | `market` | Quotes by distribution, trade reports by publication (execution if missing), late rows by receipt, every report's lifecycle status (`trade_lifecycle`), trade revisions and the sparse execution-day map. |
 | `serving_v2` | Latest state, minute bars, counts per series and minute, and summaries, independent of the prototype's `serving` tables. |
 
@@ -52,8 +59,8 @@ cluster-wide role names and refuses pre-existing roles with those names.
 
 | Role | Access beyond reading the store |
 | --- | --- |
-| `markets_read` | None |
-| `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads, record the uploads of originals |
+| `markets_read` | None; it may read instruments, their identifiers and names in `ref` (`ref.isin_names_as_of`, migration 14) |
+| `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads, record the uploads of originals; queue and record instrument names, as a member of `ref_writer` (migration 14) |
 | `markets_publish` | Advance the verified head |
 | `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through, overlap_days)`, and restore one through `market.restore_day(day)` (migrations 9 and 10) |
 
@@ -77,6 +84,31 @@ A verified upload needs its claim and its day (a check), and the table's trigger
 change any step once recorded: a landing area's copy may be removed only once its upload is
 verified, so nothing may unverify it. Only `markets_ingest` writes the table, and nobody
 deletes from it; every role reads it. `market-originals` does the uploading.
+
+## Name instruments
+
+`market_store::names` records the names of the ISINs the store takes in, under the
+`markets_ingest` role. The ledger queues every ISIN of a committed file's rows in
+`ingestion.name_queue`, whatever its series key; migration 14 queues those taken in before it
+(from series keys, and from the events of series keyed by a venue's book, which it reads once).
+
+```text
+names::claim(&mut client, n)?            up to n due ISINs, claimed for a minute
+  -> a naming source (market_core::resolution::NamingSource, OpenFIGI's in market-ingest)
+names::record(&mut client, &claim, &isin, &answer)?   or   names::failed(...)  (again in an hour)
+```
+
+`record` writes, in one READ COMMITTED transaction under the ISIN's lock, the answer as a
+`ref.source_record` and, by the rule `openfigi-isin-name` version 2 (docs/REFERENCE_DATA.md,
+section 9): a new instrument of the answer's class with the ISIN and the name when no
+instrument holds the ISIN; the name on the instrument that does, with the ISIN's decision as its
+basis; nothing when that instrument has a name already. A name the source chose among several
+(`passed_over`) is recorded as one name, the others named in the decision's reason. A decision is
+held as `ambiguous` when the source gives several names without choosing (`Conflicting`) or
+several instruments have held the ISIN. An unknown ISIN gets no
+decision. Unknown and held ISINs are asked again after a week, and the rule's next decision
+supersedes the held one. An answer whose claim lapsed is dropped. Readers take names from
+`ref.isin_names_as_of(on_date, known_at)`, as `markets-api` does for the engine's store.
 
 ## Evict a day
 

@@ -79,6 +79,27 @@ class EmptyCatalogue(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass
 
+    def do_POST(self) -> None:
+        """OpenFIGI's mapping API (names.openfigi_url): every ISIN an equity named `EXAMPLE <isin>`."""
+        jobs = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        answers = [
+            {
+                "data": [
+                    {
+                        "name": f"EXAMPLE {job['idValue']}",
+                        "marketSector": "Equity",
+                        "securityType2": "Common Stock",
+                    }
+                ]
+            }
+            for job in jobs
+        ]
+        body = json.dumps(answers).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
 
 def free_port() -> int:
     server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
@@ -89,8 +110,8 @@ def free_port() -> int:
 
 def run_engine(tmp: Path, url: str, landing: Path) -> None:
     """`markets-engine migrate` as the database's owner, then the engine under a login holding
-    `markets_ingest` only, until it is ready (every kept file committed and projected), then
-    stopped."""
+    `markets_ingest` only, until it is ready (every kept file committed and projected) and has
+    named every ISIN it took in (through the stand-in's OpenFIGI), then stopped."""
     catalogue = ThreadingHTTPServer(("127.0.0.1", 0), EmptyCatalogue)
     threading.Thread(target=catalogue.serve_forever, daemon=True).start()
     port = free_port()
@@ -104,6 +125,7 @@ def run_engine(tmp: Path, url: str, landing: Path) -> None:
             f"[collector]\nfeeds = {json.dumps(FEEDS)}\nround_seconds = 1\n"
             f"dmd_url = 'http://127.0.0.1:{catalogue.server_address[1]}/api/web'\n"
             f"[originals]\ndir = '{landing}'\n[engine]\nport = {port}\n"
+            f"[names]\nopenfigi_url = 'http://127.0.0.1:{catalogue.server_address[1]}/v3/mapping'\n"
         )
         return path
 
@@ -124,7 +146,7 @@ def run_engine(tmp: Path, url: str, landing: Path) -> None:
             engine = subprocess.Popen([ENGINE], env=env, stderr=err)
             try:
                 deadline = time.monotonic() + 120
-                while not ready(port):
+                while not ready(port) or not named(url):
                     assert engine.poll() is None, log.read_text()[-4000:]
                     assert time.monotonic() < deadline, log.read_text()[-4000:]
                     time.sleep(0.2)
@@ -133,6 +155,15 @@ def run_engine(tmp: Path, url: str, landing: Path) -> None:
                 assert engine.wait(60) == 0, log.read_text()[-4000:]
     finally:
         catalogue.shutdown()
+
+
+def named(url: str) -> bool:
+    """Whether the engine has named every ISIN it queued."""
+    with psycopg.connect(url, autocommit=True) as c:
+        queued, done = c.execute(
+            "SELECT count(*), count(*) FILTER (WHERE next_attempt IS NULL) FROM ingestion.name_queue"
+        ).fetchone()
+    return queued > 0 and queued == done
 
 
 def ready(port: int) -> bool:
@@ -180,6 +211,13 @@ def store(tmp_path_factory):
         with psycopg.connect(url, autocommit=True) as c:
             c.execute("SET client_min_messages = warning")
             migrate.grant_reading(c)  # markets-migrate after markets-engine migrate
+            # The collector's names, as its own lookups would have given them from the same
+            # stand-in: the two stores then name every instrument alike.
+            c.execute(
+                "INSERT INTO instruments (isin, status, name)"
+                " SELECT isin, 'ok', 'EXAMPLE ' || isin FROM ingestion.name_queue"
+                " ON CONFLICT (isin) DO UPDATE SET status = 'ok', name = excluded.name"
+            )
             c.execute(f"CREATE ROLE {READER} LOGIN PASSWORD '{PASSWORD}' IN ROLE markets_read")
         reader = make_conninfo(**(conninfo_to_dict(url) | {"user": READER, "password": PASSWORD}))
         yield url, reader, tmp
@@ -567,12 +605,34 @@ def test_the_rows_of_an_evicted_day_are_refused(store, apis):
             c.execute("DELETE FROM ingestion.releases")
 
 
-def test_an_engine_only_database_has_no_names_and_still_answers(store):
-    """Without the collector's tables (here: without the right to read its `instruments`), the
-    ranking comes without names rather than failing."""
+def test_an_engine_only_database_names_its_instruments_from_the_reference_data(store):
+    """Without the collector's tables (here: without the right to read its `instruments`), every
+    instrument still has the name the engine recorded (ref.isin_names_as_of)."""
     url, _, tmp = store
     with psycopg.connect(url, autocommit=True) as c:
         c.execute("REVOKE SELECT ON instruments FROM markets_read")
+    try:
+        _, reader, _ = store
+        with client(tmp, url, reader) as engine:
+            for feed in FEEDS:
+                items = engine.get(f"/api/feeds/{feed}/day?day={DAY}").json()["instruments"]["items"]
+                assert items, feed
+                assert all(i["name"] == f"EXAMPLE {i['isin']}" for i in items if i["scheme"] == "isin"), items
+                assert all(i["ticker"] is None for i in items), items
+            # A search finds an instrument by its name.
+            found = engine.get(f"/api/feeds/lse-pre/instruments?day={DAY}&q=EXAMPLE ZZ0000000016").json()
+            assert found["items"] and {i["isin"] for i in found["items"]} == {"ZZ0000000016"}
+    finally:
+        with psycopg.connect(url, autocommit=True) as c:
+            c.execute("GRANT SELECT ON instruments TO markets_read")
+
+
+def test_without_either_table_there_are_no_names_and_it_still_answers(store):
+    """Neither the collector's names nor the reference data's readable: no names, no failure."""
+    url, _, tmp = store
+    with psycopg.connect(url, autocommit=True) as c:
+        c.execute("REVOKE SELECT ON instruments FROM markets_read")
+        c.execute("REVOKE SELECT ON ref.instrument_detail FROM markets_read")
     try:
         _, reader, _ = store
         with client(tmp, url, reader) as engine:
@@ -581,3 +641,4 @@ def test_an_engine_only_database_has_no_names_and_still_answers(store):
     finally:
         with psycopg.connect(url, autocommit=True) as c:
             c.execute("GRANT SELECT ON instruments TO markets_read")
+            c.execute("GRANT SELECT ON ref.instrument_detail TO markets_read")

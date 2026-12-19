@@ -21,6 +21,10 @@ What each figure is, where it differs from the collector's tables:
   venue's order book or by instrument, MIC of execution and currency. An item carries its
   `series` id and the instrument code (`isin`, whatever its scheme) of its key, or for a book of
   the latest event that names one.
+- **Names** are the reference data's, which `markets-engine` records
+  (`ref.isin_names_as_of` on the window's first day, as believed when the view is read), else the
+  collector's `instruments` table where it is there to read; ticker, exchange code and security
+  type come from that table only. Neither is needed: an item without either has no name.
 - **Trade figures are effective trades by execution minute** (`serving_v2.trade_minute`):
   cancellations and amendments applied (`echo-tid-chain` v1), each report in the minute it was
   executed. Per series and currency: an amount in one currency is never added to another. The
@@ -52,6 +56,22 @@ from markets_core.ingest import NAME
 CURRENCY = "CASE WHEN {unit} ~ '^[A-Z]{{3}}$' THEN {unit}::text END"
 # A version held for review or replaced by a reviewed one counts nowhere.
 COUNTED = "file_version_id NOT IN (SELECT file_version_id FROM market.uncounted_versions)"
+
+
+class Names(NamedTuple):
+    """Where names can be read, asked once of the store (`api.create_app`)."""
+
+    collector: bool  # the collector's `instruments` table
+    reference: bool  # the engine's, through ref.isin_names_as_of
+
+
+NAMES_READABLE = """
+SELECT CASE WHEN to_regclass('public.instruments') IS NULL THEN false
+            ELSE has_table_privilege('public.instruments', 'SELECT') END AS collector,
+       CASE WHEN to_regprocedure('ref.isin_names_as_of(date, timestamp with time zone)') IS NULL THEN false
+            ELSE has_table_privilege('ref.identifier', 'SELECT')
+                 AND has_table_privilege('ref.instrument_detail', 'SELECT') END AS reference
+"""
 
 
 class Evicted(Exception):
@@ -256,10 +276,9 @@ def instruments(
     desc: bool,
     limit: int,
     offset: int,
-    names: bool,
+    names: Names,
 ) -> dict:
-    """One page of the window's series, ranked. `names`: whether the collector's `instruments`
-    table (names from OpenFIGI, by ISIN) is there to join."""
+    """One page of the window's series, ranked. `names`: where names can be read."""
     sort = queries._sort(feed, sort)
     p = {
         "feed": feed.id,
@@ -269,6 +288,7 @@ def instruments(
         "like": f"%{q}%",
         "limit": limit,
         "offset": offset,
+        "on": start.astimezone(UTC).date(),
     }
     if feed.kind == "pre":
         events = "market.quote_events"
@@ -317,12 +337,19 @@ def instruments(
     # The instrument code of the series: of its key, or for a book, its latest event's.
     named = (
         "LEFT JOIN instruments i ON i.isin = k.isin"
-        if names
+        if names.collector
         else "LEFT JOIN (SELECT NULL::text AS isin, NULL::text AS name, NULL::text AS ticker,"
         " NULL::text AS exch_code, NULL::text AS security_type) i ON false"
     )
+    # The engine's names first: at most one instrument holds an ISIN on a day, with one name.
+    named += (
+        " LEFT JOIN ref.isin_names_as_of(%(on)s, now()) rn ON rn.isin = k.isin"
+        if names.reference
+        else " LEFT JOIN (SELECT NULL::text AS isin, NULL::text AS name) rn ON false"
+    )
     body = f"""{agg}
-               SELECT a.*, k.isin, k.scheme, i.name, i.ticker, i.exch_code, i.security_type
+               SELECT a.*, k.isin, k.scheme, coalesce(rn.name, i.name) AS name, i.ticker, i.exch_code,
+                      i.security_type
                  FROM a JOIN ref.event_series e ON e.series_id = a.series
                  CROSS JOIN LATERAL (
                      SELECT coalesce(e.instrument::text, (
@@ -343,7 +370,7 @@ def instruments(
     return {"total": total, "items": items, "revision": r.revision}
 
 
-def day(r: Read, feed: Feed, d: date, limit: int, names: bool) -> dict:
+def day(r: Read, feed: Feed, d: date, limit: int, names: Names) -> dict:
     """A whole UTC day as the explorer first shows it, all of one revision."""
     start, end = queries.window(d, None, None)
     sort = queries._sort(feed, "")

@@ -199,6 +199,8 @@ use.
   summaries together (files wait while its job runs); its coverage stays, as its files do.
 - **Names instruments** from [OpenFIGI](https://www.openfigi.com/api), preferring the home market's
   listing, within OpenFIGI's rate limits; unknown ISINs are asked again after a week.
+  `markets-engine` names them too, in its reference data, with the evidence and the decision of
+  each name (below).
 - **Serves** an HTTP API (`/api/feeds`, `…/summary`, `…/coverage`, `…/instruments`, `…/candles`,
   `…/rows`, `/api/glossary`, `/healthz`) and the explorer, with trade figures per instrument and currency
   (amounts in different currencies are never added together): per feed and UTC day, a window picked by preset,
@@ -614,6 +616,7 @@ is refused. Error messages and the programs' logs never show a secret's value.
 | `api.url` | string | unset | the database login the API reads with, as `database.url` and in the same database; with `api.store = "engine"` a login granted the `markets_read` role and nothing else; unset, `database.url` | `"postgresql://markets_reader@db.example.com:5432/markets?sslmode=require"` |
 | `api.password_env` | string | unset | the environment variable that holds that login's password; unset, libpq looks in `PGPASSWORD` and `~/.pgpass` (or `database.password_env` when `api.url` is unset) | `"MARKETS_API_PASSWORD"` |
 | `names.openfigi_key_env` | string | unset | the environment variable that holds an [OpenFIGI API key](https://www.openfigi.com/api), for larger and faster lookups; unset, no key | `"OPENFIGI_API_KEY"` |
+| `names.openfigi_url` | string | `"https://api.openfigi.com/v3/mapping"` | OpenFIGI's mapping API, which `markets-collect` and `markets-engine` ask for instrument names; change it only for a proxy or a test service. With `names.openfigi_key_env`, an `https://` URL (plain `http://` only to this host) | `"https://openfigi.example.com/v3/mapping"` |
 | `engine.host` | string | `"127.0.0.1"` | the IP address `markets-engine` serves its health (`/livez`, `/readyz`) and Prometheus metrics (`/metrics`) on; `0.0.0.0` or `::` for every interface | `"0.0.0.0"` |
 | `engine.port` | integer, 1 to 65535 | `8100` | the port of `markets-engine`'s health and metrics endpoints | `9100` |
 
@@ -647,7 +650,7 @@ beside `compose.yaml`:
 | `MARKETS_DATABASE_PASSWORD` | the database password, given to the programs as `PGPASSWORD`; for `db`, set it before the first start, which fixes it. Compose refuses to start without it: `db` is not published on the host, but the host's users can still reach it on its bridge address | required |
 | `MARKETS_PORT` | the explorer's port on the host | `7100` |
 | `MARKETS_IMAGE` | the image to run | `markets-core:local`, built from the `Dockerfile` |
-| `OPENFIGI_API_KEY` | passed to `collector` and `api`, for `names.openfigi_key_env = "OPENFIGI_API_KEY"` | empty |
+| `OPENFIGI_API_KEY` | passed to `collector`, `api` and `engine`, for `names.openfigi_key_env = "OPENFIGI_API_KEY"` | empty |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | the store's root identity; required with `--profile s3` | none |
 | `S3_BUCKET`, `S3_PORT` | the bucket created on start, and the store's port on the host | `markets`, `7070` |
 
@@ -682,9 +685,16 @@ an `[s3]` section (for the profile's store, `endpoint = "http://s3:7070"` and th
 **The Rust engine** runs with `docker compose --profile engine up --detach` (or
 `COMPOSE_PROFILES=engine` in `.env`). `markets-engine` collects the configured feeds into its own
 schemas (`ingestion`, `market`, `serving_v2`), commits each file once and projects it into the
-serving tables, uploads each original to the `[s3]` bucket when there is one, beside the Python collector and sharing its landing area; the explorer does not
-read those tables yet. `engine-migrate` brings them forward first (`markets-engine migrate`), and
-the engine refuses to start on a schema that is not its own. Its health (`/livez`, `/readyz`)
+serving tables, uploads each original to the `[s3]` bucket when there is one, beside the Python collector and sharing its landing area; the explorer reads
+them with `api.store = "engine"`. It also names every ISIN it takes in through OpenFIGI (`names.openfigi_url`,
+with the key `names.openfigi_key_env` names, paced to OpenFIGI's limits: 10 ISINs a request and
+25 requests a minute without a key, 100 and 25 in 6 seconds with one), and records each name in
+the reference data (`ref`, [docs/REFERENCE_DATA.md](docs/REFERENCE_DATA.md#9-what-the-prototypes-naming-becomes)),
+where readers take it from `ref.isin_names_as_of(day, known_at)`: the explorer shows those names
+for the engine's store, and the collector's where the engine has none. `engine-migrate` brings its
+schemas forward first (`markets-engine migrate`, which applies the reference-data schema too and
+so needs PostgreSQL 17 and the right to create the role `ref_writer`), and the engine refuses to
+start on a schema that is not its own. Its health (`/livez`, `/readyz`)
 and Prometheus metrics (`/metrics`) are on `engine.port` (default 8100) inside the Compose
 network, published nowhere, and its health check (`markets-engine ready`) follows that option; logs are JSON lines. On `docker compose stop` it finishes its
 round and its batch (up to two minutes); a harder stop loses nothing. Its use of `database.url`
@@ -713,8 +723,11 @@ The extension points planned in the design:
 - **Feed adapters** (`market-ingest`): discover files, fetch bytes, map a header to typed events.
 - **Identifier resolvers** ([port and contract suite](rust/crates/market-core/README.md#resolution)):
   resolve feed rows with recorded evidence. The [PostgreSQL adapter](rust/crates/market-store/README.md#resolve-a-feed-row)
-  links a unique match or queues the row for review. [OpenFIGI](rust/crates/market-ingest/README.md#instrument-names)
-  supplies names independently.
+  links a unique match or queues the row for review.
+- **Naming sources** (`market_core::resolution::NamingSource`): ISINs to names, as evidence that
+  never joins records. [OpenFIGI's](rust/crates/market-ingest/README.md#instrument-names) is the
+  one `markets-engine` uses; [`market_store::names`](rust/crates/market-store/README.md#name-instruments)
+  records any source's answers.
 - **Archive targets** (`market-query`): where verified releases live.
 
 Each will have a written contract and a test suite any implementation can run against itself.

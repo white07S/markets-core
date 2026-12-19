@@ -109,6 +109,8 @@ password_env = "MARKETS_API_PASSWORD"
 [names]
 # The environment variable that holds an OpenFIGI API key, for larger and faster lookups.
 openfigi_key_env = "OPENFIGI_API_KEY"
+# OpenFIGI's mapping API, asked for instrument names; change it only for a proxy or a test service.
+openfigi_url = "https://openfigi.example.com/v3/mapping"
 
 [engine]
 # The IP address and port of markets-engine's health (/livez, /readyz) and Prometheus metrics

@@ -111,7 +111,9 @@ the work item. `Outcome::Linked` gives the event series, instrument and optional
 Each `Decision` carries a reference to the recorded decision, its time, recorded method
 (rule, model or manual), evidence, basis, optional confidence in thousandths and alternatives.
 Publish it as a model decision whenever `models` is nonempty. The separate `NamingSource`
-port returns evidence only.
+port returns evidence only: per ISIN a `NameRecord` with the provider's answer as received and
+what it says (`NameAnswer`: one name and the `InstrumentClass` it describes, unknown, or several
+names). `lookup_many` asks for several ISINs in one request where the provider takes several.
 
 To test another implementation, enable the `testing` feature on the `market-core`
 dev-dependency, load the fixture described in [contract.rs](src/resolution/contract.rs)

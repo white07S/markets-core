@@ -6,8 +6,9 @@ scoped and joined before it returns.
 
 ```text
 signals ─▶ stop ─┬─▶ collector: discover ─▶ download ─▶ keep ─▶ parse ─▶ ledger (head I) ─┐ ring
-                 ├─▶ projector: project_next until Q = I, then wait for a ring ◀─────────────┘
-                 └─▶ uploader (with [s3]): each pending original ─▶ PUT ─▶ HEAD ─▶ verified
+                 ├─▶ projector: project_next until Q = I, then wait for a ring ◀─────────────┤
+                 ├─▶ uploader (with [s3]): each pending original ─▶ PUT ─▶ HEAD ─▶ verified │
+                 └─▶ namer: ISINs the ledger queued ─▶ OpenFIGI ─▶ names in `ref`            │
 http: /livez /readyz /metrics
 ```
 
@@ -34,6 +35,15 @@ http: /livez /readyz /metrics
   again in the next round; three failed requests to the bucket in a row end a round. The
   landing area's copy is never removed. Without `[s3]` nothing is uploaded, and the start logs
   a warning; the metrics still count what has no copy.
+- **Namer:** asks OpenFIGI's mapping API (`names.openfigi_url`) for the ISINs the ledger queued,
+  through `market_ingest::OpenFigi`, a batch per request at OpenFIGI's pace
+  (`OpenFigiLimits`: 10 ISINs and 2.4 s between requests without a key, 100 and 0.24 s with the
+  key `names.openfigi_key_env` names, sent as `X-OPENFIGI-APIKEY`), and records each answer with
+  `market_store::names` under the engine's login: the evidence, the rule's decision, and the
+  instrument, its ISIN and its name in `ref`. It looks for due ISINs every 5 s. A request that
+  fails is retried after a minute, an ISIN OpenFIGI fails alone after an hour, an unknown ISIN
+  after a week; none of this affects readiness. Each request is logged with what came of it
+  (`named`, `instruments_created`, `already_named`, `unknown`, `held`, `failed`, `lost`).
 
 ## Running it
 
@@ -54,7 +64,7 @@ loopback address of its family when it listens on every interface), so a contain
 check follows the configuration instead of repeating the port. `compose.yaml` uses it.
 
 The configuration is `markets.toml` in the working directory, or the file `MARKETS_CONFIG`
-names: `[database]`, `[collector]`, `[originals]`, `[s3]` and `[engine]` of the README's
+names: `[database]`, `[collector]`, `[originals]`, `[s3]`, `[names]` and `[engine]` of the README's
 Configuration table, checked as the Python programs check them; anything refused stops it with exit status 2
 and a message naming the key, never quoting a value (a value can be a secret pasted in the wrong
 place).
@@ -85,8 +95,11 @@ place).
   Signature Version 4) and given 60 s. The bucket must exist and accept conditional PUTs
   (`If-None-Match: *`); the keys need to write and read objects.
 - Run it under a login granted `markets_ingest` and nothing else (`CREATE ROLE example_engine
-  LOGIN PASSWORD '…' IN ROLE markets_ingest`); `migrate` needs the owner's rights, as
-  `market_store::migrate` says. Errors are logged with their causes.
+  LOGIN PASSWORD '…' IN ROLE markets_ingest`); that role is a member of `ref_writer`, so the
+  login records names in `ref`. `migrate` needs the owner's rights, as `market_store::migrate`
+  says. Errors are logged with their causes.
+- `names.openfigi_key_env`, when set, names a variable that must hold the key (printable ASCII,
+  no spaces), as for the Python collector: the engine refuses to start without it.
 
 **Start.** It listens on `engine.host:engine.port` at once, then waits for the database (not
 ready meanwhile, retrying with a pause up to 30 s) and checks the store's schema

@@ -37,6 +37,7 @@ impl Default for HttpLimits {
 #[derive(Debug, Clone)]
 pub struct Http {
     agent: ureq::Agent,
+    no_redirects: ureq::Agent,
     max_body: u64,
 }
 
@@ -44,17 +45,23 @@ impl Http {
     /// A client sending `user_agent`, within `limits`.
     #[must_use]
     pub fn new(user_agent: &str, limits: HttpLimits) -> Self {
-        let config = ureq::Agent::config_builder()
-            .user_agent(user_agent)
-            .timeout_connect(Some(limits.connect))
-            // `read` bounds each silence, not a phase: a long download that keeps receiving
-            // is limited only by `total`.
-            .timeout_per_read(Some(limits.read))
-            .timeout_global(Some(limits.total))
-            .http_status_as_error(true)
-            .build();
+        let config = |redirects: u32| {
+            ureq::Agent::config_builder()
+                .user_agent(user_agent)
+                .timeout_connect(Some(limits.connect))
+                // `read` bounds each silence, not a phase: a long download that keeps receiving
+                // is limited only by `total`.
+                .timeout_per_read(Some(limits.read))
+                .timeout_global(Some(limits.total))
+                .http_status_as_error(true)
+                .max_redirects(redirects)
+                .build()
+        };
         Self {
-            agent: config.into(),
+            agent: config(10).into(),
+            // A redirect keeps every header but a few standard ones: a POST's credential, in a
+            // header of its own, would go to wherever the server points.
+            no_redirects: config(0).into(),
             max_body: limits.max_body,
         }
     }
@@ -104,6 +111,37 @@ fn describe(error: &ureq::Error) -> String {
         | ureq::Error::Other(_) => "request refused by the client".to_owned(),
         // `ureq::Error` is non-exhaustive: a variant added in a later version.
         _ => "request failed".to_owned(),
+    }
+}
+
+impl Http {
+    /// Posts `body` as JSON to `url` with the extra `headers` (a credential among them, never
+    /// shown in an error) and returns the body of a `200 OK`, within the client's limits. A
+    /// redirect is not followed: it is an error, so the headers go to `url`'s host only.
+    ///
+    /// # Errors
+    /// The request failed or the answer is not a `200 OK`; the message never quotes a header,
+    /// a query or a credential.
+    pub fn post_json(&self, url: &str, body: &[u8], headers: &[(&str, &str)]) -> Result<Vec<u8>, HttpError> {
+        let fail = |what: String| HttpError(format!("POST {}: {what}", shown(url)));
+        let mut request = self
+            .no_redirects
+            .post(url)
+            .header("Content-Type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = request.send(body).map_err(|error| fail(describe(&error)))?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(fail(format!("HTTP status {status}, not 200")));
+        }
+        response
+            .body_mut()
+            .with_config()
+            .limit(self.max_body)
+            .read_to_vec()
+            .map_err(|error| fail(describe(&error)))
     }
 }
 

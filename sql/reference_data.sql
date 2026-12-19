@@ -1931,6 +1931,18 @@ LANGUAGE sql STABLE AS $$
       AND i.valid @> on_date AND i.known @> known_at
 $$;
 
+-- The name of each instrument holding an ISIN on on_date, both as believed at known_at: what a
+-- reader shows beside an ISIN. The rule openfigi-isin-name writes such names (docs/REFERENCE_DATA.md,
+-- section 9). A name never joins records; this only shows one.
+CREATE OR REPLACE FUNCTION ref.isin_names_as_of(on_date date, known_at timestamptz)
+RETURNS TABLE (isin text, instrument_id bigint, name text, resolution_id bigint)
+LANGUAGE sql STABLE AS $$
+    SELECT i.value, i.instrument_id, d.name, d.resolution_id
+    FROM ref.identifier i JOIN ref.instrument_detail d ON d.instrument_id = i.instrument_id
+    WHERE i.scheme = 'isin' AND i.valid @> on_date AND i.known @> known_at
+      AND d.valid @> on_date AND d.known @> known_at
+$$;
+
 -- Every listing admitted on on_date, with its instrument, venue and ticker.
 CREATE OR REPLACE FUNCTION ref.listings_as_of(on_date date, known_at timestamptz)
 RETURNS TABLE (listing_id bigint, instrument_id bigint, instrument_name text, isin text,

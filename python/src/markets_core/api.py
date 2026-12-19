@@ -58,20 +58,15 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
             raise HTTPException(422, str(e)) from None
 
     Window = Annotated[tuple[datetime, datetime], Depends(window)]
-    # Whether the collector's `instruments` table (names by ISIN) can be read: asked once.
-    names: list[bool] = []
+    # Where names can be read (the collector's `instruments` table, the engine's reference data):
+    # asked once.
+    names: list[engine_queries.Names] = []
 
     def engine(response: Response, read):
         """`read(r)` in one transaction of the engine's store, its revision in the header."""
         with pool.connection() as conn:
             if not names:
-                names.append(
-                    conn.execute(
-                        # CASE: an AND may evaluate the privilege of a table that is not there.
-                        "SELECT CASE WHEN to_regclass('public.instruments') IS NULL THEN false"
-                        " ELSE has_table_privilege('public.instruments', 'SELECT') END AS ok"
-                    ).fetchone()["ok"]
-                )
+                names.append(engine_queries.Names(**conn.execute(engine_queries.NAMES_READABLE).fetchone()))
             with conn.transaction():
                 r = engine_queries.begin(conn)
                 try:

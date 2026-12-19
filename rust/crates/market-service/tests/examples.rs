@@ -22,6 +22,7 @@ fn the_full_example_sets_the_engines_options() {
         "MARKETS_DATABASE_PASSWORD" => Some("example".to_owned()),
         "S3_ACCESS_KEY_ID" => Some("example-access".to_owned()),
         "S3_SECRET_ACCESS_KEY" => Some("example-secret".to_owned()),
+        "OPENFIGI_API_KEY" => Some("example-key".to_owned()),
         _ => None,
     };
     let settings = Settings::load(&repository("examples/full.toml"), None, env).unwrap();
@@ -35,6 +36,8 @@ fn the_full_example_sets_the_engines_options() {
         (s3.access_key_id.as_str(), s3.secret_access_key.as_str()),
         ("example-access", "example-secret")
     );
+    assert_eq!(settings.names.url, "https://openfigi.example.com/v3/mapping");
+    assert_eq!(settings.names.key.as_deref(), Some("example-key"));
     assert_eq!(settings.listen.to_string(), "0.0.0.0:9100");
     assert_eq!(settings.database.get_dbname(), Some("markets"));
     assert_eq!(
@@ -66,6 +69,8 @@ fn every_example_and_smoke_configuration_loads() {
     }
     let compose = Settings::load(&repository("examples/compose.toml"), None, |_| None).unwrap();
     assert_eq!(compose.listen.to_string(), "0.0.0.0:8100");
+    assert_eq!(compose.names.url, "https://api.openfigi.com/v3/mapping");
+    assert_eq!(compose.names.key, None);
     // The smoke test appends ci/smoke/s3.toml where the profile s3 runs.
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("markets.toml");

@@ -20,6 +20,8 @@ FROM rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d79
 ENV RUSTUP_TOOLCHAIN=1.97.1 CARGO_TERM_COLOR=never
 WORKDIR /app/rust
 COPY rust/ ./
+# market-store embeds the reference-data schema, which it applies with its migrations.
+COPY sql/reference_data.sql /app/sql/reference_data.sql
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/rust/target,sharing=locked \
     cargo build --locked --release -p market-service --bin markets-engine \

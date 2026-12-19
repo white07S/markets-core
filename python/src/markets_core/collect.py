@@ -207,7 +207,7 @@ def names_loop(settings: Settings, stop: threading.Event) -> None:
     while not stop.is_set():
         try:
             with db.connect(settings.database_url) as conn:
-                n = names.resolve_some(conn, http, settings.openfigi_key)
+                n = names.resolve_some(conn, http, settings.openfigi_key, url=settings.openfigi_url)
             if n:
                 log.info("named %d instruments", n)
         except Exception:

@@ -211,8 +211,12 @@ fn header(key: &str, value: String) -> Result<String, SettingsError> {
     }
 }
 
-/// An `http://` or `https://` URL with a host and no user, password, query or fragment.
-fn http_url(key: &str, value: &str) -> Result<String, SettingsError> {
+/// An `http://` or `https://` URL with a host and no user, password, query or fragment, without
+/// a trailing `/`.
+///
+/// # Errors
+/// Anything else; the message names `key`.
+pub fn http_url(key: &str, value: &str) -> Result<String, SettingsError> {
     let refuse = |why: &str| SettingsError(format!("{key}: {why}"));
     // `http::Uri` keeps no fragment, so one is refused before parsing.
     if value.contains('#') {

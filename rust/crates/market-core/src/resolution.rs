@@ -216,6 +216,54 @@ pub trait IdentifierResolver {
     fn resolve(&mut self, row: &Request) -> Result<Decision, Self::Error>;
 }
 
+/// The class of instrument a naming service's answer describes, from the open list of
+/// `ref.instrument_class`: only the classes a name lookup can tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrumentClass {
+    /// An equity share class.
+    ShareClass,
+    /// A debt issue or tranche.
+    Debt,
+    /// A unit or share class of a collective investment scheme.
+    FundUnit,
+    /// A referential instrument such as an index.
+    Index,
+    /// Anything else, or a class the answer does not settle.
+    Other,
+}
+
+impl InstrumentClass {
+    /// The class as `ref.instrument_class` names it.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ShareClass => "share_class",
+            Self::Debt => "debt",
+            Self::FundUnit => "fund_unit",
+            Self::Index => "index",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// What a naming service said about one ISIN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameAnswer {
+    /// One name, and the class it describes.
+    Named {
+        /// The instrument's name.
+        name: String,
+        /// The class, `Other` where the answer does not settle it.
+        class: InstrumentClass,
+        /// Other names the answer gave, which the source's rule did not choose.
+        passed_over: Vec<String>,
+    },
+    /// The service does not know the ISIN.
+    Unknown,
+    /// The service gave several different names; none is chosen.
+    Conflicting(Vec<String>),
+}
+
 /// Evidence from a naming service. An unknown name still has a source record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameRecord {
@@ -223,9 +271,9 @@ pub struct NameRecord {
     pub source: String,
     /// Provider's key for the query.
     pub record_key: String,
-    /// Instrument name if unambiguous.
-    pub name: Option<String>,
-    /// Original answer for the evidence store.
+    /// What the provider said.
+    pub answer: NameAnswer,
+    /// The provider's answer for this ISIN, as received, for the evidence store.
     pub content: Vec<u8>,
 }
 
@@ -239,4 +287,13 @@ pub trait NamingSource {
     /// # Errors
     /// A failed lookup must remain distinguishable from a successful no-match.
     fn lookup(&mut self, isin: &Isin) -> Result<NameRecord, Self::Error>;
+
+    /// Look up several ISINs in one request where the service takes several: one result per
+    /// ISIN, in order. A service that takes one at a time keeps this default.
+    ///
+    /// # Errors
+    /// The request as a whole failed; the inner errors are the ISINs whose own lookup failed.
+    fn lookup_many(&mut self, isins: &[Isin]) -> Result<Vec<Result<NameRecord, Self::Error>>, Self::Error> {
+        Ok(isins.iter().map(|isin| self.lookup(isin)).collect())
+    }
 }

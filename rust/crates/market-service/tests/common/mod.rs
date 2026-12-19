@@ -71,6 +71,7 @@ pub(crate) fn settings(feed: &str, originals: &Path, port: u16, database: postgr
         "[database]\nurl = \"postgresql://127.0.0.1/markets\"\n\
          [collector]\nfeeds = [\"lse-pre\", \"lse-post\"]\nround_seconds = 1\ndmd_url = \"{feed}\"\n\
          [originals]\ndir = \"{}\"\n\
+         [names]\nopenfigi_url = \"http://127.0.0.1:9/v3/mapping\"\n\
          [engine]\nport = {port}\n",
         originals.display()
     );
@@ -284,6 +285,47 @@ impl ObjectStore {
             region: "us-east-1".to_owned(),
             access_key_id: "example-access".to_owned(),
             secret_access_key: "example-secret".to_owned(),
+        }
+    }
+}
+
+/// A stand-in for OpenFIGI's mapping API: every ISIN is an equity named `EXAMPLE <isin>`. It
+/// keeps each request's jobs and API key header.
+#[derive(Default)]
+pub(crate) struct OpenFigi {
+    pub(crate) requests: Mutex<Vec<(Vec<String>, Option<String>)>>,
+}
+
+impl OpenFigi {
+    /// Answers on `server` until `stop`.
+    pub(crate) fn serve(&self, server: &tiny_http::Server, stop: &Stop) {
+        while !stop.wait(Duration::ZERO) {
+            let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(100)) else {
+                continue;
+            };
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            let jobs: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+            let isins: Vec<String> = jobs
+                .iter()
+                .map(|job| job["idValue"].as_str().unwrap().to_owned())
+                .collect();
+            let key = request
+                .headers()
+                .iter()
+                .find(|header| header.field.equiv("X-OPENFIGI-APIKEY"))
+                .map(|header| header.value.as_str().to_owned());
+            let answers: Vec<serde_json::Value> = isins
+                .iter()
+                .map(|isin| {
+                    serde_json::json!({"data": [{"name": format!("EXAMPLE {isin}"),
+                        "marketSector": "Equity", "securityType2": "Common Stock"}]})
+                })
+                .collect();
+            self.requests.lock().unwrap().push((isins, key));
+            let _ = request.respond(tiny_http::Response::from_data(
+                serde_json::Value::Array(answers).to_string().into_bytes(),
+            ));
         }
     }
 }

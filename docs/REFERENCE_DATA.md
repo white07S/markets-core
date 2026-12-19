@@ -416,6 +416,7 @@ feed's own rows, or a guess from its prices, do not establish what its fields me
 | Function | Returns |
 |---|---|
 | `ref.identifier_holder(scheme, value, on_date, known_at [, scope])` | who held the identifier |
+| `ref.isin_names_as_of(on_date, known_at)` | each instrument holding an ISIN that day, with its name that day and the decision behind the name: what a reader shows beside an ISIN |
 | `ref.listings_as_of(on_date, known_at)` | each admitted listing with instrument, ISIN, name, MIC, operating MIC (an operating venue's own; a segment's from its details, NULL when none is known that day), currency, ticker |
 | `ref.series_as_of(on_date, known_at)` | each linked series with its instrument, listing and the deciding method as published |
 | `ref.why(resolution_id)` | one decision with its evidence, basis and rejected alternatives, as JSON; `method` is the published method |
@@ -771,10 +772,39 @@ resolved_at)` in `sql/schema.sql` (#10). In this model:
 | `ticker`, `exch_code` | `openfigi.ticker` on the listing, scoped by the exchange code, under the same condition |
 | `security_type`, `market_sector` | evidence for the instrument class, kept in the source record |
 | `resolved_at` | the source record's `retrieved_at` and the decision's `decided_at` |
-| "prefer the home market's listing" | gone: the name belongs to the instrument, so it does not matter which listing OpenFIGI answered with |
+| "prefer the home market's listing" | kept only to choose among listings that give different names (version 2 of the rule, below): the name belongs to the instrument, so where they agree it does not matter which listing OpenFIGI answered with |
 
 The prototype's table can later become a view over `ref`. That change is not part of this
 design.
+
+**The rule as `markets-engine` applies it** (`openfigi-isin-name` version 2;
+`market_store::names`, `market_ingest::OpenFigi`). Every ISIN the store takes in is queued
+(`ingestion.name_queue`) and asked about, many per request. Each ISIN's part of the answer is a
+`source_record` from `openfigi`, keyed `ID_ISIN:<isin>`, with that part as `content`, byte for
+byte, and its SHA-256, retrieved when the transaction that records it starts. Then, under the
+ISIN's lock (`ref.isin:<isin>`, the one the commit check takes):
+
+| OpenFIGI's answer | What is recorded | Asked again |
+|---|---|---|
+| one name, no instrument holds the ISIN | a decision (`instrument`, `{"isin": …, "source": "openfigi"}`, `linked`) that creates an instrument, the `isin` identifier on it and an `instrument_detail` with the name, all citing it | never |
+| one name, one instrument holds the ISIN and has no name | the decision attaches the name to it; its basis is the decision of the ISIN's identifier | never |
+| one name, the instrument has a name already | nothing: names are not compared | never |
+| one name, several instruments have held the ISIN | a decision held as `ambiguous`, the instruments as alternatives | after a week |
+| several names | the name of the listing on the ISIN's home market (OpenFIGI's exchange code for the ISIN's country, the prototype's table), else on London (`LN`), else of the first listing, recorded as one name would be; the decision's reason names the names passed over | never |
+| no name (a warning, or no listing) | no decision, as in the table above | after a week |
+| a failed job, or a malformed answer | nothing | after an hour |
+
+Version 1 held an answer with several names as `ambiguous`, so such an instrument stayed unnamed
+where the prototype named it; version 2 chooses as the prototype does. A name is never used to
+join records (rule 7), so choosing one listing's name decides nothing else. A source without such
+an order can still answer with several names (`NameAnswer::Conflicting`), held as `ambiguous`.
+A later decision of the rule for the same ISIN supersedes its last held one. The class of a new
+instrument is what every listing's `marketSector` and `securityType2` agree on: `Corp`, `Govt`,
+`Muni`, `Mtge` or `M-Mkt` is `debt`; `Index` is `index`; `Equity` with `Common Stock` or
+`Preference` is `share_class`; `Equity` with `Mutual Fund` is `fund_unit`; anything else, or
+listings that disagree, is `other` (an option or a future needs terms a name lookup does not
+give). Ticker, exchange code and FIGIs stay in the source record; the rule attaches them to
+nothing. A reader takes names from `ref.isin_names_as_of`.
 
 ## 10. Worked examples
 

@@ -6,6 +6,33 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `markets-engine` names instruments, so a deployment no longer needs `markets-collect` for
+  names. Every ISIN it takes in is queued (`ingestion.name_queue`) and asked of OpenFIGI's
+  mapping API, many per request at OpenFIGI's pace, with the key `names.openfigi_key_env`
+  names. Each answer is kept as a source record in the reference data, and each name is
+  recorded by the rule `openfigi-isin-name` with its decision, on the instrument holding the
+  ISIN or on a new one (docs/REFERENCE_DATA.md, section 9). Where OpenFIGI's listings give
+  different names, the rule (version 2) chooses as the collector does: the ISIN's home market,
+  then London, then the first listing. Readers take names from the new function
+  `ref.isin_names_as_of(day, known_at)`; `markets-api` on the engine's store (`api.store =
+  "engine"`) shows them, and the collector's `instruments` names where the engine has none.
+- `markets-engine migrate` (`market_store::migrate`) applies the reference-data schema
+  (`sql/reference_data.sql`) on every run, before the store's migrations, and records its
+  SHA-256; the engine refuses to start on another (`MigrationError::ReferenceSchema`). It needs
+  PostgreSQL 17 or later, `btree_gist`, and the right to create the role `ref_writer`.
+- Store migration 14: `ingestion.name_queue`, filled with the ISINs taken in before it (it reads
+  the events of series keyed by a venue's book once); `markets_ingest` becomes a member of
+  `ref_writer`; `markets_read` may read instruments, identifiers and names.
+- New option `names.openfigi_url` (default OpenFIGI's own), for `markets-collect` and
+  `markets-engine`. With `names.openfigi_key_env` set, it must be an `https://` URL (plain
+  `http://` only to this host), so the key never travels in clear text; `markets-engine` never
+  follows a redirect of its OpenFIGI requests, which would take the key to another host. `markets-engine` now reads `[names]`: with `names.openfigi_key_env` set, the
+  variable it names must be set for the engine too, as for the collector.
+- Breaking (Rust): `market_core::resolution::NameRecord` has `answer: NameAnswer` (named with a
+  class, unknown, or several names) in place of `name`; `NamingSource` has `lookup_many`;
+  `market_ingest::OpenFigi` is built with `OpenFigi::new(url, post)` and chooses among different
+  names (`NameAnswer::Named::passed_over`) rather than failing; `market_collector::Http::post_json`
+  follows no redirect.
 - `markets-api` can read the store `markets-engine` fills (`api.store = "engine"`), so a
   deployment can stop `markets-collect`: every endpoint answers from `serving_v2`, `market` and
   `ingestion` in one snapshot, naming its revision (`revision` in the body, the

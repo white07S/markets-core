@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 12 AND min(version) = 2 AND max(version) = 13 FROM ingestion.schema_version",
+        "SELECT count(*) = 13 AND min(version) = 2 AND max(version) = 14 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -92,8 +92,12 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 13",
-            "Pending(13)",
+            "DELETE FROM ingestion.schema_version WHERE version = 14",
+            "Pending(14)",
+        ),
+        (
+            "UPDATE ingestion.reference_schema SET checksum = sha256('changed')",
+            "ReferenceSchema",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -156,9 +160,16 @@ fn upgrade_from_v2(client: &mut postgres::Client) -> Result {
          VALUES ('example', 'post', sha256('post'), '{{}}', 1001, 1001, 'observed');
          INSERT INTO ref.event_series (feed_id, scheme, instrument, mic, currency)
              VALUES ('example', 'isin', 'QZ4417020139', 'ZXAA', 'EUR');
+         INSERT INTO ref.event_series (feed_id, source_venue, book_id) VALUES ('example', 'ZXAA', '001');
          INSERT INTO ingestion.batches VALUES (1, 1, 2000, 3, 0, 0);
          {};
          {};
+         -- A report of a series keyed by a book, which carries its ISIN only in the event.
+         INSERT INTO market.trade_reports
+             (chunk_time, batch_id, feed_id, series_id, file_version_id, line, raw_line, received_ns,
+              published_ns, lifecycle, flags, missing_price, scheme, instrument)
+         SELECT 'epoch', 1, 'example', series_id, 1, 9, 'report', 1001, 0, 'new', '{{}}', 'PNDG', 'isin', 'QZ6629051745'
+           FROM ref.event_series WHERE book_id = '001';
          DO $$
          DECLARE chunk regclass;
          BEGIN
@@ -175,6 +186,13 @@ fn upgrade_from_v2(client: &mut postgres::Client) -> Result {
         &SqlState::CHECK_VIOLATION,
     )?;
     migrate(&mut tx)?;
+    // Migration 14 queues the ISINs taken in before it: of a series key, and of a book's event.
+    check(
+        &mut tx,
+        "SELECT array_agg(isin ORDER BY isin) = '{QZ4417020139,QZ6629051745}'
+                AND bool_and(next_attempt IS NOT NULL)
+           FROM ingestion.name_queue",
+    )?;
     tx.batch_execute(&report(3, "NULL", "'EUR'", "'PERC'", "NULL"))?;
     tx.batch_execute(&report(4, "NULL", "'EUR'", "'PERC'", "'NOAP'"))?;
     // Still refused: both a price and a reason, and a price on a late quote row.
@@ -193,7 +211,7 @@ fn upgrade_from_v2(client: &mut postgres::Client) -> Result {
     )?;
     check(
         &mut tx,
-        "SELECT count(*) = 4 AND count(*) FILTER (WHERE price IS NULL AND price_unit = 'EUR') = 2
+        "SELECT count(*) = 5 AND count(*) FILTER (WHERE price IS NULL AND price_unit = 'EUR') = 2
            FROM market.trade_reports",
     )?;
     tx.rollback()?;

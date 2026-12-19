@@ -96,6 +96,7 @@ def test_the_full_example_sets_every_option():
         user_agent="example-collector/1.0 (+https://example.com/contact)",
         dmd_url="http://feed.example.com:8080/api/web",
         openfigi_key="example-key",
+        openfigi_url="https://openfigi.example.com/v3/mapping",
         retention_days=90,
         host="0.0.0.0",
         port=8080,
@@ -566,3 +567,26 @@ def test_api_options_are_refused_naming_the_key(tmp_path, api, message):
     with pytest.raises(SettingsError, match=message) as e:
         load(write(tmp_path, DB + f"[api]\n{api}\n"), {})
     assert "hunter2" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "refused"),
+    [
+        ("http://openfigi.example.com/v3/mapping", True),
+        ("http://10.0.0.5:8080/v3/mapping", True),
+        ("https://openfigi.example.com/v3/mapping", False),
+        ("http://127.0.0.1:8080/v3/mapping", False),
+        ("http://[::1]:8080/v3/mapping", False),
+        ("http://localhost:8080/v3/mapping", False),
+    ],
+)
+def test_an_openfigi_key_is_never_sent_in_clear_text_to_another_host(tmp_path, url, refused):
+    text = DB + f'[names]\nopenfigi_key_env = "KEY"\nopenfigi_url = "{url}"\n'
+    if refused:
+        with pytest.raises(SettingsError, match="names.openfigi_url: would send the key") as e:
+            load(write(tmp_path, text), {"KEY": "example-key"})
+        assert "example-key" not in str(e.value)
+    else:
+        assert load(write(tmp_path, text), {"KEY": "example-key"}).openfigi_key == "example-key"
+    # Without a key nothing secret is sent: any http(s) URL will do.
+    assert load(write(tmp_path, DB + f'[names]\nopenfigi_url = "{url}"\n'), {}).openfigi_url == url

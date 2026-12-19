@@ -848,20 +848,29 @@ fn migration_11_counts_the_reviews_applied() -> Result {
     Ok(())
 }
 
-/// This build's ledger records each version's upload (store migration 13), for which a store
-/// at an older schema has no table: one stands in while the fixtures are committed.
+/// This build's ledger records each version's upload (store migration 13) and queues the ISINs
+/// it takes in for naming (migration 14, with the reference schema's ISIN check), for which a
+/// store at an older schema has no table: stand-ins serve while the fixtures are committed.
 fn stand_in_upload_records(admin: &mut Client) -> Result {
     admin.batch_execute(
         "CREATE TABLE ingestion.original_uploads (file_version_id bigint, landed_on date);
-         GRANT INSERT ON ingestion.original_uploads TO markets_ingest;",
+         GRANT INSERT ON ingestion.original_uploads TO markets_ingest;
+         CREATE TABLE ingestion.name_queue (isin text PRIMARY KEY);
+         GRANT INSERT ON ingestion.name_queue TO markets_ingest;
+         CREATE FUNCTION ref.isin_is_valid(text) RETURNS boolean LANGUAGE sql IMMUTABLE RETURN true;",
     )?;
     Ok(())
 }
 
-/// Drops the stand-in before the store is migrated, as a ledger of that schema would have left
-/// the store: migration 13 then records every version as pending upload.
+/// Drops the stand-ins before the store is migrated, as a ledger of that schema would have left
+/// the store: migration 13 then records every version as pending upload, and migration 14
+/// queues the ISINs taken in.
 fn drop_upload_records(admin: &mut Client) -> Result {
-    admin.batch_execute("DROP TABLE ingestion.original_uploads")?;
+    admin.batch_execute(
+        "DROP TABLE ingestion.original_uploads;
+         DROP TABLE ingestion.name_queue;
+         DROP FUNCTION ref.isin_is_valid(text);",
+    )?;
     Ok(())
 }
 

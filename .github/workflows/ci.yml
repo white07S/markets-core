@@ -647,6 +647,26 @@ jobs:
           print(urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode())
           '
           docker compose exec -T engine python -c "$metrics" | tee /dev/stderr | grep -q 'markets_originals_pending{feed="lse-pre"} 0'
+      - name: The engine names the feed's instruments in the reference data
+        if: contains(matrix.profiles, 'engine')
+        run: |
+          # The stand-in answers OpenFIGI's mapping API (names.openfigi_url); every ISIN of the
+          # feed gets its name as the API reads names (ref.isin_names_as_of).
+          named='
+          from markets_core import db, settings
+          with db.connect(settings.load().database_url) as conn:
+              print(*conn.execute(
+                  "SELECT (SELECT count(*) FROM ingestion.name_queue),"
+                  " (SELECT count(*) FROM ref.isin_names_as_of(current_date, now()) WHERE name = \x27EXAMPLE \x27 || isin)"
+              ).fetchone())
+          '
+          for _ in $(seq 120); do
+            read -r queued named_now < <(docker compose exec -T engine python -c "$named") || true
+            echo "engine: ISINs queued $queued, named $named_now"
+            if [ "${queued:-0}" -gt 0 ] && [ "${named_now:-0}" = "${queued:-0}" ]; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::the engine did not name the feed's instruments within 120 seconds"; exit 1
       - name: The explorer and the API serve them
         run: |
           curl -fsS http://127.0.0.1:7100/ | grep -q '<div id="root">'

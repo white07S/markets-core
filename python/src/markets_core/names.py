@@ -14,9 +14,11 @@ import psycopg
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
+from markets_core.settings import DEFAULT_OPENFIGI_URL
+
 log = logging.getLogger(__name__)
 
-URL = "https://api.openfigi.com/v3/mapping"
+URL = DEFAULT_OPENFIGI_URL
 # Where several listings come back, prefer the instrument's home market (the ISIN's country),
 # then London, then the first. OpenFIGI's exchange codes, by ISIN country.
 HOME = {
@@ -43,12 +45,12 @@ def pick(isin: str, listings: list[dict]) -> dict:
     return listings[0]
 
 
-def lookup(http: httpx.Client, isins: list[str], key: str = "") -> dict[str, dict]:
+def lookup(http: httpx.Client, isins: list[str], key: str = "", url: str = URL) -> dict[str, dict]:
     """The selected listing or no-match warning for each ISIN. Job errors stay due for retry."""
     headers = {"Content-Type": "application/json"} | ({"X-OPENFIGI-APIKEY": key} if key else {})
     jobs = [{"idType": "ID_ISIN", "idValue": isin} for isin in isins]
     while True:
-        r = http.post(URL, json=jobs, headers=headers, timeout=30)
+        r = http.post(url, json=jobs, headers=headers, timeout=30)
         if r.status_code == 429:
             time.sleep(int(r.headers.get("ratelimit-reset", "10")) + 1)
             continue
@@ -135,7 +137,9 @@ def _save(conn: psycopg.Connection, answers: dict[str, dict], deadline: datetime
         return sum(status == "ok" for (status,) in cur)
 
 
-def resolve_some(conn: psycopg.Connection, http: httpx.Client, key: str = "", requests: int = 25) -> int:
+def resolve_some(
+    conn: psycopg.Connection, http: httpx.Client, key: str = "", requests: int = 25, url: str = URL
+) -> int:
     """Up to `requests` lookups, paced to OpenFIGI's limit. Returns how many ISINs were named."""
     done = 0
     for _ in range(requests):
@@ -143,7 +147,7 @@ def resolve_some(conn: psycopg.Connection, http: httpx.Client, key: str = "", re
         if not batch:
             break
         isins, deadline = batch
-        answers = lookup(http, isins, key)
+        answers = lookup(http, isins, key, url)
         done += _save(conn, answers, deadline)
         time.sleep(pause(key))
     return done

@@ -183,3 +183,50 @@ fn a_download_longer_than_the_read_time_out_passes_while_data_keeps_coming() {
         .unwrap();
     assert_eq!(body, b"abcdef");
 }
+
+/// A POST carries a credential in a header of its own, which a redirect would take to another
+/// host: it is never followed, and the answer is an error that names neither.
+#[test]
+fn a_post_is_not_redirected_and_keeps_its_key_to_its_host() {
+    let (elsewhere, reached) = serve(vec![reply("200 OK", &["Content-Length: 2"], b"[]")]);
+    let (base, heads) = serve(vec![reply(
+        "302 Found",
+        &[&format!("Location: {elsewhere}/v3/mapping"), "Content-Length: 0"],
+        b"",
+    )]);
+    let error = http(Duration::from_secs(5))
+        .post_json(
+            &format!("{base}/v3/mapping"),
+            b"[]",
+            &[("X-OPENFIGI-APIKEY", "example-key")],
+        )
+        .unwrap_err();
+    let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.starts_with("POST /v3/mapping"), "{head}");
+    assert!(
+        head.contains("example-key"),
+        "the key goes to the host asked: {head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{head}"
+    );
+    assert!(error.0.contains("HTTP status 302"), "{error:?}");
+    assert!(!error.0.contains("example-key"), "{error:?}");
+    assert!(
+        reached.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the redirect was followed"
+    );
+}
+
+#[test]
+fn a_post_returns_the_body_of_a_200() {
+    let (base, heads) = serve(vec![reply("200 OK", &["Content-Length: 4"], b"[{}]")]);
+    let body = http(Duration::from_secs(5))
+        .post_json(&format!("{base}/v3/mapping"), b"[1]", &[])
+        .unwrap();
+    assert_eq!(body, b"[{}]");
+    let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!head.to_ascii_lowercase().contains("x-openfigi-apikey"), "{head}");
+}

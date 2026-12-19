@@ -45,6 +45,7 @@ ORDER = (
     "011_projector_revision.sql",
     "012_series_without_currency.sql",
     "013_original_uploads.sql",
+    "014_names.sql",
 )
 BUCKET = "example-archive"
 SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
@@ -56,10 +57,13 @@ NOW = datetime(2026, 1, 7, 12, tzinfo=UTC)
 
 
 def store_sql() -> str:
-    """The store's schema as market_store::migrate applies it, without its version records."""
+    """The store's schema as market_store::migrate applies it, without its version records: the
+    reference-data schema first, then the migrations."""
     return (
         "CREATE SCHEMA IF NOT EXISTS ingestion;\n"
         "CREATE TABLE ingestion.schema_version (version integer PRIMARY KEY, checksum bytea NOT NULL);\n"
+        "CREATE TABLE ingestion.reference_schema (only_row boolean PRIMARY KEY, checksum bytea NOT NULL);\n"
+        + (ROOT / "sql" / "reference_data.sql").read_text()
         + "".join((MIGRATIONS / n).read_text() for n in ORDER)
     )
 

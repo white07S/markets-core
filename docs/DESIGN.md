@@ -184,7 +184,7 @@ Three levels, plus the original files:
   record ([REFERENCE_DATA.md](REFERENCE_DATA.md), `sql/reference_data.sql`), bitemporal; later
   feeds, currencies, calendars and corporate actions.
 - `ingestion`: `file_versions`, `batches`, `feed_coverage`, `processing_errors`,
-  `unresolved_identifiers`, `projection_work`.
+  `unresolved_identifiers`, `projection_work`, `name_queue` (the ISINs to name).
 - `market`: `quote_events` (hypertable on distribution time), `trade_reports` (hypertable on
   publication time, execution time kept), `late_events` (partitioned by receipt).
 - `serving`: `latest_quote`, `latest_trade`, `quote_minute`, `trade_minute`, `feed_minute`,

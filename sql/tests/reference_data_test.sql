@@ -286,6 +286,15 @@ BEGIN
     ASSERT name_then = 'Aldermoor Industries N.V.', name_then;
     -- The LEI did not change with the name.
     ASSERT (SELECT object_id FROM ref.identifier_holder('lei', 'ZZZZ00ALDRMR4H7Q2K28', '2024-01-01', now())) = 101;
+    -- The share class's name, by its ISIN, from when OpenFIGI's answer was recorded.
+    SELECT name INTO name_then FROM ref.isin_names_as_of('2024-01-01', now()) WHERE isin = 'QZ4417020139';
+    ASSERT name_then = 'ALDERMOOR HOLDINGS NV', name_then;
+    ASSERT NOT EXISTS (SELECT FROM ref.isin_names_as_of('2024-01-01', timestamptz '2023-06-01 09:00Z')
+                        WHERE isin = 'QZ4417020139'), 'a name before it was learned';
+    -- Corvid Mining's shares were named up to the day before their successor's.
+    ASSERT (SELECT name FROM ref.isin_names_as_of('2024-04-01', now()) WHERE isin = 'QZ6629051745')
+           = 'Corvid Mining plc ordinary shares';
+    ASSERT NOT EXISTS (SELECT FROM ref.isin_names_as_of('2024-04-02', now()) WHERE isin = 'QZ6629051745');
 END $$;
 
 -- 6. An as-of query shows what was believed at a past time, and why ---------------------------

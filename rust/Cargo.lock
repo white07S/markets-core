@@ -924,6 +924,7 @@ name = "market-service"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "http",
  "market-archive",
  "market-collector",
  "market-core",
@@ -936,6 +937,7 @@ dependencies = [
  "postgres",
  "quick-xml",
  "rustls",
+ "serde_json",
  "sha2",
  "signal-hook",
  "tempfile",

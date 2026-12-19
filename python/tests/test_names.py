@@ -66,3 +66,17 @@ def test_job_errors_and_missing_names_leave_only_the_affected_jobs_for_retry():
 
     with httpx.Client(transport=httpx.MockTransport(answer)) as http:
         assert names.lookup(http, ["A", "B", "C"]) == {"C": {"name": "EXAMPLE PLC"}}
+
+
+def test_lookup_asks_the_configured_url():
+    urls = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(200, json=[{"warning": "No identifier found."}])
+
+    http = httpx.Client(transport=httpx.MockTransport(answer))
+    names.lookup(http, ["ZZ0000000002"])
+    names.lookup(http, ["ZZ0000000002"], url="http://openfigi.example.com:8080/v3/mapping")
+    assert urls == [names.URL, "http://openfigi.example.com:8080/v3/mapping"]
+    assert names.URL == "https://api.openfigi.com/v3/mapping"

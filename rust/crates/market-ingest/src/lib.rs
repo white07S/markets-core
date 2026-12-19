@@ -25,7 +25,7 @@ pub use dmd::{
 pub use landing::{FileDate, Found, Kept, Landing, LandingError, Scan};
 pub use layout::{Column, HeaderError, Kind};
 pub use market_core::Event;
-pub use openfigi::{OpenFigi, OpenFigiError};
+pub use openfigi::{OPENFIGI_URL, OpenFigi, OpenFigiError, OpenFigiLimits};
 pub use parse::{Feed, FileError, ParsedFile, Rejection, RowError, lines, parse, trade_line_digest};
 pub use queue::QueueUsage;
 pub use scheduler::{

@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[3]  # the repository, when run from a ch
 DEFAULT_USER_AGENT = f"markets-core/{__version__} (+https://github.com/white07S/markets-core)"
 DEFAULT_PATH = "markets.toml"
 DEFAULT_DMD_URL = "https://dmd.lseg.com/api/web"
+DEFAULT_OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
 
 
 def _line(value: str) -> str:
@@ -62,6 +63,19 @@ def _header(value: str) -> str:
     if not re.fullmatch(r"[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?", value):
         raise ValueError("must be printable ASCII, without spaces at either end (it is an HTTP header)")
     return value
+
+
+def _private_channel(url: str) -> bool:
+    """Whether a request to `url` keeps its headers private: HTTPS, or plain HTTP to this host."""
+    parsed = httpx.URL(url)
+    if parsed.scheme == "https":
+        return True
+    if parsed.host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(parsed.host).is_loopback
+    except ValueError:
+        return False
 
 
 def _http_url(value: str) -> str:
@@ -534,6 +548,13 @@ class Names(_Section):
         "for larger and faster lookups; unset, no key",
         examples=["OPENFIGI_API_KEY"],
     )
+    openfigi_url: Annotated[str, AfterValidator(_http_url)] = Field(
+        default=DEFAULT_OPENFIGI_URL,
+        description="OpenFIGI's mapping API, which `markets-collect` and `markets-engine` ask for "
+        "instrument names; change it only for a proxy or a test service. With "
+        "`names.openfigi_key_env`, an `https://` URL (plain `http://` only to this host)",
+        examples=["https://openfigi.example.com/v3/mapping"],
+    )
 
 
 class Engine(_Section):
@@ -592,6 +613,7 @@ class Settings:
     user_agent: str
     dmd_url: str
     openfigi_key: str = field(repr=False)
+    openfigi_url: str
     retention_days: int | None
     host: str
     port: int
@@ -679,6 +701,11 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         if not ca.is_file():
             raise SettingsError(f"database.ca_file: no file at {ca}")
     openfigi_key = header_secret("names.openfigi_key_env", config.names.openfigi_key_env)
+    if openfigi_key and not _private_channel(config.names.openfigi_url):
+        raise SettingsError(
+            "names.openfigi_url: would send the key of names.openfigi_key_env in clear text; "
+            "use an https:// URL (http:// only to this host)"
+        )
     s3 = None
     if store := config.s3:
         s3 = S3Settings(
@@ -741,6 +768,7 @@ def _resolve(config: ConfigFile, base: Path, env: Mapping[str, str]) -> Settings
         user_agent=config.collector.user_agent or DEFAULT_USER_AGENT,
         dmd_url=config.collector.dmd_url,
         openfigi_key=openfigi_key,
+        openfigi_url=config.names.openfigi_url,
         retention_days=config.retention.days,
         host=config.api.host,
         port=config.api.port,
