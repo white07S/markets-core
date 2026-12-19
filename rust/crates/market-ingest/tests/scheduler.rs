@@ -841,3 +841,109 @@ fn a_file_moving_between_the_queue_and_the_retry_list_always_counts_against_the_
         assert_eq!(report.landed, 1, "{report:?}");
     }
 }
+
+#[test]
+fn while_no_digest_record_can_be_written_nothing_lands_and_nothing_escapes_the_limit() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(".sha256"), b"").unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..5);
+    let ledger = FakeLedger::new(Fault::Down);
+    let report = run(&feed, &landing, &ledger, 3);
+    assert_eq!(report.landed, 0, "{report:?}");
+    assert!(
+        landing.scan(&feed.feed.id).unwrap().found.is_empty(),
+        "no file kept without its digest record"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_unreadable_for_a_while_is_retried_in_the_same_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let ledger = FakeLedger::new(Fault::Down);
+    run(&feed, &landing, &ledger, 1);
+    let record = root
+        .path()
+        .join(".sha256/lse-pre/2026-01-05")
+        .join(file(0).0.name.as_str());
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&record).is_ok() {
+        return; // every file is readable to this user; nothing to show
+    }
+    ledger.set_fault(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    let clock = clock();
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, Limits::default());
+    let mut stages = Vec::new();
+    let report = scheduler.run(|report| {
+        stages.extend(report.failures.iter().map(|f| f.stage));
+        // Storage recovers after the first round.
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+        report.committed < 1 && report.rounds < 5
+    });
+    assert!(!stages.contains(&Stage::Corrupt), "{stages:?}");
+    assert!(stages.contains(&Stage::Land), "{stages:?}");
+    assert_eq!(report.committed, 1, "{report:?}");
+    assert_each_committed_once(&ledger, 0..1);
+}
+
+/// A feed whose files another writer puts in the landing area as each is fetched, so the
+/// scheduler's own keep finds them there.
+struct Raced<'a> {
+    feed: &'a Feed,
+    root: std::path::PathBuf,
+}
+
+impl FeedAdapter for Raced<'_> {
+    type Error = Gone;
+
+    fn discover(&self) -> Result<Vec<Listing>, Gone> {
+        (&self.feed).discover()
+    }
+
+    fn fetch(&self, listing: &Listing) -> Result<Vec<u8>, Gone> {
+        let bytes = (&self.feed).fetch(listing)?;
+        let day = self.root.join("lse-pre").join(listing.date.to_string());
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join(listing.name.as_str()), &bytes).unwrap();
+        Ok(bytes)
+    }
+
+    fn parse(&self, name: &FileName, version: FileVersionId, bytes: &[u8]) -> Result<ParsedFile, FileError> {
+        (&self.feed).parse(name, version, bytes)
+    }
+}
+
+#[test]
+fn a_file_on_disk_whose_keep_failed_counts_against_the_limit() {
+    // The keep fails (no record can be written) though the bytes are on disk: they wait like
+    // any kept file, so the round downloads no more than the limit allows.
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(".sha256"), b"").unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..3);
+    let size = file(0).1.len() as u64;
+    let ledger = FakeLedger::new(Fault::Down);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: Raced {
+            feed: &feed,
+            root: root.path().to_path_buf(),
+        },
+    }];
+    let clock = clock();
+    let limits = Limits {
+        waiting_bytes: NonZeroU64::new(size).unwrap(),
+        ..limits(1, 1, 64, 1 << 20)
+    };
+    let scheduler = Scheduler::new(&sources, &landing, &ledger, &clock, limits);
+    let report = scheduler.run(|report| report.rounds < 3);
+    assert_eq!(feed.fetches(), 1, "{report:?}");
+}

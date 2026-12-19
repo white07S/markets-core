@@ -16,11 +16,12 @@
 //! **Digest records.** An alternate version carries its digest in its name; a first version
 //! does not, and until the ledger has committed it nothing else holds that digest. So each first
 //! version kept here gets a record of its digest at `<root>/.sha256/<feed>/<date>/<name>`
-//! (hexadecimal, one line), written durably after the file's link and before [`Landing::keep`]
-//! returns, in a tree of its own so the day folders hold only files. [`Landing::read`] refuses a
+//! (hexadecimal, one line), written durably before the file's link, so no first version is ever
+//! visible without it, in a tree of its own so the day folders hold only files. [`Landing::read`] refuses a
 //! first version whose bytes do not match its record, or whose record is damaged. A first
-//! version without a record (kept by the Python collector, by an older version of this one, or
-//! by a keep cut short between the link and the record) is read as it is.
+//! version without a record (kept by a version of either collector from before records) is read
+//! as it is. A record that cannot be read for now is an I/O error, tried again; only one that
+//! holds no digest is damage.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -208,14 +209,25 @@ impl Landing {
                 sha256: digest,
             });
         }
+        // The record comes first: a first version is never visible without one. If this keep
+        // stops before its link, the record waits for a file that never came, and the next keep
+        // of the name replaces it.
+        if !exists(&path)? {
+            self.write_record(feed, date, name, digest)?;
+        }
         let (temporary, file) = temporary_file(&folder, name)?;
         let linked = write_and_link(file, &temporary, bytes, &path, &alternate, digest);
         let removed = fs::remove_file(&temporary).map_err(io_error(&temporary));
         let kept = linked?;
         removed?;
         sync_up(&folder)?;
-        if kept == path {
-            self.write_record(feed, date, name, digest)?;
+        if kept != path {
+            // Another writer linked a first version of other bytes in the meantime, after
+            // writing its own record, which the one above may have replaced: record its digest.
+            let first = sha256_of(&path)?;
+            if recorded_at(&self.record_folder(feed, date)?.join(name.as_str()), &path)? != Some(first) {
+                self.write_record(feed, date, name, first)?;
+            }
         }
         Ok(Kept {
             path: kept,
@@ -470,15 +482,23 @@ fn recorded_digest(found: &Found) -> Result<Option<Sha256>, LandingError> {
         return Ok(None);
     };
     let record = root.join(RECORDS).join(feed).join(day).join(found.name.as_str());
-    let damaged = || LandingError::Mismatch(found.path.clone());
-    match fs::symlink_metadata(&record) {
+    recorded_at(&record, &found.path)
+}
+
+/// The digest the record at `record` holds for the file at `file`; `None` without a record. A
+/// record that is not a regular file holding one digest is damage ([`LandingError::Mismatch`]
+/// for `file`); one that cannot be read now is an I/O error, to try again.
+fn recorded_at(record: &Path, file: &Path) -> Result<Option<Sha256>, LandingError> {
+    let damaged = || LandingError::Mismatch(file.to_path_buf());
+    match fs::symlink_metadata(record) {
         Ok(meta) if meta.file_type().is_file() => {}
         Ok(_) => return Err(damaged()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(&record)(error)),
+        Err(error) => return Err(io_error(record)(error)),
     }
-    let text = fs::read_to_string(&record).map_err(|_| damaged())?;
-    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let bytes = fs::read(record).map_err(io_error(record))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| damaged())?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
     Sha256::parse_hex(line).map(Some).map_err(|_| damaged())
 }
 

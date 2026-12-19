@@ -46,6 +46,10 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
         _verify(alternate, digest)
         _fsync_dir(folder)
         return alternate, digest
+    # The record comes first: a first version is never visible without one. A keep that stops
+    # before its link leaves a record the next keep of the name replaces.
+    if not path.exists(follow_symlinks=False):
+        _record(root, feed, date, name, digest)
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{name}.", suffix=".part")
     try:
         with os.fdopen(fd, "wb") as f:
@@ -59,8 +63,14 @@ def keep(root: Path, feed: str, date: str, name: str, content: bytes) -> tuple[P
     finally:
         Path(tmp).unlink(missing_ok=True)
     _fsync_dir(folder)
-    if path == folder / name:
-        _record(root, feed, date, name, digest)
+    first = folder / name
+    if path != first:
+        # Another writer linked a first version of other bytes meanwhile, after writing its own
+        # record, which the one above may have replaced: record its digest.
+        actual = _sha256(first)
+        record = _record_path(root, feed, date, name)
+        if not record.exists(follow_symlinks=False) or record.read_text().strip() != actual:
+            _record(root, feed, date, name, actual)
     return path, digest
 
 

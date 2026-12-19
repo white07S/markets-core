@@ -122,8 +122,10 @@ and restarts the engine:
 The first three are **refused before the ledger**: reported once in the round's log (stage
 `Corrupt`) and not offered again until the next start. The landing area holds the digest of
 every first version it keeps, in a record of its own (`<originals>/.sha256/<feed>/<date>/<name>`,
-written before the keep returns), and a file whose bytes no longer match it is refused; an
-alternate version's digest is in its name. The garbage is committed as **refused**, with its
+written before the file's link, so no first version is visible without one; a keep whose
+record cannot be written keeps nothing), and a file whose bytes no longer match it is refused;
+an alternate version's digest is in its name. A record that cannot be read for the moment is a
+storage error, tried again each round, not damage. The garbage is committed as **refused**, with its
 reason (`ingestion.processing_errors`) and no batch.
 
 The drill checks that the engine becomes ready (a damaged file does not hold up recovery), that
@@ -133,6 +135,6 @@ still in the landing area, byte for byte as the drill left it. Nothing in the la
 ever deleted or rewritten by the engine.
 
 Both collectors write the record (`markets_core.originals` and the engine's landing area). A
-first version kept without one (by a version of either from before records, or by a keep cut
-short between the file's link and its record) is read as it is; a damaged one is then taken as a new version of its file, which is held until a review and
+first version kept without one, by a version of either from before records, is read as it is;
+a damaged one is then taken as a new version of its file, which is held until a review and
 counts in no figure, unless no version of that file was committed before.

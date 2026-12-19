@@ -631,7 +631,7 @@ where
                         let Some((index, listing, listed)) = next else {
                             break;
                         };
-                        if self.download(index, &listing, listed, queue, report) {
+                        if self.download(index, &listing, listed, queue, report, again) {
                             lock(queued).insert((index, listing.date, listing.name.clone()));
                         }
                     }
@@ -700,6 +700,7 @@ where
         listed: UtcNanos,
         queue: &ByteQueue<Item>,
         report: &Mutex<Report>,
+        again: &Mutex<Vec<Again>>,
     ) -> bool {
         let Some(source) = self.sources.get(index) else {
             return false;
@@ -717,7 +718,30 @@ where
             .keep(&source.feed, listing.date, &listing.name, &bytes)
         {
             Ok(kept) => kept,
-            Err(error) => return fail(Stage::Land, &error),
+            Err(error) => {
+                fail(Stage::Land, &error);
+                // The bytes may be on disk all the same: another writer kept them, or this keep
+                // failed after its link. Such a file is taken on from the landing area, like
+                // any kept file: it counts against `waiting_bytes` and is offered again.
+                return match self
+                    .landing
+                    .first_version(&source.feed, listing.date, &listing.name)
+                {
+                    Ok(Some(found)) => {
+                        let bytes = kept_size(&found);
+                        self.take_on(bytes);
+                        lock(again).push(Again {
+                            source: index,
+                            found,
+                            received: None,
+                            listed: Some(listed),
+                            bytes,
+                        });
+                        true
+                    }
+                    Ok(None) | Err(_) => false,
+                };
+            }
         };
         let received = ReceivedAt::new(self.clock.now());
         {

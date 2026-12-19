@@ -141,3 +141,11 @@ def test_a_first_version_gets_a_record_of_its_digest_for_the_rust_engine(tmp_pat
     record.unlink()
     originals.keep(tmp_path, "lse-pre", "2026-01-05", "a.csv", b"abc")
     assert record.read_text() == digest + "\n"
+
+
+def test_a_digest_record_that_cannot_be_written_leaves_no_file_behind(tmp_path):
+    # The record comes before the file: no first version is ever visible without one.
+    (tmp_path / ".sha256").write_bytes(b"")
+    with pytest.raises(OSError):
+        originals.keep(tmp_path, "lse-pre", "2026-01-05", "a.csv", b"abc")
+    assert not (tmp_path / "lse-pre" / "2026-01-05" / "a.csv").exists()

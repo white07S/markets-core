@@ -301,3 +301,48 @@ fn a_first_version_without_a_digest_record_is_read_as_it_is() {
     let found = landing.first_version(&feed(), date(), &name()).unwrap().unwrap();
     assert_eq!(Landing::read(&found).unwrap().1.to_string(), ABC);
 }
+
+#[test]
+fn a_digest_record_that_cannot_be_written_leaves_no_file_behind() {
+    // Where the records go is not a folder: no record can be written. No first version may be
+    // left without one, as it would be read back as it is, whatever happened to it.
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(".sha256"), b"").unwrap();
+    let landing = Landing::new(root.path());
+    assert!(landing.keep(&feed(), date(), &name(), b"abc").is_err());
+    assert!(!landing.contains(&feed(), date(), &name()).unwrap());
+}
+
+#[test]
+fn a_record_left_by_a_keep_cut_short_before_its_link_does_no_harm() {
+    // A crash after the record, before the file's link: the record waits for a file that never
+    // came. The next keep of the name, with other bytes, replaces it.
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let records = root.path().join(".sha256/lse-pre/2026-01-05");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join(NAME), format!("{ABC}\n")).unwrap();
+    let kept = landing.keep(&feed(), date(), &name(), b"abd").unwrap();
+    assert_eq!(kept.path, root.path().join("lse-pre/2026-01-05").join(NAME));
+    let found = landing.first_version(&feed(), date(), &name()).unwrap().unwrap();
+    assert_eq!(Landing::read(&found).unwrap().1, kept.sha256);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_that_cannot_be_read_now_is_an_error_to_retry_not_damage() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let record = root.path().join(".sha256/lse-pre/2026-01-05").join(NAME);
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&record).is_ok() {
+        return; // run as a user every file is readable to; nothing to show
+    }
+    let found = landing.first_version(&feed(), date(), &name()).unwrap().unwrap();
+    let error = Landing::read(&found).unwrap_err();
+    assert!(matches!(error, LandingError::Io { .. }), "{error:?}");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(Landing::read(&found).unwrap().1.to_string(), ABC);
+}
