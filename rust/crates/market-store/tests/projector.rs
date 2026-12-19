@@ -529,7 +529,7 @@ fn a_review_applies_under_its_own_feed() -> Result {
     let version = version_in(&mut writer, &other, "trades-1", 0)?;
     let mut fields = match trade(
         version.id,
-        &report(1, None, Lifecycle::New, (300, 300), "12", "7"),
+        &report(1, None, Lifecycle::New, (400, 400), "12", "7"),
     ) {
         Event::Trade(trade) => trade.into_fields(),
         Event::Quote(_) => return Err("a trade fixture built a quote".into()),
