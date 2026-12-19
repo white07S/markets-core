@@ -319,6 +319,14 @@ Every run records its release, tail identity, knowledge rules, series, coverage,
 calendar, code revision and output digest, so the same inputs give the same result. A corrected
 release is a new input, not an edit of an old result.
 
+**Decided** (`market-py`, [README](../rust/crates/market-py/README.md)): every function takes
+the knowledge cutoff as a required argument, `"latest"` only when said; exact numbers are
+`decimal128(38, 18)` and a value that does not fit is refused, never rounded; each table's
+schema metadata names the revision it is as of. `snapshot` is the last quote of each series
+within a lookback, and `replay` reads a request a chunk of time at a time, every chunk pinned
+to the revision of the first. They read the recent store until the archive is a source of
+`market-query`.
+
 A backtest decision at time t uses only rows with `available_at` ≤ t. With a 15-minute delayed
 feed, a trade at the open can be an outcome of an open-time decision, never an input to it.
 

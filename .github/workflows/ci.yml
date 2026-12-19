@@ -2,7 +2,9 @@
 # errors, the tests (doc-tests included), and no tracked build output. The toolchain is the one
 # rust/rust-toolchain.toml names. The Python package (python/) is formatted, linted and tested,
 # its database tests against TimescaleDB in a service container, and its latency benchmark run
-# on synthetic data; the explorer (web/) is type-checked and built; the reference-data SQL and its tests run on PostgreSQL 17.
+# on synthetic data; the Python bindings (rust/crates/market-py) are built into a wheel and
+# tested the same way; the explorer (web/) is type-checked and built; the reference-data SQL and
+# its tests run on PostgreSQL 17.
 name: ci
 
 on:
@@ -87,6 +89,56 @@ jobs:
         run: uv run markets-archive --install-extensions
       - name: pytest
         run: uv run pytest -v -rs
+
+  # The Python bindings (rust/crates/market-py): formatted and linted, the wheel built with
+  # maturin and kept as an artifact, then installed and its tests run against TimescaleDB in a
+  # service container, on made-up data the crate's example `seed` commits and projects.
+  market-py:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: rust/crates/market-py
+    services:
+      db:
+        image: timescale/timescaledb:2.32.3-pg17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MARKETS_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: uv sync --locked
+        run: uv sync --locked --no-install-project
+      - name: ruff format --check
+        run: uv run --no-sync ruff format --check .
+      - name: ruff check
+        run: uv run --no-sync ruff check .
+      - name: Build the wheel
+        run: uv build --wheel --out-dir dist && ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: market-py-wheel
+          path: rust/crates/market-py/dist/*.whl
+          if-no-files-found: error
+      - name: Install the wheel
+        run: uv pip install dist/*.whl
+      - name: pytest
+        run: uv run --no-sync pytest -v -rs
 
   # The latency benchmark (docs/LATENCY.md): synthetic days taken into TimescaleDB, the API
   # started on them, and the explorer's calls replayed against it. Fails on a failed call or on a

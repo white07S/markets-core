@@ -1,0 +1,108 @@
+//! `replay`: one request read a chunk of time at a time, as a stream of record batches. The
+//! first chunk is read when the replay starts and names the revision; every later chunk pins
+//! it, so the stream is the answer of one revision however long it takes to read. Chunks are
+//! disjoint and in time order, and each is answered with the rules over the whole of every
+//! trade chain it touches, so the stream holds the same rows as one request over the range.
+
+use std::sync::{Arc, Mutex};
+
+use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_schema::{ArrowError, SchemaRef};
+use market_core::UtcNanos;
+use market_query::{Request, TimeRange, Version};
+use postgres::Client;
+
+use crate::{Answered, Ask, Failure, ask};
+
+/// A replay under way.
+pub(crate) struct Replay {
+    client: Arc<Mutex<Client>>,
+    request: Request,
+    what: Ask,
+    chunk: i64,
+    /// The start of the next chunk to read; at or after the range's end when done.
+    next: UtcNanos,
+    /// The first chunk, read when the replay started.
+    first: Option<RecordBatch>,
+    schema: SchemaRef,
+}
+
+impl Replay {
+    /// Reads the first chunk of `request`, which names the revision the rest is read as of.
+    /// When no batch is visible and none is pinned, the replay is empty.
+    pub(crate) fn start(
+        client: Arc<Mutex<Client>>,
+        request: Request,
+        what: Ask,
+        chunk: i64,
+    ) -> Result<Self, Failure> {
+        let mut replay = Self {
+            schema: Arc::new(arrow_schema::Schema::empty()),
+            client,
+            request,
+            what,
+            chunk,
+            next: UtcNanos::from_nanos(0),
+            first: None,
+        };
+        replay.next = replay.request.range.start();
+        let Answered { revision, batch } = replay.read()?;
+        replay.schema = batch.schema();
+        match revision {
+            Some(revision) => replay.request.version = Version::Pinned(revision),
+            None => replay.next = replay.request.range.end(),
+        }
+        replay.first = Some(batch);
+        Ok(replay)
+    }
+
+    /// Reads the chunk at `next`, and moves `next` past it.
+    fn read(&mut self) -> Result<Answered, Failure> {
+        let end = self.request.range.end();
+        let stop = self
+            .next
+            .nanos()
+            .checked_add(self.chunk)
+            .map_or(end, |stop| UtcNanos::from_nanos(stop.min(end.nanos())));
+        let range = TimeRange::new(self.next, stop)?;
+        let request = Request {
+            range,
+            ..self.request.clone()
+        };
+        let answered = ask(&self.client, &request, self.what)?;
+        self.next = stop;
+        Ok(answered)
+    }
+}
+
+impl Iterator for Replay {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    /// The next chunk that has rows.
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(first) = self.first.take().filter(|batch| batch.num_rows() > 0) {
+            return Some(Ok(first));
+        }
+        while self.next < self.request.range.end() {
+            match self.read() {
+                Ok(answered) if answered.batch.num_rows() == 0 => {}
+                Ok(answered) => {
+                    // The batch's schema differs from the first's only in the revision the
+                    // metadata names, which is the same: it is pinned.
+                    return Some(answered.batch.with_schema(Arc::clone(&self.schema)));
+                }
+                Err(failure) => {
+                    self.next = self.request.range.end();
+                    return Some(Err(ArrowError::ExternalError(Box::new(failure))));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl RecordBatchReader for Replay {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}

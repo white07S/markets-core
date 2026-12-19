@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "market-py"
+description = "Point-in-time research access to markets-core's store, returning Arrow tables"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=18"]
+dynamic = ["version"]
+
+[tool.maturin]
+module-name = "market_py"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+extend-select = ["I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["market_py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

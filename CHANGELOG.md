@@ -6,6 +6,18 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `market-py`, the Python bindings for research, built with PyO3 and maturin into one `abi3`
+  wheel (CPython 3.11 and later; CI keeps it as the artifact `market-py-wheel`): `events`,
+  `bars`, `latest`, `snapshot` and `replay` over a `Store` session, answered by `market-query`
+  from the recent store and returned as pyarrow tables (`replay`: a `RecordBatchReader` read a
+  chunk of time at a time, pinned to one revision). The knowledge cutoff is a required argument,
+  or `"latest"` said explicitly; exact numbers are `decimal128(38, 18)`, refused rather than
+  rounded when they do not fit; each table's metadata names the revision to pin to ask again.
+- `market-query`: `latest_trades` and `latest_quotes` (and `compute::latest_*`), the effective
+  report of each series published last and the last quote of each series among a request's.
+- `market_core::Lifecycle::code` and `PriceUnit::code` give the codes the store keeps, which
+  `market-store` now takes from them.
+
 ## [0.3.0] - 2026-12-19
 
 - `markets-archive`: publishes closed days of the event store as Parquet with a DuckLake catalog
