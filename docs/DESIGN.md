@@ -179,7 +179,29 @@ Three levels, plus the original files:
 - `market`: `quote_events` (hypertable on distribution time), `trade_reports` (hypertable on
   publication time, execution time kept), `late_events` (partitioned by receipt).
 - `serving`: `latest_quote`, `latest_trade`, `quote_minute`, `trade_minute`, `feed_minute`,
-  `feed_day`, `instrument_day`, `venue_day`, `currency_day`.
+  and the day summaries below.
+
+### Day summaries: one table per kind of row
+
+**Decided:** the day summaries are kept per kind of row, not per grouping. In place of
+`feed_day`, `instrument_day`, `venue_day` and `currency_day` there are two tables, each at its
+finest grouping:
+
+- `serving.quotes_day`: per feed, UTC day and instrument;
+- `serving.trades_day`: per feed, UTC day, instrument, venue and currency.
+
+A feed's day, an instrument's day across venues, and the figures per venue or currency are sums
+of their rows at read time: one row per instrument (and venue and currency) is far fewer than
+the events it sums, so the sum costs little, and no grouping can disagree with another kept
+apart. Quotes and trades stay
+apart because their columns differ (prices and sizes, against volume, VWAP's parts, open and
+close). `serving.feed_minute` holds the rows per feed and minute and each minute's file, which a
+day's activity and coverage read. A new grouping becomes a table only when its sum at read time
+is measured to be too slow.
+
+The day summaries are exact for a whole UTC day: open, close and the last quote break ties in
+time by file and line. A window shorter than a day reads the per-minute aggregates, which keep
+no file and line, so there a tie in time across venues has no defined winner.
 
 ### Physical choices
 
@@ -224,7 +246,7 @@ release plus newer events, and marked pending until then.
 | Read | Source |
 |---|---|
 | latest quote or trade | one row per series in `serving.latest_*`, with its age and status |
-| a day | `feed_day`, `feed_minute` and the first page of `instrument_day`, in one response |
+| a day | `feed_minute` and the first page of `quotes_day` or `trades_day`, in one response |
 | a window [start, end) | minute rows inside; raw events at partial edges; distinct counts as unions |
 | a chart | one ordered series of minute bars; longer bars rolled up from minutes |
 | raw rows | on demand only, cursor-paged by (time, source key), with file version and header |
