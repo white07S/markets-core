@@ -206,12 +206,9 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
                 &server,
                 &http_stop,
                 &health,
-                // Freshness (discovery lag, gaps) only once the committed state is recovered:
-                // before, kept files not yet committed would show as missing.
-                || match health.phase() {
-                    Phase::Starting => Err("starting".to_owned()),
-                    Phase::Running if !health.started() => Err("recovering".to_owned()),
-                    Phase::Running | Phase::Stopping | Phase::Failed => Ok(scheduler.feed_usage()),
+                || {
+                    health.scrape()?;
+                    Ok(scheduler.feed_usage())
                 },
                 move |usage| scrape(&scrape_database, &usage),
             );

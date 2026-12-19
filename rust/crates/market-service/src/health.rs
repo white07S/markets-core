@@ -108,6 +108,22 @@ impl Health {
         self.caught_up.load(Ordering::SeqCst)
     }
 
+    /// Whether `/metrics` may report: freshness (discovery lag, gaps) only once the committed
+    /// state is recovered; before, kept files not yet committed would show as missing.
+    ///
+    /// # Errors
+    /// Why not, for the 503's body.
+    pub fn scrape(&self) -> Result<(), String> {
+        match self.phase() {
+            Phase::Starting => Err("starting".to_owned()),
+            // In every later phase: a stop asked for during recovery leaves it incomplete.
+            Phase::Running | Phase::Stopping | Phase::Failed if !self.started() => {
+                Err("recovering".to_owned())
+            }
+            Phase::Running | Phase::Stopping | Phase::Failed => Ok(()),
+        }
+    }
+
     /// The liveness answer.
     #[must_use]
     pub fn live(&self) -> Answer {
@@ -213,6 +229,34 @@ mod tests {
         assert_eq!(health.ready().reason, "projecting the backlog");
         health.up_to_date(health.recovered());
         assert!(health.ready().ok);
+    }
+
+    /// Asked to stop (or failed) before recovery was complete, the engine still serves its
+    /// endpoints while it finishes its round: no freshness yet.
+    #[test]
+    fn metrics_wait_for_recovery_whatever_the_phase() {
+        let health = Health::default();
+        assert_eq!(health.scrape(), Err("starting".to_owned()));
+        health.set_phase(Phase::Running);
+        health.set_database(true);
+        assert_eq!(health.scrape(), Err("recovering".to_owned()));
+        health.set_phase(Phase::Stopping);
+        assert_eq!(health.scrape(), Err("recovering".to_owned()));
+        health.set_phase(Phase::Failed);
+        assert_eq!(health.scrape(), Err("recovering".to_owned()));
+
+        let health = Health::default();
+        health.set_phase(Phase::Running);
+        health.set_database(true);
+        health.round_done(&Report::default());
+        health.up_to_date(health.recovered());
+        assert_eq!(health.scrape(), Ok(()));
+        health.set_phase(Phase::Stopping);
+        assert_eq!(
+            health.scrape(),
+            Ok(()),
+            "recovered: the last scrapes of a stop report"
+        );
     }
 
     #[test]
