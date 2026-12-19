@@ -1422,6 +1422,20 @@ BEGIN
     SET CONSTRAINTS ALL IMMEDIATE;
 END $$;
 
+DO $$
+DECLARE d bigint := pg_temp.decide('rule');
+        s bigint := pg_temp.series('QZ4417020139', 'ZXAB', 'EUR', 'MONE', 'test-feed-basis-late');
+BEGIN
+    -- A new link to listing 401, the listing's check run early by name, then the decision's
+    -- basis: the listing's check asks for the basis of its links only when a period is written.
+    SET CONSTRAINTS ALL DEFERRED;
+    INSERT INTO ref.series_link (series_id, instrument_id, listing_id, valid, resolution_id)
+    VALUES (s, 201, 401, '[2012-06-18,)', d);
+    SET CONSTRAINTS ref.g90_check_listing_fit IMMEDIATE;
+    INSERT INTO ref.resolution_basis (resolution_id, basis_id) VALUES (d, 31), (d, 51);
+    SET CONSTRAINTS ALL IMMEDIATE;
+END $$;
+
 -- A row written and closed in one transaction is checked as it was left ------------------------------
 
 DO $$

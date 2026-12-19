@@ -468,6 +468,91 @@ def test_a_link_written_before_its_instrument_still_locks_the_convention_it_need
         b.close()
 
 
+def test_a_lock_found_late_is_taken_without_waiting(loaded):
+    """Two instruments hold ISINs whose lock ids sort low (lo) and high (hi). C holds hi's lock and
+    writes an off-venue series of lo, uncommitted. A links a series of hi and, by its id, C's
+    series of lo, and commits: its first lock phase cannot see C's series, so it locks hi and
+    waits for C. B links visible series of both ISINs and commits: it locks lo, then waits for
+    hi. When C commits, A takes hi and only then learns it needs lo, which B holds. Waiting for
+    it would deadlock with B; A is refused at once as a serialization failure instead, and B
+    commits."""
+    with connect() as setup:
+        isins = [
+            r[0]
+            for r in setup.execute(
+                "SELECT v FROM (SELECT 'QZ00000097' || n || d AS v FROM generate_series(6, 7) n,"
+                " generate_series(0, 9) d) x WHERE ref.isin_is_valid(v)"
+                " ORDER BY hashtextextended('ref.isin:' || v, 0) LIMIT 2"
+            )
+        ]
+        lo, hi = isins
+        r, _ = decide(setup, 1041, [])
+        series = {}
+        for inst, isin in ((9760, lo), (9761, hi)):
+            setup.execute(
+                "INSERT INTO ref.instrument (instrument_id, class) VALUES (%s, 'share_class')", [inst]
+            )
+            setup.execute(
+                "INSERT INTO ref.identifier (scheme, value, instrument_id, resolution_id) VALUES ('isin', %s, %s, %s)",
+                [isin, inst, r],
+            )
+            for feed in ("late-lock-a", "late-lock-b"):
+                if (feed, isin) == ("late-lock-a", lo):
+                    continue  # C writes this one
+                series[feed, isin] = setup.execute(
+                    "INSERT INTO ref.series (feed, isin, mic, currency, notation)"
+                    " VALUES (%s, %s, 'XOFF', 'EUR', 'MONE') RETURNING series_id",
+                    [feed, isin],
+                ).fetchone()[0]
+        setup.commit()
+    a, b, c = connect(), connect(), connect()
+    outcomes: dict = {}
+
+    def commit(name: str, conn: psycopg.Connection) -> None:
+        try:
+            conn.commit()  # the deferred checks run here
+            outcomes[name] = "committed"
+        except psycopg.Error as e:
+            outcomes[name] = e.sqlstate
+            conn.rollback()
+
+    def link(conn: psycopg.Connection, sid: int, inst: int) -> None:
+        d, _ = decide(conn, 1083, [r])
+        conn.execute(
+            "INSERT INTO ref.series_link (series_id, instrument_id, resolution_id) VALUES (%s, %s, %s)",
+            [sid, inst, d],
+        )
+
+    try:
+        c.execute("SELECT ref.lock_for_check('ref.isin:' || %s)", [hi])
+        late = c.execute(
+            "INSERT INTO ref.series (feed, isin, mic, currency, notation)"
+            " VALUES ('late-lock-a', %s, 'XOFF', 'EUR', 'MONE') RETURNING series_id",
+            [lo],
+        ).fetchone()[0]
+        link(a, series["late-lock-a", hi], 9761)
+        link(a, late, 9760)
+        link(b, series["late-lock-b", lo], 9760)
+        link(b, series["late-lock-b", hi], 9761)
+        writers = [
+            threading.Thread(target=commit, args=("a", a)),
+            threading.Thread(target=commit, args=("b", b)),
+        ]
+        for w in writers:
+            w.start()
+            time.sleep(1)
+            assert w.is_alive(), f"a writer did not wait: {outcomes}"
+        c.commit()
+        for w in writers:
+            w.join(timeout=30)
+            assert not w.is_alive()
+        assert outcomes == {"a": "40001", "b": "committed"}, outcomes
+    finally:
+        a.close()
+        b.close()
+        c.close()
+
+
 def test_every_function_of_the_reference_schema_is_defined_once():
     """A second definition later in the file silently replaces the first when it is applied."""
     names = re.findall(
