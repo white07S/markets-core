@@ -579,7 +579,7 @@ def test_the_benchmark_generates_days_and_replays_every_call_of_the_explorer(con
             [view],
         ).fetchone()["t"]
         assert count(conn, f"SELECT sum({n})::bigint AS n FROM {table}") == 480
-    with pytest.raises(bench.NotSynthetic, match="lse-pre already holds 2026-01-06"):
+    with pytest.raises(bench.NotSynthetic, match="lse-post already holds 2026-01-06"):
         bench.generate(conn, feeds, [date(2026, 1, 6)], instruments=1, minutes=1)
     assert bench.next_days(conn, feeds, 2) == [date(2026, 1, 7), date(2026, 1, 8)]
 
