@@ -35,6 +35,7 @@ ORDER = (
     "003_ledger_writer.sql",
     "004_projector.sql",
     "005_schema_version_read.sql",
+    "006_query.sql",
 )
 BUCKET = "example-archive"
 SECRETS = {"S3_ACCESS_KEY_ID": "example-access", "S3_SECRET_ACCESS_KEY": "example-secret"}
@@ -113,15 +114,24 @@ def store(settings) -> psycopg.Connection:
     return psycopg.connect(settings.database_url, autocommit=True)
 
 
-def add_batch(c: psycopg.Connection, batch: int, committed_ns: int, quotes=(), trades=(), late=()) -> None:
-    """One file version and its batch. A quote is (series, distributed_ns, bid, bid size); a trade
-    (series, published_ns, price, flags, digest); a late row (series, distributed_ns)."""
+def add_batch(
+    c: psycopg.Connection,
+    batch: int,
+    committed_ns: int,
+    quotes=(),
+    trades=(),
+    late=(),
+    name: str | None = None,
+) -> int:
+    """One file version and its batch, returning the version. A quote is (series, distributed_ns,
+    bid, bid size); a trade (series, published_ns, price, flags, digest); a late row (series,
+    distributed_ns). `name` is the logical file (default: one of the batch's own)."""
     received = committed_ns - 10**9
     version = c.execute(
         "INSERT INTO ingestion.file_versions (feed_id, logical_name, sha256, header, received_ns,"
         " available_ns, availability) VALUES ('example-feed', %s, sha256(%s::bytea), '{a,b}', %s, %s,"
         " 'observed') RETURNING file_version_id",
-        [f"file-{batch}.csv", str(batch).encode(), received, received],
+        [name or f"file-{batch}.csv", str(batch).encode(), received, received],
     ).fetchone()[0]
     c.execute(
         "INSERT INTO ingestion.batches (batch_id, file_version_id, committed_ns, accepted, rejected, late)"
@@ -166,6 +176,7 @@ def add_batch(c: psycopg.Connection, batch: int, committed_ns: int, quotes=(), t
             [batch, series, stream, min(times), max(times)],
         )
     c.execute("UPDATE ingestion.heads SET ingested = %s, projected = %s", [batch, batch])
+    return version
 
 
 def three_batches(settings) -> tuple[int, int]:
@@ -551,3 +562,25 @@ def test_verification_finds_rows_out_of_replay_order(tmp_path):
         )
         found[name] = lake.out_of_order(con, quotes, str(path))
     assert found == {"in order": 0, "out of order": 3}  # all but the row with 9
+
+
+def test_a_store_with_a_review_chain_is_archived_and_its_review_count_kept(settings):
+    """Store migration 6 numbers reviews in ingestion.heads.reviewed and keeps one chain per
+    logical file. The archive publishes every version's rows (which one counts is the store's
+    view, not the archive's) and moves only B."""
+    with store(settings) as c:
+        series = c.execute(
+            "INSERT INTO ref.event_series (feed_id, source_venue, book_id)"
+            " VALUES ('example-feed', 'XOFF', 'BOOK1') RETURNING series_id"
+        ).fetchone()[0]
+        first = add_batch(c, 1, JAN_5 + 3600 * 10**9, quotes=[(series, JAN_5 + 1, "1", "1")], name="f.csv")
+        second = add_batch(c, 2, JAN_5 + 7200 * 10**9, quotes=[(series, JAN_5 + 2, "2", "1")], name="f.csv")
+        c.execute(
+            "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)"
+            " VALUES ('example-feed', 'f.csv', %s, %s, 0)",
+            [first, second],
+        )
+    assert archive.run(settings, NOW) == archive.Release(1, 2)
+    with store(settings) as c:
+        assert c.execute("SELECT verified, projected, reviewed FROM ingestion.heads").fetchone() == (2, 2, 1)
+    assert [r[:2] for r in lake_rows(settings, "quote_events")] == [(1, 1), (2, 1)]
