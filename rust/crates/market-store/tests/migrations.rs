@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 3 AND min(version) = 2 AND max(version) = 4 FROM ingestion.schema_version",
+        "SELECT count(*) = 4 AND min(version) = 2 AND max(version) = 5 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -89,8 +89,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 4",
-            "Pending(4)",
+            "DELETE FROM ingestion.schema_version WHERE version = 5",
+            "Pending(5)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -100,6 +100,18 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
         savepoint.rollback()?;
     }
     verify(tx)?;
+    // Each group role can check the schema it works on: a program logs in with one of them.
+    for role in [
+        "markets_ingest",
+        "markets_read",
+        "markets_publish",
+        "markets_evict",
+    ] {
+        let mut savepoint = tx.transaction()?;
+        savepoint.batch_execute(&format!("SET LOCAL ROLE {role}"))?;
+        verify(&mut savepoint).map_err(|error| format!("{role}: {error}"))?;
+        savepoint.rollback()?;
+    }
     Ok(())
 }
 

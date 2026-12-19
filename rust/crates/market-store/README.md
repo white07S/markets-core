@@ -21,7 +21,8 @@ Never edit the files of an applied migration.
 A program that writes to the store checks it at start with
 `market_store::verify(&mut client)?`, which changes nothing: every embedded
 migration applied with its digest and nothing newer, or `Pending`,
-`UnexpectedVersion` or `ChecksumMismatch` naming the version.
+`UnexpectedVersion` or `ChecksumMismatch` naming the version. Each of the group
+roles below may read the history it checks (migration 5).
 
 | Schema | Contents |
 | --- | --- |
