@@ -1,16 +1,85 @@
 # market-query
 
-Answers a request without the caller knowing where the data lives.
+Answers a request without the caller knowing where the data lives
+([the design](../../../docs/DESIGN.md#8-the-request-model-and-routing)). Route A, the recent
+store, is in place; releases of the archive (routes B and C) are still to come.
 
-## What it will hold
+## The request
 
-- **The request**: series or universe, half-open UTC range, columns, resolution, time basis,
-  knowledge cutoff, adjustment policy, rule and calendar versions, completeness requirement.
-- **Routing** (§8): recent store only, a pinned release only, or a release plus the tail
-  B+1 … Q, with a lease that protects the release during the scan.
-- **The archive side**: DuckLake releases, verification and the release pointer (§9).
+| Part | Type | Meaning |
+| --- | --- | --- |
+| series | `SeriesSet` | One to 1 000 series ids, each once. |
+| range | `TimeRange` | A half-open UTC range `[start, end)`, on the basis's time. |
+| basis | `Basis` | `Effective`: trades that count once corrections are resolved, by execution time (publication time when there is none). `AsPublished`: every report by publication time (execution time when there is none), cancellations and amendments included, each with its status. Quotes have one time, their distribution, and no corrections: both bases give the same quotes. |
+| knowledge | `Knowledge` | `Latest`, or `Cutoff { at, estimates }`: only rows whose file was available (`available_at`) by `at`, inclusive. `Estimates::Admit` takes an availability estimated by a rule as the availability; `Estimates::Exclude` admits only observed ones, since an estimate may be early. |
+| version | `Version` | `Visible`: the visible head Q when the request is read. `Batch(n)`: batch `n`, at most Q. |
 
-## Rules
+Every answer names the batch it is as of (`Answer::revision`): pinning it with
+`Version::Batch` gives the same answer later, whatever has been committed since. One
+exception: a review recorded while the ingestion head is at batch `n` counts from `n`, so it
+changes an answer pinned at `n` once, when it is recorded.
 
-- A strict request fails on a gap or a missing file; it never fills one silently.
-- An older release is never mixed with an arbitrary newer tail.
+**Point in time.** A cutoff never returns a row that was not available by it, and corrections
+are resolved over the rows that were: a cancellation published after the cutoff does not
+withdraw a trade before it. One version of a file counts at a time, as the projector keeps it;
+under a cutoff a reviewed replacement takes over only from its own availability. The rules are
+`market_engine::knowledge`'s.
+
+## Asking
+
+With a `postgres::Client` that has the `markets_read` role:
+
+```rust
+use market_core::{SeriesId, UtcNanos};
+use market_query::{
+    Basis, Cutoff, Estimates, Knowledge, RecentStore, Request, Resolution, SeriesSet, TimeRange, Version,
+};
+
+let request = Request {
+    series: SeriesSet::new([SeriesId::new(7)?])?,
+    range: TimeRange::new(UtcNanos::from_nanos(start), UtcNanos::from_nanos(end))?,
+    basis: Basis::Effective,
+    knowledge: Knowledge::Cutoff(Cutoff { at: UtcNanos::from_nanos(decision), estimates: Estimates::Exclude }),
+    version: Version::Visible,
+};
+let mut store = RecentStore::new(&mut client);
+let bars = store.trade_bars(&request, Resolution::minutes(5)?)?;
+// Ask again as of the same batch:
+let again = Request { version: Version::Batch(bars.revision.expect("a batch is visible")), ..request };
+```
+
+| Call | Answer |
+| --- | --- |
+| `trade_bars(&request, resolution)` | Effective trade bars by series, start and key (unit, notation, venue), rolled up from minutes to `resolution` (whole minutes dividing a day). The range must be on the resolution; the basis must be `Effective`. |
+| `quote_bars(&request)` | Quote minute bars by series, minute and key. The range must be on minutes. |
+| `trades(&request)` | Trade reports in time order, each with its status, batch and availability (instant and method). |
+| `quotes(&request)` | Quotes in the ordering key, each with its batch and availability. |
+
+Each call reads in one snapshot of its own, so the rows and the batch it names agree. Trade
+bars come from the serving tables when they hold exactly the answer: as of Q, with every review
+that counts by Q applied by the projector, and a cutoff that admits every version committed in
+the series' feeds. Otherwise the events are read and the rules applied for the request. Both
+give the same bars; `Answer::read` says which was used.
+
+Refusals (`QueryError`): an invalid request (`Request`), a series that does not exist
+(`UnknownSeries`), a pinned batch after Q (`NotVisible`), a bar sum beyond 28 digits (`Bar`),
+and a failed read (`Source`, retrying may succeed). Before any batch is visible, a request for
+`Version::Visible` has an empty answer without a revision.
+
+## Extending: sources
+
+A `Source` finds rows: trade reports by series and time with every report of their chains,
+quotes, and what decides whether each file version counts. `compute` applies the rules over
+whatever a source read, so a release of the archive, or a release plus the recent tail, gives
+answers by the same rules. The recent store's snapshot (`market_store::recent::Snapshot`) is a
+source.
+
+## Not yet
+
+- A universe (every series of a feed or a venue) instead of a list of series.
+- Columns, adjustment policy, rule and calendar versions, and completeness requirements: each
+  rule has one version today, and coverage is read apart (`market_store::coverage`).
+- Paging of raw rows; a request is bounded by its series and range only.
+- Quote bars longer than a minute.
+- Routes B and C, the archive's releases and the lease that protects them.
+- An HTTP surface.

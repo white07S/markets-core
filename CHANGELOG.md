@@ -35,6 +35,16 @@ no stable API: a minor version may change any public item, and the entry says ho
 - The Rust readers of `markets.toml` name the key in every refusal and never quote a value;
   messages change from serde's (`unknown field ...`, `invalid type ...`) to the Python programs'
   form (`collector.concurency: unknown option`, `collector.concurrency: must be an integer`).
+- `market-query` answers one request model from the recent store: series, a half-open UTC
+  range, a basis (effective trades by execution time, or reports as published), a knowledge
+  cutoff and a version. A cutoff returns only rows whose file was available by it (estimated
+  availability admitted or excluded on request), with corrections resolved over those rows; an
+  answer names the batch it is as of, and pinning that batch gives the same answer later.
+  `RecentStore` gives trade bars (rolled up from minutes), quote minute bars, trade reports and
+  quotes; trade bars come from the serving tables when they hold exactly the answer. A
+  `Source` trait leaves room for the archive. The rules are in `market_engine::knowledge`, the
+  reads in `market_store::recent`. Store migration 6 indexes `market.trade_lifecycle` by series
+  and execution time.
 
 - `markets-bench`: `generate` fills a database of its own with synthetic days (N days of M
   instruments, through the collector's path; it refuses a database holding other files), and

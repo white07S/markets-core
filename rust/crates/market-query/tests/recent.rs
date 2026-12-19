@@ -1,0 +1,468 @@
+//! The recent store on TimescaleDB, read with the `markets_read` role: files committed by the
+//! ledger and applied by the projector, then asked for at knowledge cutoffs and pinned batches.
+//! A cutoff never returns a row whose file was not available by it; a pinned batch gives the
+//! same answer after later batches; the serving tables and the events give the same bars.
+//!
+//! The suite works in a database of its own (`markets_query_test`) and drops it, and the four
+//! roles the migration creates, at the end.
+#![allow(
+    clippy::unwrap_used,
+    reason = "fixtures outside #[test] functions; a failed unwrap is a failed test"
+)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "tests compute times on small inputs"
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::{Result, Scratch, at, feed, price, quote, report, trade};
+use market_core::{
+    Availability, AvailableAt, BatchId, EstimateRule, Event, FileName, FileVersion, FileVersionKey,
+    Lifecycle, ReceivedAt, SeriesId, Sha256,
+};
+use market_engine::lifecycle::TradeStatus::{Cancellation, Cancelled, Effective};
+use market_query::{
+    Answer, Basis, Cutoff, Estimates, Knowledge, QueryError, Read, RecentStore, Request, Resolution,
+    SeriesSet, TimeRange, Version, compute,
+};
+use market_store::ledger::{self, Commit, Content, File, Opened, Row};
+use market_store::{projector, recent::Snapshot};
+use postgres::Client;
+
+const DATABASE: &str = "markets_query_test";
+
+fn observed(seconds: i64) -> AvailableAt {
+    AvailableAt::observed(at(seconds))
+}
+
+/// Reserves an id for the version `salt` of the file `name`, available at `available`.
+fn version(writer: &mut Client, name: &str, salt: u8, available: AvailableAt) -> Result<FileVersion> {
+    let mut digest = [salt; 32];
+    for (index, byte) in name.bytes().enumerate() {
+        digest[index % 32] ^= byte;
+    }
+    let key = FileVersionKey {
+        feed: feed(),
+        name: FileName::parse(name)?,
+        sha256: Sha256::from_bytes(digest),
+    };
+    let Opened::Pending(id) = ledger::open(writer, &key)? else {
+        return Err(format!("{name} is committed").into());
+    };
+    Ok(FileVersion {
+        id,
+        key,
+        received: ReceivedAt::new(at(3_600)),
+        available,
+    })
+}
+
+/// Commits `events` as the content of `version` and projects every batch committed.
+fn commit(writer: &mut Client, version: &FileVersion, events: &[Event]) -> Result<BatchId> {
+    let raw: Vec<String> = (1..=events.len()).map(|line| format!("row;{line}")).collect();
+    let rows: Vec<Row<'_>> = events
+        .iter()
+        .zip(&raw)
+        .map(|(event, raw)| Row { event, raw })
+        .collect();
+    let committed = ledger::commit(
+        writer,
+        &File {
+            version,
+            header: &[],
+            content: Content::Parsed {
+                rows: &rows,
+                rejections: &BTreeMap::new(),
+            },
+        },
+    )?;
+    match committed {
+        Commit::Applied {
+            batch: Some(batch), ..
+        } => Ok(batch),
+        other @ (Commit::Applied { .. } | Commit::AlreadyCommitted(_)) => {
+            Err(format!("unexpected commit {other:?}").into())
+        }
+    }
+}
+
+fn trades_of(version: &FileVersion, reports: &[common::Report]) -> Vec<Event> {
+    reports
+        .iter()
+        .map(|report| Event::Trade(trade(version.id, report)))
+        .collect()
+}
+
+fn series_where(client: &mut Client, condition: &str) -> Result<SeriesId> {
+    let id: i64 = client
+        .query_one(
+            &format!("SELECT series_id FROM ref.event_series WHERE {condition}"),
+            &[],
+        )?
+        .try_get(0)?;
+    Ok(SeriesId::new(id)?)
+}
+
+fn cutoff(seconds: i64, estimates: Estimates) -> Knowledge {
+    Knowledge::Cutoff(Cutoff {
+        at: at(seconds),
+        estimates,
+    })
+}
+
+fn request(
+    series: SeriesId,
+    (start, end): (i64, i64),
+    basis: Basis,
+    knowledge: Knowledge,
+    version: Version,
+) -> Request {
+    Request {
+        series: SeriesSet::new([series]).unwrap(),
+        range: TimeRange::new(at(start), at(end)).unwrap(),
+        basis,
+        knowledge,
+        version,
+    }
+}
+
+fn batch(value: i64) -> BatchId {
+    BatchId::new(value).unwrap()
+}
+
+/// Effective trade minutes over the first five minutes.
+fn bars(
+    reader: &mut Client,
+    series: SeriesId,
+    knowledge: Knowledge,
+    version: Version,
+) -> Result<Answer<Vec<market_query::TradeBarRow>>> {
+    let request = request(series, (0, 300), Basis::Effective, knowledge, version);
+    Ok(RecentStore::new(reader).trade_bars(&request, Resolution::MINUTE)?)
+}
+
+/// Effective trade prices over the first five minutes, with the batch answered as of.
+fn prices(
+    reader: &mut Client,
+    series: SeriesId,
+    knowledge: Knowledge,
+    version: Version,
+) -> Result<(Option<BatchId>, Vec<String>)> {
+    let request = request(series, (0, 300), Basis::Effective, knowledge, version);
+    let answer = RecentStore::new(reader).trades(&request)?;
+    if let Knowledge::Cutoff(cutoff) = knowledge {
+        for row in &answer.data {
+            assert!(
+                row.available.at <= cutoff.at,
+                "{row:?} was not available by {cutoff:?}"
+            );
+        }
+    }
+    Ok((answer.revision, answer.data.iter().map(price).collect()))
+}
+
+/// The serving tables and the events give the same bars as of Q.
+fn served_equals_computed(reader: &mut Client, series: SeriesId) -> Result {
+    let served = bars(reader, series, Knowledge::Latest, Version::Visible)?;
+    assert_eq!(served.read, Read::Serving);
+    let request = request(
+        series,
+        (0, 300),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    );
+    let mut snapshot = Snapshot::open(reader)?;
+    let computed = compute::trade_bars(
+        &mut snapshot,
+        &request,
+        Resolution::MINUTE,
+        served.revision.unwrap(),
+    )?;
+    snapshot.close()?;
+    assert_eq!(served.data, computed);
+    Ok(())
+}
+
+#[test]
+fn cutoffs_and_pinned_batches() -> Result {
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let mut writer = scratch.session("markets_ingest")?;
+    let mut reader = scratch.session("markets_read")?;
+
+    // Batch 1, available at 100: T1 at 10 for 10, and an uncorrectable trade at 20 for 11.
+    let first = version(&mut writer, "trades-1", 0, observed(100))?;
+    let events = trades_of(
+        &first,
+        &[
+            report(1, Some("T1"), Lifecycle::New, (10, 11), "10", "100"),
+            report(2, None, Lifecycle::New, (20, 21), "11", "50"),
+        ],
+    );
+    // Nothing is visible yet: an unpinned request has an empty answer, a pinned one is refused.
+    commit(&mut writer, &first, &events)?;
+    let trades = series_where(&mut reader, "instrument = 'QZ4417020139'")?;
+    let empty = bars(&mut reader, trades, Knowledge::Latest, Version::Visible)?;
+    assert_eq!((empty.revision, empty.data.len()), (None, 0));
+    assert!(matches!(
+        bars(&mut reader, trades, Knowledge::Latest, Version::Batch(batch(1))),
+        Err(error) if matches!(
+            error.downcast_ref::<QueryError<market_store::recent::ReadError>>(),
+            Some(QueryError::NotVisible { visible: None, .. })
+        )
+    ));
+    projector::project_pending(&mut writer)?;
+    let at_one = bars(&mut reader, trades, Knowledge::Latest, Version::Visible)?;
+    assert_eq!((at_one.revision, at_one.read), (Some(batch(1)), Read::Serving));
+    assert_eq!(
+        prices(&mut reader, trades, Knowledge::Latest, Version::Visible)?,
+        (Some(batch(1)), vec!["10".to_owned(), "11".to_owned()])
+    );
+    served_equals_computed(&mut reader, trades)?;
+
+    // Batch 2, available at 200: T1 cancelled and amended to 10.5. Committed, not yet projected:
+    // the visible answer is still batch 1's, and batch 2 cannot be pinned.
+    let second = version(&mut writer, "trades-2", 0, observed(200))?;
+    let events = trades_of(
+        &second,
+        &[
+            report(1, Some("T1"), Lifecycle::Cancel, (10, 150), "10", "100"),
+            report(2, Some("T1"), Lifecycle::Amend, (10, 151), "10.5", "100"),
+        ],
+    );
+    commit(&mut writer, &second, &events)?;
+    assert_eq!(
+        bars(&mut reader, trades, Knowledge::Latest, Version::Visible)?.data,
+        at_one.data
+    );
+    let refused = bars(&mut reader, trades, Knowledge::Latest, Version::Batch(batch(2)));
+    assert!(matches!(
+        refused.as_ref().map_err(|error| error.downcast_ref::<QueryError<market_store::recent::ReadError>>()),
+        Err(Some(QueryError::NotVisible { requested, visible: Some(visible) }))
+            if *requested == batch(2) && *visible == batch(1)
+    ));
+    projector::project_pending(&mut writer)?;
+
+    // Pinned to batch 1, the answer is the same as when batch 1 was visible.
+    let pinned = bars(&mut reader, trades, Knowledge::Latest, Version::Batch(batch(1)))?;
+    assert_eq!((pinned.revision, pinned.read), (Some(batch(1)), Read::Events));
+    assert_eq!(pinned.data, at_one.data);
+    // At 150 the correction was not available: the answer as of batch 2 is batch 1's.
+    let before = bars(
+        &mut reader,
+        trades,
+        cutoff(150, Estimates::Admit),
+        Version::Visible,
+    )?;
+    assert_eq!((before.revision, before.read), (Some(batch(2)), Read::Events));
+    assert_eq!(before.data, at_one.data);
+    // From 200 it was: the served bars apply.
+    let after = bars(
+        &mut reader,
+        trades,
+        cutoff(250, Estimates::Admit),
+        Version::Visible,
+    )?;
+    assert_eq!(after.read, Read::Serving);
+    assert_ne!(after.data, at_one.data);
+    assert_eq!(
+        prices(
+            &mut reader,
+            trades,
+            cutoff(250, Estimates::Admit),
+            Version::Visible
+        )?
+        .1,
+        ["10.5", "11"]
+    );
+    served_equals_computed(&mut reader, trades)?;
+
+    // As published, each report carries its status at the cutoff.
+    let published = |reader: &mut Client, seconds| -> Result<Vec<_>> {
+        let request = request(
+            trades,
+            (0, 300),
+            Basis::AsPublished,
+            cutoff(seconds, Estimates::Admit),
+            Version::Visible,
+        );
+        Ok(RecentStore::new(reader)
+            .trades(&request)?
+            .data
+            .iter()
+            .map(|row| row.status)
+            .collect())
+    };
+    assert_eq!(published(&mut reader, 150)?, [Effective, Effective]);
+    assert_eq!(
+        published(&mut reader, 250)?,
+        [Cancelled, Effective, Cancellation, Effective]
+    );
+
+    // Batch 3, availability estimated at 120: a trade at 70 for 12.
+    let estimated = AvailableAt {
+        at: at(120),
+        method: Availability::Estimated(EstimateRule::DmdMinutePlusDelayV1),
+    };
+    let third = version(&mut writer, "trades-3", 0, estimated)?;
+    let events = trades_of(&third, &[report(1, None, Lifecycle::New, (70, 71), "12", "10")]);
+    commit(&mut writer, &third, &events)?;
+    projector::project_pending(&mut writer)?;
+    assert_eq!(
+        prices(
+            &mut reader,
+            trades,
+            cutoff(150, Estimates::Admit),
+            Version::Visible
+        )?
+        .1,
+        ["10", "11", "12"]
+    );
+    assert_eq!(
+        prices(
+            &mut reader,
+            trades,
+            cutoff(150, Estimates::Exclude),
+            Version::Visible
+        )?
+        .1,
+        ["10", "11"]
+    );
+    // However late the cutoff, excluding estimates leaves the serving tables aside.
+    let exclude = bars(
+        &mut reader,
+        trades,
+        cutoff(100_000, Estimates::Exclude),
+        Version::Visible,
+    )?;
+    assert_eq!(exclude.read, Read::Events);
+    assert_eq!(exclude.data.iter().map(|bar| bar.bar.reports).sum::<u64>(), 2);
+
+    // Batch 4: a second version of trades-1, available at 300. It is held until reviewed.
+    let replacement = version(&mut writer, "trades-1", 1, observed(300))?;
+    let events = trades_of(
+        &replacement,
+        &[report(1, None, Lifecycle::New, (40, 41), "99", "1")],
+    );
+    commit(&mut writer, &replacement, &events)?;
+    projector::project_pending(&mut writer)?;
+    assert_eq!(
+        prices(&mut reader, trades, Knowledge::Latest, Version::Visible)?,
+        (
+            Some(batch(4)),
+            vec!["10.5".to_owned(), "11".to_owned(), "12".to_owned()]
+        )
+    );
+    writer.execute(
+        "INSERT INTO ingestion.replacements (feed_id, logical_name, previous_id, replacement_id, reviewed_ns)
+         VALUES ('example', 'trades-1', $1, $2, 0)",
+        &[&first.id.get(), &replacement.id.get()],
+    )?;
+    // The review counts from batch 4, before the projector applies it: the answer is computed,
+    // with version 1 withdrawn (T1's corrections then have no original) and version 2 counted.
+    let reviewed = bars(&mut reader, trades, Knowledge::Latest, Version::Visible)?;
+    assert_eq!(reviewed.read, Read::Events);
+    assert_eq!(
+        prices(&mut reader, trades, Knowledge::Latest, Version::Visible)?.1,
+        ["99", "12"]
+    );
+    projector::project_pending(&mut writer)?;
+    let applied = bars(&mut reader, trades, Knowledge::Latest, Version::Visible)?;
+    assert_eq!(applied.read, Read::Serving);
+    assert_eq!(applied.data, reviewed.data);
+    served_equals_computed(&mut reader, trades)?;
+    // Before the replacement was available, and as of batch 3, version 1 counts.
+    assert_eq!(
+        prices(
+            &mut reader,
+            trades,
+            cutoff(250, Estimates::Admit),
+            Version::Visible
+        )?
+        .1,
+        ["10.5", "11", "12"]
+    );
+    assert_eq!(
+        prices(&mut reader, trades, Knowledge::Latest, Version::Batch(batch(3)))?.1,
+        ["10.5", "11", "12"]
+    );
+
+    // Batch 5: two quotes, available at 90.
+    let quotes = version(&mut writer, "quotes-1", 0, observed(90))?;
+    let events = [
+        Event::Quote(quote(quotes.id, 1, 5, "9.9", "10.1")),
+        Event::Quote(quote(quotes.id, 2, 50, "9.8", "10.2")),
+    ];
+    commit(&mut writer, &quotes, &events)?;
+    projector::project_pending(&mut writer)?;
+    let book = series_where(&mut reader, "book_id = '42'")?;
+    let quote_rows = |reader: &mut Client, knowledge, version| -> Result<usize> {
+        let request = request(book, (0, 60), Basis::Effective, knowledge, version);
+        Ok(RecentStore::new(reader).quotes(&request)?.data.len())
+    };
+    assert_eq!(
+        quote_rows(&mut reader, cutoff(89, Estimates::Admit), Version::Visible)?,
+        0
+    );
+    assert_eq!(
+        quote_rows(&mut reader, cutoff(90, Estimates::Exclude), Version::Visible)?,
+        2
+    );
+    assert_eq!(
+        quote_rows(&mut reader, Knowledge::Latest, Version::Batch(batch(4)))?,
+        0
+    );
+    let minute = request(
+        book,
+        (0, 60),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    );
+    let quote_bars = RecentStore::new(&mut reader).quote_bars(&minute)?;
+    assert_eq!(quote_bars.data.len(), 1);
+    assert_eq!(quote_bars.data[0].bar.updates, 2);
+
+    // Batch 6: a report published before the trade stream's seal, kept among the late events.
+    scratch.admin()?.execute(
+        "INSERT INTO ingestion.seals VALUES ('example', 'trade', $1)",
+        &[&at(0).nanos()],
+    )?;
+    let late = version(&mut writer, "trades-late", 0, observed(400))?;
+    let events = trades_of(&late, &[report(1, None, Lifecycle::New, (-30, -29), "7", "1")]);
+    commit(&mut writer, &late, &events)?;
+    projector::project_pending(&mut writer)?;
+    let before = request(
+        trades,
+        (-60, 0),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    );
+    let rows = RecentStore::new(&mut reader).trades(&before)?.data;
+    assert_eq!(rows.iter().map(price).collect::<Vec<_>>(), ["7"]);
+
+    // A series that does not exist is refused.
+    let unknown = request_for_unknown();
+    assert!(matches!(
+        RecentStore::new(&mut reader).trades(&unknown),
+        Err(QueryError::UnknownSeries(series)) if series.get() == 999_999
+    ));
+    Ok(())
+}
+
+fn request_for_unknown() -> Request {
+    request(
+        SeriesId::new(999_999).unwrap(),
+        (0, 60),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    )
+}

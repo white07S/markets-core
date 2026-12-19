@@ -278,6 +278,12 @@ scan. Corrections and lookback are resolved over the combined inputs before wind
 and the output is trimmed. A missing file or release fails a strict request; an older release is
 never silently mixed with an arbitrary newer tail.
 
+**Decided** for the knowledge cutoff: a row counts when its file version was available by the
+cutoff; an estimated availability is admitted or excluded as the request says. Corrections are
+resolved over the rows that count. A reviewed replacement takes over from its own availability:
+before it, the version it replaces is what could be used. A request's version is a batch up to
+Q, and the answer names it, so pinning it repeats the answer.
+
 ## 9. The archive: publish, verify, then evict
 
 1. **Publish** nightly: all batches B+1 … U for a fixed U ≤ Q, corrections to archived periods
