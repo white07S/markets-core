@@ -218,6 +218,7 @@ mod tests {
         let health = Health::default();
         let gate = Gate::default();
         let blocked = gate.clone();
+        let (entered, scraping) = std::sync::mpsc::channel();
         thread::scope(|scope| {
             let _cleanup = Cleanup(gate.clone(), &stop);
             scope.spawn(|| {
@@ -227,13 +228,16 @@ mod tests {
                     &health,
                     || Ok(()),
                     move |()| {
+                        let _ = entered.send(());
                         blocked.wait();
                         Ok("scraped\n".to_owned())
                     },
                 );
             });
             let first = scope.spawn(|| get(port, "/metrics", Duration::from_secs(30)));
-            thread::sleep(Duration::from_millis(300));
+            // The first scrape is running (not merely sent: on a slow machine the second could
+            // otherwise come first).
+            scraping.recv_timeout(Duration::from_secs(30)).unwrap();
             let second = get(port, "/metrics", Duration::from_secs(2)).unwrap();
             assert_eq!(second.0, 503, "{second:?}");
             for _ in 0..3 {
