@@ -173,6 +173,121 @@ impl Feed {
     }
 }
 
+/// A stand-in for an S3-compatible bucket, `example-originals`, as a store that keeps no SHA-256
+/// of its own: a PUT whose `Content-MD5` matches its body is stored, unless `If-None-Match: *`
+/// finds an object there (412); a HEAD answers the length, the MD5 as ETag, the metadata and
+/// Last-Modified. Signatures are not checked (`market-originals`' `tests/s3.rs` checks them).
+#[derive(Default)]
+pub(crate) struct ObjectStore {
+    objects: Mutex<std::collections::BTreeMap<String, Stored>>,
+}
+
+/// An object's bytes and its `x-amz-meta-sha256`.
+type Stored = (Vec<u8>, Option<String>);
+
+impl ObjectStore {
+    /// The bucket's name.
+    pub(crate) const BUCKET: &'static str = "example-originals";
+
+    /// The bytes of the object at `key`.
+    pub(crate) fn object(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(bytes, _)| bytes.clone())
+    }
+
+    /// Every key, in order.
+    pub(crate) fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Answers on `server` until `stop`.
+    pub(crate) fn serve(&self, server: &tiny_http::Server, stop: &Stop) {
+        use base64::Engine;
+        use md5::Digest;
+        while !stop.wait(Duration::ZERO) {
+            let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(100)) else {
+                continue;
+            };
+            let header = |request: &tiny_http::Request, name: &str| {
+                request
+                    .headers()
+                    .iter()
+                    .find(|header| header.field.as_str().as_str().eq_ignore_ascii_case(name))
+                    .map(|header| header.value.as_str().to_owned())
+            };
+            let path = request.url().split('?').next().unwrap_or_default().to_owned();
+            let Some(key) = path
+                .strip_prefix(&format!("/{}/", Self::BUCKET))
+                .map(str::to_owned)
+            else {
+                let _ = request.respond(tiny_http::Response::empty(404));
+                continue;
+            };
+            let method = request.method().clone();
+            let response = if method == tiny_http::Method::Put {
+                let mut body = Vec::new();
+                request.as_reader().read_to_end(&mut body).unwrap();
+                let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
+                let mut objects = self.objects.lock().unwrap();
+                if header(&request, "content-md5") != Some(md5) {
+                    tiny_http::Response::from_data(Vec::new()).with_status_code(400)
+                } else if header(&request, "if-none-match").as_deref() == Some("*")
+                    && objects.contains_key(&key)
+                {
+                    tiny_http::Response::from_data(Vec::new()).with_status_code(412)
+                } else {
+                    objects.insert(key, (body, header(&request, "x-amz-meta-sha256")));
+                    tiny_http::Response::from_data(Vec::new())
+                }
+            } else if method == tiny_http::Method::Head {
+                match self.objects.lock().unwrap().get(&key) {
+                    Some((bytes, stated)) => {
+                        let etag = md5::Md5::digest(bytes)
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>();
+                        let mut response = tiny_http::Response::from_data(bytes.clone())
+                            .with_header(
+                                tiny_http::Header::from_bytes("ETag", format!("\"{etag}\"")).unwrap(),
+                            )
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    "Last-Modified",
+                                    "Tue, 06 Jan 2026 12:00:00 GMT",
+                                )
+                                .unwrap(),
+                            );
+                        if let Some(stated) = stated {
+                            response = response.with_header(
+                                tiny_http::Header::from_bytes("x-amz-meta-sha256", stated.as_str()).unwrap(),
+                            );
+                        }
+                        response
+                    }
+                    None => tiny_http::Response::from_data(Vec::new()).with_status_code(404),
+                }
+            } else {
+                tiny_http::Response::from_data(Vec::new()).with_status_code(405)
+            };
+            let _ = request.respond(response);
+        }
+    }
+
+    /// `[s3]` for this bucket at `server`.
+    pub(crate) fn settings(server: &tiny_http::Server) -> market_service::S3Settings {
+        market_service::S3Settings {
+            endpoint: format!("http://{}", server.server_addr().to_ip().unwrap()),
+            bucket: Self::BUCKET.to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "example-access".to_owned(),
+            secret_access_key: "example-secret".to_owned(),
+        }
+    }
+}
+
 /// A database of its own on the test server. It drops, at the end, only what it created: the
 /// database, the store's roles (which it checked were absent before migrating), and the logins
 /// it created.

@@ -200,6 +200,7 @@ fn commit(client: &mut Client, version: &FileVersion, events: &[Event]) -> Resul
         client,
         &File {
             version,
+            landed_on: None,
             header: &[],
             content: Content::Parsed {
                 rows: &rows,
@@ -976,6 +977,7 @@ fn commit_parsed(writer: &mut Client, name: &str, lines: &[String]) -> Result<Fi
         writer,
         &File {
             version: &version,
+            landed_on: None,
             header: &header,
             content: Content::Parsed {
                 rows: &rows,
@@ -1074,6 +1076,7 @@ fn refused_file(writer: &mut Client, salt: u8) -> Result<FileVersion> {
         writer,
         &File {
             version: &version,
+            landed_on: None,
             header: &[],
             content: Content::Refused { reason: "unreadable" },
         },

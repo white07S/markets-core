@@ -143,7 +143,9 @@ discover ─▶ keep bytes ─▶ parse + validate ─▶ COPY + commit (batch n
    get a bounded share of the queue.
 2. **Keep the bytes.** Write to a temporary file, check the length, compute SHA-256, fsync, rename
    atomically on the same filesystem, fsync the directory. Copy to independent storage; keep the
-   local copy until the remote checksum is verified.
+   local copy until the remote checksum is verified. The engine records each version as pending
+   upload in the commit that claims it (`ingestion.original_uploads`), and `market-originals`
+   uploads and verifies it, recording the verified upload, which never changes afterwards.
 3. **Parse and validate.** Header, identity, UTC fields, counts, identifiers, units, null rules.
    An incompatible layout is quarantined with the reason. Rejections are counted per reason.
 4. **Commit.** Binary COPY into a session-local staging table, then one transaction under a writer
@@ -440,7 +442,8 @@ market-py ─▶ market-query ─▶ market-engine ─▶ market-core
                  └─▶ market-store ─┘─▶ market-core
 market-archive ─▶ market-query, market-store (implements market-query's Archive)
 market-collector ─▶ market-ingest ─▶ market-core
-market-service ─▶ market-collector, market-store, market-engine
+market-originals ─▶ market-store, market-ingest (uploads each original, verifies it in S3)
+market-service ─▶ market-collector, market-store, market-engine, market-originals
 ```
 
 - `market-service` is the composition root of the `markets-engine` program: the one crate that

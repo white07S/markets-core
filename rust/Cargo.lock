@@ -873,6 +873,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "market-originals"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "jiff",
+ "market-core",
+ "market-ingest",
+ "market-store",
+ "md-5",
+ "postgres",
+ "rusty-s3",
+ "sha2",
+ "tempfile",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "market-py"
 version = "0.1.0"
 dependencies = [
@@ -905,11 +923,13 @@ dependencies = [
 name = "market-service"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "market-archive",
  "market-collector",
  "market-core",
  "market-engine",
  "market-ingest",
+ "market-originals",
  "market-query",
  "market-store",
  "md-5",

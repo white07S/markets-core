@@ -70,7 +70,8 @@ impl<C: GenericClient> HeadReader for Reader<'_, C> {
 
 impl<C: GenericClient> Reader<'_, C> {
     /// Combine one DMD feed's committed file minutes and rejected rows for
-    /// `day` with its live scheduler sample. Receipt and event times can be
+    /// `day`, and its originals waiting for their upload, with its live
+    /// scheduler sample. Receipt and event times can be
     /// on different days from the file. Only a parsed file has a header.
     ///
     /// # Errors
@@ -103,11 +104,14 @@ impl<C: GenericClient> Reader<'_, C> {
             files.push((file.start, accepted > 0 || rejected > 0));
             rejections = rejections.checked_add(rejected).ok_or(ReadError::Rejections)?;
         }
+        let originals = crate::originals::backlog(self.0, feed)?;
         Ok(FeedMetrics {
             coverage: coverage_of(files),
             rejections,
             discovered_at: usage.discovered_at,
             queue_bytes: usage.queue_bytes,
+            pending_originals: originals.pending,
+            oldest_pending_original: originals.oldest_received,
         })
     }
 }

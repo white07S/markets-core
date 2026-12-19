@@ -300,6 +300,62 @@ impl Landing {
         Ok(path)
     }
 
+    /// The kept file that holds the version of `name` of `feed`, dated `date`, whose digest is
+    /// `digest`: its alternate `<name>.<digest>` if there is one, else the first version
+    /// `<name>`; `None` when neither is kept. [`Landing::read`] reads it and checks the digest.
+    ///
+    /// # Errors
+    /// An unsafe path or a file system failure.
+    pub fn version(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+        digest: Sha256,
+    ) -> Result<Option<Found>, LandingError> {
+        let folder = self.folder(feed, date, name, false)?;
+        let alternate = folder.join(format!("{name}.{digest}"));
+        let path = if exists(&alternate)? {
+            alternate
+        } else {
+            folder.join(name.as_str())
+        };
+        Ok(exists(&path)?.then(|| Found {
+            date,
+            name: name.clone(),
+            path,
+            expected: Some(digest),
+        }))
+    }
+
+    /// The days under which `feed` keeps a file named `name`, in date order: for a version
+    /// whose day was not recorded, to find it by [`Landing::version`]. A feed folder that is a
+    /// link or lies outside the root is refused, as [`Landing::scan`] refuses it; an entry that
+    /// is not a day folder is passed over.
+    ///
+    /// # Errors
+    /// An unsafe feed id or file name, or a failure to list the feed's folder.
+    pub fn days_with(&self, feed: &FeedId, name: &FileName) -> Result<Vec<FileDate>, LandingError> {
+        plain_component("file name", name.as_str())?;
+        let Some(base) = self.feed_folder(feed)? else {
+            return Ok(Vec::new());
+        };
+        let mut days = Vec::new();
+        for day in sorted_entries(&base)? {
+            let date = day
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|text| FileDate::parse(text).ok());
+            let folder = fs::symlink_metadata(&day).is_ok_and(|meta| meta.is_dir());
+            if let (Some(date), true) = (date, folder)
+                && exists(&day.join(name.as_str()))?
+            {
+                days.push(date);
+            }
+        }
+        Ok(days)
+    }
+
     /// When `name` of `feed`, dated `date`, was first seen listed: the recorded time, or else
     /// `now`, recorded durably first. Of two writers recording at once, the first record stays
     /// and both get its time.
@@ -358,24 +414,10 @@ impl Landing {
     /// An unsafe feed id, a feed folder that is a link or lies outside the root, or a failure to
     /// list it. An entry beneath it that is not a kept file is a stray, never an error.
     pub fn scan(&self, feed: &FeedId) -> Result<Scan, LandingError> {
-        plain_component("feed", feed.as_str())?;
-        let base = self.root.join(feed.as_str());
         let mut scan = Scan::default();
-        if !exists(&base)? {
+        let Some(base) = self.feed_folder(feed)? else {
             return Ok(scan);
-        }
-        // The feed's folder itself: a real folder under the root, or nothing of it is read (a
-        // link elsewhere would hand another tree's files in under this feed's name).
-        let real = fs::symlink_metadata(&base).map_err(io_error(&base))?.is_dir();
-        let root = self.root.canonicalize().map_err(io_error(&self.root))?;
-        let inside = base.canonicalize().map_err(io_error(&base))?.starts_with(&root);
-        if !real || !inside {
-            return Err(LandingError::Unsafe(format!(
-                "{} is not a folder under {}",
-                base.display(),
-                root.display()
-            )));
-        }
+        };
         for day in sorted_entries(&base)? {
             let date = day
                 .file_name()
@@ -393,6 +435,27 @@ impl Landing {
             }
         }
         Ok(scan)
+    }
+
+    /// The folder of `feed`, if there is one: a real folder under the root, or nothing of it is
+    /// read (a link elsewhere would hand another tree's files in under this feed's name).
+    fn feed_folder(&self, feed: &FeedId) -> Result<Option<PathBuf>, LandingError> {
+        plain_component("feed", feed.as_str())?;
+        let base = self.root.join(feed.as_str());
+        if !exists(&base)? {
+            return Ok(None);
+        }
+        let real = fs::symlink_metadata(&base).map_err(io_error(&base))?.is_dir();
+        let root = self.root.canonicalize().map_err(io_error(&self.root))?;
+        let inside = base.canonicalize().map_err(io_error(&base))?.starts_with(&root);
+        if !real || !inside {
+            return Err(LandingError::Unsafe(format!(
+                "{} is not a folder under {}",
+                base.display(),
+                root.display()
+            )));
+        }
+        Ok(Some(base))
     }
 
     fn scan_day(day: &Path, date: FileDate, scan: &mut Scan) -> Result<(), LandingError> {

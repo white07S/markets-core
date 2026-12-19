@@ -219,6 +219,7 @@ impl Fixture {
             client,
             &File {
                 version: &self.version,
+                landed_on: None,
                 header: &["a".to_owned(), "b".to_owned()],
                 content: Content::Parsed {
                     rows: &rows,
@@ -331,6 +332,7 @@ fn parser_fixtures(admin: &mut Client, writer: &mut Client) -> Result {
         };
         let file = File {
             version: &version,
+            landed_on: None,
             header: &parsed.header,
             content: Content::Parsed {
                 rows: &rows,
@@ -753,6 +755,7 @@ fn refusals(admin: &mut Client, writer: &mut Client) -> Result {
     };
     let quarantined = File {
         version: &version,
+        landed_on: None,
         header: &[],
         content: Content::Refused {
             reason: "header: no price column",

@@ -29,6 +29,10 @@ pub struct FeedMetrics {
     pub discovered_at: Option<UtcNanos>,
     /// Bytes waiting or being parsed and committed.
     pub queue_bytes: u64,
+    /// File versions whose original has no verified copy in object storage yet.
+    pub pending_originals: u64,
+    /// When this system first held the oldest of them, absent when none is pending.
+    pub oldest_pending_original: Option<UtcNanos>,
 }
 
 /// Why the scrape could not be assembled.
@@ -114,6 +118,24 @@ pub fn render<R: HeadReader>(
     gauge("markets_queue_bytes", "Bytes queued or being processed.", &|m| {
         m.queue_bytes.to_string()
     });
+    gauge(
+        "markets_originals_pending",
+        "File versions whose original has no verified copy in object storage yet.",
+        &|m| m.pending_originals.to_string(),
+    );
+    gauge(
+        "markets_originals_oldest_pending_seconds",
+        "Seconds since the oldest original without a verified copy was received; 0 when none.",
+        &|m| {
+            m.oldest_pending_original.map_or_else(
+                || "0".to_owned(),
+                |at| {
+                    let elapsed = now.max(at).nanos().abs_diff(at.nanos());
+                    Duration::from_nanos(elapsed).as_secs_f64().to_string()
+                },
+            )
+        },
+    );
     gauge(
         "markets_projection_lag_batches",
         "Global ingested minus projected batches.",

@@ -4,6 +4,7 @@ pub mod coverage;
 pub mod digests;
 pub mod ledger;
 mod numeric;
+pub mod originals;
 pub mod projector;
 pub mod recent;
 pub mod release;
@@ -34,6 +35,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (10, include_str!("../migrations/010_eviction_preconditions.sql")),
     (11, include_str!("../migrations/011_projector_revision.sql")),
     (12, include_str!("../migrations/012_series_without_currency.sql")),
+    (13, include_str!("../migrations/013_original_uploads.sql")),
 ];
 
 /// Why the store could not be brought to the supported schema.

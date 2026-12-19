@@ -74,6 +74,13 @@ impl Document {
         }
     }
 
+    /// The section `name`, if the file gives it.
+    #[must_use]
+    pub fn optional(&self, name: &'static str) -> Option<Section<'_>> {
+        let section = self.section(name);
+        section.table.map(|_| section)
+    }
+
     /// The section `name`, which the file must give.
     ///
     /// # Errors

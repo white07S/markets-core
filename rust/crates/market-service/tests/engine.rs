@@ -17,7 +17,9 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
-use common::{Feed, LOGIN, POST, PRE, Scratch, eventually, free_port, get, settings, test_server};
+use common::{
+    DAY, Feed, LOGIN, ObjectStore, POST, PRE, Scratch, eventually, free_port, get, settings, test_server,
+};
 use market_collector::Stop;
 use market_service::{Failure, run_until};
 use postgres::NoTls;
@@ -166,7 +168,10 @@ fn a_feed_is_taken_in_committed_and_projected() {
     let feed = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let feed_url = format!("http://{}/api/web", feed.server_addr().to_ip().unwrap());
     let port = free_port();
-    let settings = settings(&feed_url, originals.path(), port, scratch.config.clone());
+    let bucket = ObjectStore::default();
+    let bucket_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut settings = settings(&feed_url, originals.path(), port, scratch.config.clone());
+    settings.s3 = Some(ObjectStore::settings(&bucket_server));
 
     // Not migrated: refused at start, naming the remedy.
     let error = run_until(&settings, &Stop::default()).unwrap_err();
@@ -183,6 +188,7 @@ fn a_feed_is_taken_in_committed_and_projected() {
     let feed_stop = Stop::default();
     thread::scope(|scope| {
         scope.spawn(|| stand_in.serve(&feed, &feed_stop));
+        scope.spawn(|| bucket.serve(&bucket_server, &feed_stop));
         let engine = scope.spawn(|| run_until(&settings, &stop));
         let ready = eventually(60, "/readyz is 200", || {
             get(port, "/readyz").filter(|(status, _)| *status == 200)
@@ -213,6 +219,37 @@ fn a_feed_is_taken_in_committed_and_projected() {
         // The originals were kept where the Python collector keeps them.
         assert!(originals.path().join("lse-pre/2026-01-05").join(PRE.0).is_file());
 
+        // Each original has a verified copy in the bucket, at its path in the landing area,
+        // recorded in the store; the landing area keeps its own.
+        let uploaded = eventually(60, "both originals uploaded", || {
+            let row = client
+                .query_one(
+                    "SELECT count(*) FILTER (WHERE uploaded_ns IS NOT NULL), count(*)
+                       FROM ingestion.original_uploads",
+                    &[],
+                )
+                .ok()?;
+            let counts: (i64, i64) = (row.get(0), row.get(1));
+            (counts == (2, 2)).then_some(counts)
+        });
+        assert_eq!(uploaded, (2, 2));
+        for (feed, (name, text)) in [("lse-pre", PRE), ("lse-post", POST)] {
+            let key = format!("originals/{feed}/{DAY}/{name}");
+            assert_eq!(bucket.object(&key).as_deref(), Some(text.as_bytes()), "{key}");
+            let recorded: Option<String> = client
+                .query_one(
+                    "SELECT u.object_key FROM ingestion.original_uploads u
+                       JOIN ingestion.file_versions f USING (file_version_id)
+                      WHERE f.logical_name = $1",
+                    &[&name],
+                )
+                .unwrap()
+                .get(0);
+            assert_eq!(recorded, Some(key));
+            assert!(originals.path().join(feed).join(DAY).join(name).is_file());
+        }
+        assert_eq!(bucket.keys().len(), 2);
+
         let (status, metrics) = get(port, "/metrics").unwrap();
         assert_eq!(status, 200, "{metrics}");
         assert!(
@@ -223,6 +260,12 @@ fn a_feed_is_taken_in_committed_and_projected() {
             metrics.contains("markets_queue_bytes{feed=\"lse-post\"} 0"),
             "{metrics}"
         );
+        for line in [
+            "markets_originals_pending{feed=\"lse-pre\"} 0",
+            "markets_originals_oldest_pending_seconds{feed=\"lse-post\"} 0",
+        ] {
+            assert!(metrics.contains(line), "{line}: {metrics}");
+        }
 
         // Stopping: no longer ready, then closed; the next start finds everything committed.
         stop.stop();

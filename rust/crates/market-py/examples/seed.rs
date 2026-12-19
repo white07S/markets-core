@@ -216,6 +216,7 @@ fn commit(
         .collect();
     let file = File {
         version: &version,
+        landed_on: None,
         header: &[],
         content: Content::Parsed {
             rows: &rows,

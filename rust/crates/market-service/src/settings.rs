@@ -31,6 +31,35 @@ pub struct Settings {
     pub database_ca: Option<rustls::RootCertStore>,
     /// Where the health and metrics endpoints listen (`engine.host`, `engine.port`).
     pub listen: SocketAddr,
+    /// The bucket originals are uploaded to (`[s3]`), with its keys read from the environment;
+    /// `None` without that section: then no original is uploaded.
+    pub s3: Option<S3Settings>,
+}
+
+/// `[s3]`: the bucket, and the keys read from the variables the file names.
+#[derive(Clone)]
+pub struct S3Settings {
+    /// `s3.endpoint`: an http or https URL with a host, without credentials, query or fragment.
+    pub endpoint: String,
+    /// `s3.bucket`.
+    pub bucket: String,
+    /// `s3.region`, for signing.
+    pub region: String,
+    /// The value of the variable `s3.access_key_id_env` names.
+    pub access_key_id: String,
+    /// The value of the variable `s3.secret_access_key_env` names.
+    pub secret_access_key: String,
+}
+
+impl std::fmt::Debug for S3Settings {
+    /// Never the keys.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Settings")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Settings {
@@ -43,6 +72,7 @@ impl std::fmt::Debug for Settings {
                 &self.database_ca.as_ref().map(rustls::RootCertStore::len),
             )
             .field("listen", &self.listen)
+            .field("s3", &self.s3)
             .finish_non_exhaustive()
     }
 }
@@ -89,6 +119,7 @@ impl Settings {
             database,
             database_ca,
             listen: listen(file.section("engine"))?,
+            s3: file.optional("s3").map(|section| s3(section, &env)).transpose()?,
         })
     }
 }
@@ -129,28 +160,7 @@ fn database(
     }
     check_addresses(&config).map_err(|why| refuse("url", why))?;
     let password = match section.string("password_env")? {
-        Some(name) => {
-            let valid = name
-                .bytes()
-                .enumerate()
-                .all(|(at, b)| b == b'_' || b.is_ascii_alphabetic() || (at > 0 && b.is_ascii_digit()));
-            if name.is_empty() || !valid {
-                return Err(refuse(
-                    "password_env",
-                    "must be the name of an environment variable (letters, digits and _)",
-                ));
-            }
-            // Never quote the name: a secret pasted in its place would be shown.
-            let value = env(name)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    refuse(
-                        "password_env",
-                        "the environment variable it names is not set, or blank",
-                    )
-                })?;
-            Some(value)
-        }
+        Some(name) => Some(secret("database.password_env", name, env)?),
         None => env("PGPASSWORD").filter(|value| !value.is_empty()),
     };
     if let Some(password) = password {
@@ -160,6 +170,94 @@ fn database(
         config.application_name("markets-engine");
     }
     Ok(config)
+}
+
+/// The value of the environment variable `name`, which the option `key` gives: `name` must be
+/// a variable's name (letters, digits and _, not starting with a digit), and the variable set and
+/// not blank. A refusal never quotes the name: a secret pasted in its place would be shown.
+fn secret(key: &str, name: &str, env: &impl Fn(&str) -> Option<String>) -> Result<String, SettingsError> {
+    let valid = name
+        .bytes()
+        .enumerate()
+        .all(|(at, b)| b == b'_' || b.is_ascii_alphabetic() || (at > 0 && b.is_ascii_digit()));
+    if name.is_empty() || !valid {
+        return Err(SettingsError(format!(
+            "{key}: must be the name of an environment variable (letters, digits and _)"
+        )));
+    }
+    env(name).filter(|value| !value.trim().is_empty()).ok_or_else(|| {
+        SettingsError(format!(
+            "{key}: the environment variable it names is not set, or blank"
+        ))
+    })
+}
+
+/// `[s3]`, with the rules of the Python schema (`S3` in `settings.py`): every option given, a
+/// bucket name of 3 to 63 letters, digits, `.`, `_` and `-`, an endpoint URL without
+/// credentials, query or fragment, a region of letters, digits and `-`, and an access key id
+/// that can go in a header.
+fn s3(section: Section<'_>, env: &impl Fn(&str) -> Option<String>) -> Result<S3Settings, SettingsError> {
+    let refuse = |key: &str, why: &str| SettingsError(format!("s3.{key}: {why}"));
+    section.only(&[
+        "bucket",
+        "endpoint",
+        "region",
+        "access_key_id_env",
+        "secret_access_key_env",
+    ])?;
+    let bucket = section.required_string("bucket")?;
+    let named = (3..=63).contains(&bucket.len())
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !named {
+        return Err(refuse(
+            "bucket",
+            "must be 3 to 63 letters, digits, '.', '_' and '-'",
+        ));
+    }
+    let endpoint = section.required_string("endpoint")?;
+    if endpoint.trim().is_empty() || endpoint.chars().any(char::is_control) {
+        return Err(refuse(
+            "endpoint",
+            "must be one line, without control characters, and not empty",
+        ));
+    }
+    let region = section.required_string("region")?;
+    if region.is_empty() || !region.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(refuse("region", "must be letters, digits and '-'"));
+    }
+    let access_key_id = secret(
+        "s3.access_key_id_env",
+        section.required_string("access_key_id_env")?,
+        env,
+    )?;
+    if !access_key_id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(refuse(
+            "access_key_id_env",
+            "the key it names holds a space or another character a header cannot",
+        ));
+    }
+    let secret_access_key = secret(
+        "s3.secret_access_key_env",
+        section.required_string("secret_access_key_env")?,
+        env,
+    )?;
+    let settings = S3Settings {
+        endpoint: endpoint.to_owned(),
+        bucket: bucket.to_owned(),
+        region: region.to_owned(),
+        access_key_id,
+        secret_access_key,
+    };
+    // The client checks the endpoint as it will use it.
+    crate::uploader::bucket(&settings).map_err(|error| match error {
+        market_originals::BucketError::Endpoint(why) => refuse("endpoint", &why),
+        market_originals::BucketError::Status(_) | market_originals::BucketError::Request(_) => {
+            refuse("endpoint", "cannot be used")
+        }
+    })?;
+    Ok(settings)
 }
 
 /// The certificate authorities of `database.ca_file`, read and checked at start: a PEM file of
@@ -442,6 +540,105 @@ mod tests {
         // As many ports as hosts, or one for all, is fine.
         parse("[database]\nurl = \"host=a.example.com,b.example.com port=5432,5433 dbname=m\"\n").unwrap();
         parse("[database]\nurl = \"host=a.example.com,b.example.com port=5432 dbname=m\"\n").unwrap();
+    }
+
+    const S3: &str = "[s3]\nbucket = \"example-originals\"\nendpoint = \"https://storage.example.com\"\n\
+        region = \"us-east-1\"\naccess_key_id_env = \"EXAMPLE_KEY_ID\"\nsecret_access_key_env = \"EXAMPLE_SECRET\"\n";
+    const KEYS: [(&str, &str); 2] = [("EXAMPLE_KEY_ID", "AKEXAMPLE"), ("EXAMPLE_SECRET", "hunter2")];
+
+    #[test]
+    fn s3_is_read_with_its_keys_from_the_environment() {
+        assert!(parse(DB).unwrap().s3.is_none(), "no [s3], no uploads");
+        let settings = parse_with(&format!("{DB}{S3}"), &KEYS).unwrap();
+        let s3 = settings.s3.as_ref().unwrap();
+        assert_eq!(s3.endpoint, "https://storage.example.com");
+        assert_eq!(
+            (s3.bucket.as_str(), s3.region.as_str()),
+            ("example-originals", "us-east-1")
+        );
+        assert_eq!(
+            (s3.access_key_id.as_str(), s3.secret_access_key.as_str()),
+            ("AKEXAMPLE", "hunter2")
+        );
+        let debug = format!("{settings:?}");
+        assert!(
+            !debug.contains("hunter2") && !debug.contains("AKEXAMPLE"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn each_s3_refusal_names_its_option_and_quotes_no_value() {
+        let with = |key: &str, value: &str| {
+            S3.lines()
+                .map(|line| {
+                    if line.starts_with(&format!("{key} ")) {
+                        format!("{key} = {value}")
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (text, message) in [
+            (with("bucket", "\"ab\""), "s3.bucket: must be 3 to 63"),
+            (with("bucket", "\"a/b/c\""), "s3.bucket: must be 3 to 63"),
+            (
+                with("bucket", &format!("\"{}\"", "b".repeat(64))),
+                "s3.bucket: must be 3 to 63",
+            ),
+            (with("bucket", "1"), "s3.bucket: must be a string"),
+            (
+                with("endpoint", "\"https://user:hunter2@storage.example.com\""),
+                "s3.endpoint: use a URL without credentials",
+            ),
+            (
+                with("endpoint", "\"https://storage.example.com/?hunter2=1\""),
+                "s3.endpoint: use a URL without credentials",
+            ),
+            (with("endpoint", "\"hunter2\""), "s3.endpoint: not a URL"),
+            (
+                with("endpoint", "\"ftp://storage.example.com\""),
+                "s3.endpoint: needs an http or https scheme",
+            ),
+            (
+                with("endpoint", "\"https://storage.example.com\\n\""),
+                "s3.endpoint: must be one line",
+            ),
+            (with("region", "\"us east\""), "s3.region: must be letters"),
+            (
+                with("access_key_id_env", "\"1X\""),
+                "s3.access_key_id_env: must be the name",
+            ),
+            (
+                with("secret_access_key_env", "\"UNSET_EXAMPLE\""),
+                "s3.secret_access_key_env: the environment variable it names is not set",
+            ),
+            (S3.replace("region = \"us-east-1\"\n", ""), "s3.region: required"),
+            (
+                format!("{S3}path_style = true\n"),
+                "s3.path_style: unknown option",
+            ),
+        ] {
+            let error = parse_with(&format!("{DB}{text}\n"), &KEYS).unwrap_err();
+            assert!(error.starts_with(message), "{text}: {error}");
+            assert!(
+                !error.contains("hunter2"),
+                "{text}: a secret is never shown: {error}"
+            );
+        }
+        // An access key a header cannot carry.
+        let error = parse_with(
+            &format!("{DB}{S3}"),
+            &[("EXAMPLE_KEY_ID", "AK EXAMPLE"), ("EXAMPLE_SECRET", "hunter2")],
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("s3.access_key_id_env: the key it names holds a space"),
+            "{error}"
+        );
+        assert!(!error.contains("AK EXAMPLE"), "{error}");
     }
 
     #[test]

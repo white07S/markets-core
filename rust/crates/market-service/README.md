@@ -6,7 +6,8 @@ scoped and joined before it returns.
 
 ```text
 signals ─▶ stop ─┬─▶ collector: discover ─▶ download ─▶ keep ─▶ parse ─▶ ledger (head I) ─┐ ring
-                 └─▶ projector: project_next until Q = I, then wait for a ring ◀─────────────┘
+                 ├─▶ projector: project_next until Q = I, then wait for a ring ◀─────────────┘
+                 └─▶ uploader (with [s3]): each pending original ─▶ PUT ─▶ HEAD ─▶ verified
 http: /livez /readyz /metrics
 ```
 
@@ -23,6 +24,16 @@ http: /livez /readyz /metrics
 - **Projector:** `market_store::projector::project_next` one batch per transaction until Q
   reaches I, woken by each commit or every second. Every error is retried after a pause that
   doubles up to a minute; a batch that keeps failing holds Q there, visible as I − Q.
+- **Uploader**, when `markets.toml` has `[s3]`: a round of `market_originals::upload_pending`
+  every `collector.round_seconds`, through a session of its own. The ledger records each
+  version as pending upload, with its landing day, in the commit that claims it (a quarantined
+  one too); a round reads each pending original from the landing area, checks it against its
+  SHA-256, and puts it at `originals/<feed>/<day>/<file>` in the bucket, where the Python
+  collector puts its own, then records it once the object is verified
+  ([`market-originals`](../market-originals/README.md)). One that fails is logged and tried
+  again in the next round; three failed requests to the bucket in a row end a round. The
+  landing area's copy is never removed. Without `[s3]` nothing is uploaded, and the start logs
+  a warning; the metrics still count what has no copy.
 
 ## Running it
 
@@ -43,8 +54,8 @@ loopback address of its family when it listens on every interface), so a contain
 check follows the configuration instead of repeating the port. `compose.yaml` uses it.
 
 The configuration is `markets.toml` in the working directory, or the file `MARKETS_CONFIG`
-names: `[database]`, `[collector]`, `[originals]` and `[engine]` of the README's Configuration
-table, checked as the Python programs check them; anything refused stops it with exit status 2
+names: `[database]`, `[collector]`, `[originals]`, `[s3]` and `[engine]` of the README's
+Configuration table, checked as the Python programs check them; anything refused stops it with exit status 2
 and a message naming the key, never quoting a value (a value can be a secret pasted in the wrong
 place).
 
@@ -68,6 +79,11 @@ place).
   runs longer than 60 s (`statement_timeout`; `markets-engine migrate` has none). A URL raises
   one with its own option, as in
   `postgresql://markets@db.example.com/markets?connect_timeout=20&options=-c%20statement_timeout%3D5min`.
+- `[s3]`, if given, needs all five options, checked as the Python programs check them; the
+  keys come from the variables `s3.access_key_id_env` and `s3.secret_access_key_env` name. The
+  endpoint is used path-style (`<endpoint>/<bucket>/<key>`), each request signed (AWS
+  Signature Version 4) and given 60 s. The bucket must exist and accept conditional PUTs
+  (`If-None-Match: *`); the keys need to write and read objects.
 - Run it under a login granted `markets_ingest` and nothing else (`CREATE ROLE example_engine
   LOGIN PASSWORD '…' IN ROLE markets_ingest`); `migrate` needs the owner's rights, as
   `market_store::migrate` says. Errors are logged with their causes.
@@ -88,7 +104,8 @@ later lag shows in the metrics as I − Q, not as readiness, so a busy engine is
 service.
 
 **Stop.** On SIGTERM or SIGINT it is no longer ready; the collector finishes its round (the files
-it kept are committed) and the projector its batch; then the endpoints close and it exits 0. A
+it kept are committed), the projector its batch and the uploader its original (two requests of
+60 s at most); then the endpoints close and it exits 0. A
 harder stop loses nothing: the landing area and the ledger hold what was kept, and the next
 start takes it up. A scrape still waiting on a store that stopped answering holds the stop up
 for 2 s at most, then is left to end with the process. A worker that panics stops the others
@@ -100,7 +117,7 @@ and the engine exits 1.
 |---|---|
 | `GET /livez` | `200 live`; `503 failed` once a worker failed |
 | `GET /readyz` | `200 ready` once started (above) and while the projector's last query succeeded; otherwise `503` and `starting`, `recovering`, `projecting the backlog`, `stopping`, `failed` or `database unavailable` |
-| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections and queue bytes per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason until the start is complete (`starting`, `recovering`: freshness is reported only once the committed state is recovered), when the store cannot be read, or when another scrape is running |
+| `GET /metrics` | the Prometheus text of [`market_engine::metrics`](../market-engine/README.md#prometheus-metrics): discovery lag, gaps, missing minutes, rejections, queue bytes and originals without a verified copy (how many, and the age of the oldest) per feed, and I − Q, read under one snapshot with a 5 s statement timeout; `503` with the reason until the start is complete (`starting`, `recovering`: freshness is reported only once the committed state is recovered), when the store cannot be read, or when another scrape is running |
 
 Health is answered from memory, at once, on the endpoints' own thread; a scrape reads the store
 on a thread of its own, one at a time, and one that comes while another runs is turned away. So
@@ -113,12 +130,15 @@ them.
 
 JSON lines on standard error, one object per event with `timestamp`, `level`, `target`,
 `message` and its fields: each commit (`feed`, `file`, `batch`, `late`), each quarantined file,
-each projected batch, each collector round's totals and failures (`feed`, `file`, `stage`), and
-every retry with its error. Errors from PostgreSQL never hold the password.
+each projected batch, each collector round's totals and failures (`feed`, `file`, `stage`),
+each original not uploaded (`feed`, `file`, `file_version`, `error`) and each upload round that
+did something (`uploaded`, `failed`, `claimed_elsewhere`, `cut_short`), and every retry with
+its error. Errors from PostgreSQL never hold the password.
 
 ## Tests
 
-- Unit tests: each refusal of `Settings` names its option and quotes no value (a secret in a
+- Unit tests: `[s3]` is read with its keys from the environment, and each of its refusals
+  names its option; each refusal of `Settings` names its option and quotes no value (a secret in a
   wrong-type value included), addresses the client would refuse are refused, the password is
   not in the debug text; readiness waits for recovery and the backlog; a hanging scrape holds up
   neither health endpoint and a second scrape is turned away; the probe's address; an error is
@@ -127,7 +147,8 @@ every retry with its error. Errors from PostgreSQL never hold the password.
   deadline, and the abandoned attempt ends once the server closes; attempts beyond the bound
   fail at once; a stand-in server's `FATAL` refusals are told apart (`28P01`, `28000`, `3D000`,
   `42501` stop the start, `57P03`, `53300` are retried).
-- `tests/examples.rs`: the repository's example and smoke-test configurations load, and the
+- `tests/examples.rs`: the repository's example and smoke-test configurations load (the full
+  example's `[s3]`, and the smoke test's with `ci/smoke/s3.toml` appended), and the
   Compose smoke test's stand-in feed parses without a refused row.
 - `tests/engine.rs`: without a database, the engine is live and not ready, `/metrics` answers
   `503`, `probe_ready` asks the loopback address for an engine on every interface, a stop ends
@@ -138,7 +159,8 @@ every retry with its error. Errors from PostgreSQL never hold the password.
   then, run under a login that holds only `markets_ingest`, a stand-in feed on the loopback
   interface is taken in end to end until Q = I = 2, with
   rows in the event and serving tables, both versions' availability observed, the originals
-  kept, and the metrics read back.
+  kept and uploaded to a stand-in bucket (each at its landing path, recorded with its key,
+  none pending in the metrics), and the metrics read back.
 - `tests/tls.rs`, with `MARKETS_TEST_TLS_DATABASE_URL` (CI's `tls` job starts a server whose
   certificate a CA of its own signed, accepting TCP logins over TLS only): the engine connects
   over TLS when `database.ca_file` names the CA, with its statement deadline in force; the

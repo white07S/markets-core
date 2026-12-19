@@ -494,6 +494,7 @@ jobs:
         include:
           - database: bundled
             config: ci/smoke/bundled-db.toml
+            s3_config: ci/smoke/s3.toml
             compose_file: compose.yaml:ci/smoke/compose.yaml
             profiles: s3,engine
           - database: external
@@ -535,6 +536,7 @@ jobs:
       - name: docker compose up
         run: |
           cp "${{ matrix.config }}" markets.toml
+          if [ -n "${{ matrix.s3_config }}" ]; then cat "${{ matrix.s3_config }}" >> markets.toml; fi
           echo "UP_START=$(date +%s)" >> "$GITHUB_ENV"
           docker compose up --detach --no-build
       - name: The API answers /healthz
@@ -604,6 +606,47 @@ jobs:
             sleep 1
           done
           echo "::error::the engine did not commit and project the feed within 120 seconds"; exit 1
+      - name: The engine uploads its originals to the bucket and verifies them
+        if: contains(matrix.profiles, 's3') && contains(matrix.profiles, 'engine')
+        run: |
+          # Every file version the engine committed gets a verified object at its landing path
+          # under originals/ in the profile's own store (ci/smoke/s3.toml); the collector uploads
+          # the same originals to the same keys, so whichever comes second verifies the first's.
+          uploads='
+          from markets_core import db, settings
+          with db.connect(settings.load().database_url) as conn:
+              print(*conn.execute(
+                  "SELECT count(*) FILTER (WHERE uploaded_ns IS NOT NULL), count(*) FROM ingestion.original_uploads"
+              ).fetchone())
+          '
+          for _ in $(seq 120); do
+            read -r uploaded versions < <(docker compose exec -T engine python -c "$uploads") || true
+            echo "engine originals: $uploaded of $versions uploaded"
+            if [ "${versions:-0}" -ge 2 ] && [ "${uploaded:-0}" = "${versions:-0}" ]; then break; fi
+            sleep 1
+          done
+          [ "${versions:-0}" -ge 2 ] && [ "${uploaded:-0}" = "${versions:-0}" ] \
+            || { echo "::error::the engine did not upload its originals within 120 seconds"; docker compose logs engine | grep -i upload || true; exit 1; }
+          keys='
+          from markets_core import db, settings
+          with db.connect(settings.load().database_url) as conn:
+              for (key,) in conn.execute("SELECT object_key FROM ingestion.original_uploads ORDER BY 1"):
+                  print(key)
+          '
+          docker compose exec -T engine python -c "$keys" | while read -r key; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 \
+              --user "$S3_ACCESS_KEY_ID:$S3_SECRET_ACCESS_KEY" --head "http://127.0.0.1:7070/markets/$key")
+            echo "$key: HTTP $code"; test "$code" = 200
+            # The landing area keeps its copy.
+            docker compose exec -T engine test -f "/srv/markets/$key" < /dev/null
+          done
+          metrics='
+          import os, tomllib, urllib.request
+          with open(os.environ["MARKETS_CONFIG"], "rb") as f:
+              port = tomllib.load(f).get("engine", {}).get("port", 8100)
+          print(urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=10).read().decode())
+          '
+          docker compose exec -T engine python -c "$metrics" | tee /dev/stderr | grep -q 'markets_originals_pending{feed="lse-pre"} 0'
       - name: The explorer and the API serve them
         run: |
           curl -fsS http://127.0.0.1:7100/ | grep -q '<div id="root">'

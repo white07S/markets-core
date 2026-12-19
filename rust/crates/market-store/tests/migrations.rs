@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 11 AND min(version) = 2 AND max(version) = 12 FROM ingestion.schema_version",
+        "SELECT count(*) = 12 AND min(version) = 2 AND max(version) = 13 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -42,6 +42,7 @@ fn timescaledb_migrations() -> Result {
     privileges(&mut tx)?;
     history(&mut tx)?;
     series_without_currency(&mut tx)?;
+    original_uploads(&mut tx)?;
     tx.rollback()?;
 
     let mut tx = client.transaction()?;
@@ -91,8 +92,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 12",
-            "Pending(12)",
+            "DELETE FROM ingestion.schema_version WHERE version = 13",
+            "Pending(13)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -273,6 +274,12 @@ fn upgrade_from_v7(client: &mut postgres::Client) -> Result {
     migrate(&mut tx)?;
     let after: i64 = tx.query_one(foreign_keys, &[])?.try_get(0)?;
     assert_eq!(after, 0);
+    // Migration 13: a version committed before it waits for its upload, its day not known.
+    check(
+        &mut tx,
+        "SELECT count(*) = 1 AND bool_and(landed_on IS NULL AND put_ns IS NULL AND uploaded_ns IS NULL)
+           FROM ingestion.original_uploads JOIN ingestion.file_versions USING (file_version_id)",
+    )?;
     // The key, transaction ids, (series, at) and (series, bar time): the two redundant are gone.
     check(
         &mut tx,
@@ -294,6 +301,113 @@ fn upgrade_from_v7(client: &mut postgres::Client) -> Result {
         )?;
     }
     tx.rollback()?;
+    Ok(())
+}
+
+/// Migration 13: each step of an original's upload is recorded once, by the ingestion role
+/// only, and never changes afterwards.
+fn original_uploads(tx: &mut Transaction<'_>) -> Result {
+    use market_core::{FeedId, FileVersionId};
+    use market_ingest::FileDate;
+    use market_store::originals;
+
+    let denied = &SqlState::INSUFFICIENT_PRIVILEGE;
+    let feed = FeedId::parse("example")?;
+    let day = FileDate::parse("2026-01-05")?;
+    // `ingest` wrote file version 1 by hand, without the row the ledger writes with it.
+    tx.batch_execute(
+        "INSERT INTO ingestion.file_versions
+            (feed_id, logical_name, sha256, header, received_ns, available_ns, availability)
+         VALUES ('example', 'second', sha256('second'), '{}', 1002, 1002, 'observed');",
+    )?;
+    let second: i64 = tx
+        .query_one(
+            "SELECT file_version_id FROM ingestion.file_versions WHERE logical_name = 'second'",
+            &[],
+        )?
+        .try_get(0)?;
+    for role in ["markets_read", "markets_publish", "markets_evict"] {
+        tx.batch_execute(&format!("SET LOCAL ROLE {role}"))?;
+        check(tx, "SELECT count(*) = 0 FROM ingestion.original_uploads")?;
+        refused(
+            tx,
+            "INSERT INTO ingestion.original_uploads (file_version_id) VALUES (1)",
+            denied,
+        )?;
+        tx.batch_execute("RESET ROLE")?;
+    }
+    tx.batch_execute("SET LOCAL ROLE markets_ingest")?;
+    tx.execute(
+        "INSERT INTO ingestion.original_uploads (file_version_id, landed_on) VALUES (1, '2026-01-05'), ($1, NULL)",
+        &[&second],
+    )?;
+    let backlog = originals::backlog(tx, &feed)?;
+    assert_eq!(backlog.pending, 2);
+    assert_eq!(backlog.oldest_received.map(|at| at.nanos()), Some(1001));
+    let pending = originals::pending(tx, None, 100)?;
+    assert_eq!(pending.len(), 2);
+    let [first, other] = pending.as_slice() else {
+        return Err(format!("two pending, not {pending:?}").into());
+    };
+    assert_eq!((first.id.get(), first.name.as_str()), (1, "minute"));
+    assert_eq!(first.landed_on, Some(day));
+    assert_eq!((first.put, other.landed_on), (None, None));
+    assert_eq!(originals::pending(tx, Some(first.id), 100)?, vec![other.clone()]);
+    assert_eq!(originals::pending(tx, None, 1)?, vec![first.clone()]);
+
+    // Uploaded only after its first PUT was claimed, and with its day.
+    refused(
+        tx,
+        "UPDATE ingestion.original_uploads SET uploaded_ns = 5, object_key = 'k' WHERE file_version_id = 1",
+        &SqlState::CHECK_VIOLATION,
+    )?;
+    let at = |nanos| market_core::UtcNanos::from_nanos(nanos);
+    assert_eq!(originals::claim_put(tx, first.id, at(10))?, Some(at(10)));
+    assert_eq!(originals::claim_put(tx, first.id, at(11))?, None, "claimed once");
+    refused(
+        tx,
+        "UPDATE ingestion.original_uploads SET put_ns = 12 WHERE file_version_id = 1",
+        &SqlState::CHECK_VIOLATION,
+    )?;
+    refused(
+        tx,
+        "UPDATE ingestion.original_uploads SET uploaded_ns = 5 WHERE file_version_id = 1",
+        &SqlState::CHECK_VIOLATION,
+    )?;
+    assert!(originals::record_uploaded(
+        tx,
+        first.id,
+        "originals/example/2026-01-05/minute",
+        at(20)
+    )?);
+    assert!(!originals::record_uploaded(tx, first.id, "elsewhere", at(21))?);
+    check(
+        tx,
+        "SELECT put_ns = 10 AND uploaded_ns = 20 AND object_key = 'originals/example/2026-01-05/minute'
+           FROM ingestion.original_uploads WHERE file_version_id = 1",
+    )?;
+    // A verified upload is final: no step of it changes, and it is not deleted.
+    for change in [
+        "UPDATE ingestion.original_uploads SET uploaded_ns = NULL, object_key = NULL WHERE file_version_id = 1",
+        "UPDATE ingestion.original_uploads SET object_key = 'other' WHERE file_version_id = 1",
+        "UPDATE ingestion.original_uploads SET landed_on = '2026-01-06' WHERE file_version_id = 1",
+    ] {
+        refused_saying(tx, change, &SqlState::CHECK_VIOLATION, "does not change")?;
+    }
+    refused(tx, "DELETE FROM ingestion.original_uploads", denied)?;
+
+    // A version committed before migration 13 gets its day once, then keeps it.
+    let other_id = FileVersionId::new(second)?;
+    originals::record_landing(tx, other_id, day)?;
+    originals::record_landing(tx, other_id, FileDate::parse("2026-01-06")?)?;
+    let pending = originals::pending(tx, None, 100)?;
+    assert_eq!(pending.first().and_then(|one| one.landed_on), Some(day));
+    let backlog = originals::backlog(tx, &feed)?;
+    assert_eq!(
+        (backlog.pending, backlog.oldest_received.map(|at| at.nanos())),
+        (1, Some(1002))
+    );
+    tx.batch_execute("RESET ROLE")?;
     Ok(())
 }
 

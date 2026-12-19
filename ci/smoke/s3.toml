@@ -1,0 +1,10 @@
+# Appended to the smoke test's configuration where the profile s3 runs (.github/workflows/ci.yml,
+# job compose): the stack's own S3 store, to which markets-engine and markets-collect upload
+# originals. The keys are the store's root identity, from the job's environment.
+
+[s3]
+bucket = "markets"
+endpoint = "http://s3:7070"
+region = "us-east-1"
+access_key_id_env = "S3_ACCESS_KEY_ID"
+secret_access_key_env = "S3_SECRET_ACCESS_KEY"

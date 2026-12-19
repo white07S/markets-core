@@ -145,6 +145,7 @@ impl Ledger for StoreLedger<'_> {
                 let reason = error.to_string();
                 let file = File {
                     version: &file_version,
+                    landed_on: Some(version.date),
                     header: &[],
                     content: Content::Refused { reason: &reason },
                 };
@@ -167,6 +168,7 @@ impl Ledger for StoreLedger<'_> {
                 let rejections = parsed.rejection_counts();
                 let file = File {
                     version: &file_version,
+                    landed_on: Some(version.date),
                     header: &parsed.header,
                     content: Content::Parsed {
                         rows: &rows,

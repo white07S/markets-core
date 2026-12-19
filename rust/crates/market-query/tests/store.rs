@@ -82,6 +82,7 @@ fn commit(writer: &mut Client, version: &FileVersion, events: &[Event]) -> Resul
         writer,
         &File {
             version,
+            landed_on: None,
             header: &[],
             content: Content::Parsed {
                 rows: &rows,
@@ -538,6 +539,7 @@ fn a_refused_replacement_counts_from_its_availability() -> Result {
         &mut writer,
         &File {
             version: &refused,
+            landed_on: None,
             header: &[],
             content: Content::Refused { reason: "layout" },
         },

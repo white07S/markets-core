@@ -18,6 +18,7 @@ mod http;
 mod ledger;
 mod projector;
 mod settings;
+mod uploader;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,7 +28,7 @@ use std::thread;
 use std::time::Duration;
 
 use market_collector::{Collector, Stop, SystemClock};
-use market_ingest::{Clock, FileDate, Report};
+use market_ingest::{Clock, FileDate, Landing, Report};
 use market_store::MigrationError;
 use market_store::coverage::Reader;
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -36,7 +37,7 @@ use signal_hook::iterator::Signals;
 pub use database::{ConnectError, Database};
 pub use health::{Answer, Health, Phase};
 pub use ledger::{Committed, StoreLedger};
-pub use settings::{DEFAULT_PORT, Settings};
+pub use settings::{DEFAULT_PORT, S3Settings, Settings};
 
 /// The longest pause between two attempts to reach the database at start.
 const MAX_START_BACKOFF: Duration = Duration::from_secs(30);
@@ -58,6 +59,8 @@ pub enum Failure {
     /// configured (a password the server asks for and the configuration does not give, say), or
     /// by the server (a wrong password, an unknown role or database, no right to connect).
     Connection(String),
+    /// The bucket of `[s3]` could not be set up.
+    Bucket(market_originals::BucketError),
     /// A worker panicked; the others were stopped.
     Worker(&'static str),
 }
@@ -71,6 +74,7 @@ impl fmt::Display for Failure {
             Self::Feed(error) => write!(f, "collector.feeds: {error}"),
             Self::Schema(error) => write!(f, "{error}; run `markets-engine migrate` with this build"),
             Self::Connection(error) => write!(f, "database.url, database.password_env: {error}"),
+            Self::Bucket(error) => write!(f, "s3: {error}"),
             Self::Worker(name) => write!(f, "the {name} failed"),
         }
     }
@@ -205,6 +209,13 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
     let server = tiny_http::Server::http(settings.listen)
         .map_err(|error| Failure::Listen(format!("cannot listen on {}: {error}", settings.listen)))?;
     let collector = Collector::new(&settings.collector).map_err(Failure::Feed)?;
+    let bucket = settings
+        .s3
+        .as_ref()
+        .map(uploader::bucket)
+        .transpose()
+        .map_err(Failure::Bucket)?;
+    let landing = Landing::new(settings.collector.originals_dir.clone());
     let committed = Committed::default();
     let store_ledger = StoreLedger::new(&database, &committed);
     let scheduler = collector.scheduler(&store_ledger);
@@ -238,27 +249,48 @@ pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
             Ok(true) => {
                 health.set_phase(Phase::Running);
                 tracing::info!("running");
-                let workers = [
-                    scope.spawn(|| {
-                        let _guard = StopOnExit::new("collector", &health, stop, &committed);
-                        let report = collector.run(&scheduler, stop, |report| {
-                            log_round(report);
-                            health.round_done(report);
-                        });
-                        tracing::info!(
-                            committed = report.committed,
-                            landed = report.landed,
-                            "collector stopped"
-                        );
-                    }),
-                    scope.spawn(|| {
-                        let _guard = StopOnExit::new("projector", &health, stop, &committed);
-                        projector::run(&database, &health, &committed, stop);
-                        tracing::info!("projector stopped");
-                    }),
+                let mut workers = vec![
+                    (
+                        "collector",
+                        scope.spawn(|| {
+                            let _guard = StopOnExit::new("collector", &health, stop, &committed);
+                            let report = collector.run(&scheduler, stop, |report| {
+                                log_round(report);
+                                health.round_done(report);
+                            });
+                            tracing::info!(
+                                committed = report.committed,
+                                landed = report.landed,
+                                "collector stopped"
+                            );
+                        }),
+                    ),
+                    (
+                        "projector",
+                        scope.spawn(|| {
+                            let _guard = StopOnExit::new("projector", &health, stop, &committed);
+                            projector::run(&database, &health, &committed, stop);
+                            tracing::info!("projector stopped");
+                        }),
+                    ),
                 ];
+                if let Some(bucket) = bucket {
+                    let (database, landing, health, committed) = (&database, &landing, &health, &committed);
+                    workers.push((
+                        "uploader",
+                        scope.spawn(move || {
+                            let _guard = StopOnExit::new("uploader", health, stop, committed);
+                            uploader::run(database, landing, bucket, settings.collector.round, stop);
+                            tracing::info!("uploader stopped");
+                        }),
+                    ));
+                } else {
+                    tracing::warn!(
+                        "no [s3] section: originals stay in the landing area only, without a second copy"
+                    );
+                }
                 let mut result = Ok(());
-                for (name, worker) in ["collector", "projector"].into_iter().zip(workers) {
+                for (name, worker) in workers {
                     if worker.join().is_err() {
                         result = Err(Failure::Worker(name));
                     }

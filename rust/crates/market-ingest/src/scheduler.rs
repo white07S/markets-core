@@ -94,6 +94,8 @@ pub struct Version<'a> {
     pub id: FileVersionId,
     /// What identifies it.
     pub key: &'a FileVersionKey,
+    /// The landing area's day folder its bytes are kept in.
+    pub date: FileDate,
     /// When this system first held its bytes.
     pub received: ReceivedAt,
     /// When the first catalogue response that listed the file was read, if one was seen before
@@ -897,6 +899,7 @@ where
         let version = Version {
             id,
             key: &item.key,
+            date: item.date,
             received: item.received,
             listed: item.listed,
             bytes: &item.bytes,

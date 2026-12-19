@@ -28,6 +28,7 @@ interface. Check the terms of any data source you connect; this project ships no
 | [`market-store`](rust/crates/market-store/README.md) | PostgreSQL with TimescaleDB: schema, bulk COPY, the batch ledger, the serving tables. |
 | [`market-engine`](rust/crates/market-engine/README.md) | Quote state, trade lifecycles and corrections, incremental bars and summaries, replay. |
 | [`market-query`](rust/crates/market-query/README.md) | One request model (series, range, basis, knowledge cutoff, version) routed across the recent store and the archive. |
+| [`market-originals`](rust/crates/market-originals/README.md) | A second copy of every original: uploads each file version's bytes from the landing area to S3-compatible storage and verifies them there. |
 | [`market-archive`](rust/crates/market-archive/README.md) | Reads the archive's verified releases (Parquet on S3) for `market-query`, through the manifest the store records. |
 | [`market-py`](rust/crates/market-py/README.md) | Python bindings: `latest`, `bars`, `events`, `snapshot`, `replay`, returning Arrow. |
 
@@ -272,6 +273,16 @@ replaces an existing object. Transient errors trigger retries with backoff. Unve
 stay pending across rounds and restarts, even after they leave the catalogue. Uploads cover all
 recorded feeds. Keep the bucket and local directory paired with the database as upload receipts
 refer to that destination.
+
+`markets-engine` does the same for the originals it keeps, with the same keys, conditional PUT
+and verification, when `markets.toml` has the `[s3]` section: each file version it commits is
+recorded as pending in `ingestion.original_uploads` (store migration 13) in the same
+transaction, and a worker of its own uploads the pending ones every collector round, records
+each verified upload with its key, and never removes the landing area's copy. Both programs can
+share a landing area and a bucket: a version both kept is one object, and whichever uploads it
+second verifies the first's. Its metrics `markets_originals_pending` and
+`markets_originals_oldest_pending_seconds` show what has no verified copy yet
+([`market-service`](rust/crates/market-service/README.md)).
 
 Run `uv run originals-check 2026-01-05` from `python/` to compare a day's local files,
 database records and S3 objects. This read-only check exits nonzero for missing or extra
@@ -664,12 +675,14 @@ A database on the Docker host itself is `host.docker.internal`, with
 **The S3 store** runs with `docker compose --profile s3 up --detach` (or `COMPOSE_PROFILES=s3`
 in `.env`) and `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` set; `s3-bucket` creates
 `S3_BUCKET` and leaves an existing one alone. A bucket elsewhere needs nothing from this file:
-leave the profile off.
+leave the profile off. Either way, the programs upload originals there once `markets.toml` has
+an `[s3]` section (for the profile's store, `endpoint = "http://s3:7070"` and the bucket
+`S3_BUCKET` names); Compose passes `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` to them.
 
 **The Rust engine** runs with `docker compose --profile engine up --detach` (or
 `COMPOSE_PROFILES=engine` in `.env`). `markets-engine` collects the configured feeds into its own
 schemas (`ingestion`, `market`, `serving_v2`), commits each file once and projects it into the
-serving tables, beside the Python collector and sharing its landing area; the explorer does not
+serving tables, uploads each original to the `[s3]` bucket when there is one, beside the Python collector and sharing its landing area; the explorer does not
 read those tables yet. `engine-migrate` brings them forward first (`markets-engine migrate`), and
 the engine refuses to start on a schema that is not its own. Its health (`/livez`, `/readyz`)
 and Prometheus metrics (`/metrics`) are on `engine.port` (default 8100) inside the Compose

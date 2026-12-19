@@ -1,0 +1,30 @@
+[package]
+name = "market-originals"
+description = "Uploads each file version's original from the landing area to S3-compatible object storage and verifies the remote checksum."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The checksum headers of a PUT and of a HEAD's answer.
+base64 = "0.23"
+# Last-Modified, an HTTP date (RFC 9110, a form of RFC 2822).
+jiff = { version = "1", default-features = false, features = ["std"] }
+market-core.workspace = true
+market-ingest.workspace = true
+market-store.workspace = true
+md-5 = "0.11"
+postgres.workspace = true
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

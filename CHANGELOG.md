@@ -14,6 +14,20 @@ no stable API: a minor version may change any public item, and the entry says ho
   `api.password_env` give the API a login of its own (`markets_read` for the engine's store).
   `markets-migrate` grants `markets_read` what the API reads of the collector's tables. The
   explorer asks for a series where an answer gives one.
+- `markets-engine` uploads every file version's original to the `[s3]` bucket and verifies it
+  there, as `markets-collect` does for its own: same keys (`originals/<feed>/<day>/<file>`),
+  same conditional PUT and same verification rule (the store's SHA-256, or else the MD5 ETag
+  with `x-amz-meta-sha256`). Without `[s3]` it uploads nothing and logs a warning at start.
+  New crate `market-originals`. The landing area's copy is never removed.
+- Store migration 13: `ingestion.original_uploads`, one row per file version, written by the
+  ledger in the commit that claims it, with the landing day, the claim of the first PUT, and
+  the verified upload with its object key; a recorded step never changes. Versions committed
+  before it are pending, and the engine finds their day in the landing area.
+- New metrics `markets_originals_pending` and `markets_originals_oldest_pending_seconds` per
+  feed.
+- Breaking (Rust): `market_store::ledger::File` has the field `landed_on`,
+  `market_ingest::Version` the field `date`, and `market_engine::metrics::FeedMetrics` the
+  fields `pending_originals` and `oldest_pending_original`.
 - market-ingest keeps a trade report priced in percent of nominal (`PERC`) without a price
   currency on the instrument-keyed feeds (Turquoise Europe post-trade, the TRADEcho reports),
   as the Python parser does, instead of refusing it (`series key: currency blank`). Its price

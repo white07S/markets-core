@@ -27,7 +27,7 @@ roles below may read the history it checks (migration 5).
 | Schema | Contents |
 | --- | --- |
 | `ref.event_series` | Numeric series by feed and venue/book or scheme/identifier/MIC/currency; the currency is NULL for a key priced in percent of nominal that reports none (migration 12), one such series per feed, identifier and MIC. The prototype's `ref.series` includes notation and cannot represent both keys. Its links stay separate. |
-| `ingestion` | File identity, receipt and availability, reviewed replacements, batches, heads, affected ranges, seals, coverage, errors and work queues. |
+| `ingestion` | File identity, receipt and availability, reviewed replacements, batches, heads, affected ranges, seals, coverage, errors, work queues, and the upload of each version's original (migration 13). |
 | `market` | Quotes by distribution, trade reports by publication (execution if missing), late rows by receipt, every report's lifecycle status (`trade_lifecycle`), trade revisions and the sparse execution-day map. |
 | `serving_v2` | Latest state, minute bars, counts per series and minute, and summaries, independent of the prototype's `serving` tables. |
 
@@ -53,9 +53,30 @@ cluster-wide role names and refuses pre-existing roles with those names.
 | Role | Access beyond reading the store |
 | --- | --- |
 | `markets_read` | None |
-| `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads |
+| `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads, record the uploads of originals |
 | `markets_publish` | Advance the verified head |
 | `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through, overlap_days)`, and restore one through `market.restore_day(day)` (migrations 9 and 10) |
+
+## Uploads of originals
+
+Migration 13 adds `ingestion.original_uploads`, one row per file version: the landing area's
+day folder of its original (`landed_on`), when its first PUT was claimed (`put_ns`), and when
+its upload was verified, with the object's key (`uploaded_ns`, `object_key`). `ledger::commit`
+writes the row in the transaction that claims the version, with the day the caller gives
+(`File::landed_on`), so no version is without one; the migration writes one, without a day,
+for every version committed before it. `market_store::originals` owns the table:
+
+- `pending(client, after, limit)`: a page of versions not uploaded yet, in id order;
+- `record_landing`: the day found for a version that has none;
+- `claim_put`: the first PUT's claim, once (`None` when another uploader claimed it);
+- `record_uploaded`: the verified upload and its key, once;
+- `backlog(client, feed)`: how many of a feed's versions are pending, and the oldest's
+  received time (the engine's metrics).
+
+A verified upload needs its claim and its day (a check), and the table's trigger refuses to
+change any step once recorded: a landing area's copy may be removed only once its upload is
+verified, so nothing may unverify it. Only `markets_ingest` writes the table, and nobody
+deletes from it; every role reads it. `market-originals` does the uploading.
 
 ## Evict a day
 

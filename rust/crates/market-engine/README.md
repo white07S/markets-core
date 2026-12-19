@@ -106,6 +106,8 @@ a date label.
 | `markets_missing_minutes` | Total minutes in those runs. |
 | `markets_rejections` | Rejected rows across committed minute file versions for the day. |
 | `markets_queue_bytes` | Bytes queued or being parsed and committed, excluding downloads waiting for admission. |
+| `markets_originals_pending` | File versions of the feed whose original has no verified copy in object storage yet (all of them while no bucket is configured). |
+| `markets_originals_oldest_pending_seconds` | Seconds since the oldest of them was received; 0 when none is pending, and when the clock moved backwards. |
 | `markets_projection_lag_batches` | I − Q. The ledger has one pair of heads, so this value is the same for every feed. Use `max` across feeds. |
 
 `metrics::HeadReader` supplies both heads in one read. A missing head means

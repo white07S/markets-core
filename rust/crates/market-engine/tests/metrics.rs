@@ -35,6 +35,8 @@ fn a_scrape_reads_the_heads_once_and_groups_each_gauge_by_feed() {
                 rejections: 7,
                 discovered_at: Some(UtcNanos::from_nanos(500_000_000)),
                 queue_bytes: 4096,
+                pending_originals: 3,
+                oldest_pending_original: Some(UtcNanos::from_nanos(1_500_000_000)),
             },
         ),
         (FeedId::parse("beta-2").unwrap(), FeedMetrics::default()),
@@ -47,6 +49,8 @@ fn a_scrape_reads_the_heads_once_and_groups_each_gauge_by_feed() {
         ("markets_missing_minutes", "2", "0"),
         ("markets_rejections", "7", "0"),
         ("markets_queue_bytes", "4096", "0"),
+        ("markets_originals_pending", "3", "0"),
+        ("markets_originals_oldest_pending_seconds", "1.5", "0"),
         ("markets_projection_lag_batches", "5", "5"),
     ] {
         assert!(lines.next().unwrap().starts_with(&format!("# HELP {name} ")));

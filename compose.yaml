@@ -8,7 +8,8 @@
 #   MARKETS_IMAGE              the image to run; default: built here from the Dockerfile
 #   MARKETS_PORT               the explorer's port on the host; default 7100
 #   OPENFIGI_API_KEY           only if markets.toml sets names.openfigi_key_env to it
-#   S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET, S3_PORT   the profile `s3`
+#   S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET, S3_PORT   the profile `s3`; the keys also
+#                              reach the programs, for an [s3] section in markets.toml
 
 x-markets: &markets
   image: ${MARKETS_IMAGE:-markets-core:local}
@@ -17,6 +18,9 @@ x-markets: &markets
   environment:
     PGPASSWORD: ${MARKETS_DATABASE_PASSWORD:?set it in .env; see the README's Quick start}
     OPENFIGI_API_KEY: ${OPENFIGI_API_KEY:-}
+    # Read only where markets.toml has an [s3] section naming them.
+    S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+    S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
   volumes:
     - ./markets.toml:/srv/markets/markets.toml:ro
     - originals:/srv/markets/originals
@@ -107,8 +111,9 @@ services:
         condition: service_completed_successfully
 
   # An S3-compatible store, the Versity S3 Gateway keeping objects as plain files in its volume;
-  # only with `--profile s3`. Nothing in markets-core writes to it yet; it is there for the
-  # archive. Its S3 API is published on the host's loopback.
+  # only with `--profile s3`. The engine and the collector upload originals to it, and
+  # `markets-archive` its releases, once markets.toml has an [s3] section naming it
+  # (`endpoint = "http://s3:7070"`). Its S3 API is published on the host's loopback.
   s3:
     profiles: [s3]
     image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158

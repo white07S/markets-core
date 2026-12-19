@@ -415,3 +415,69 @@ fn a_damaged_listing_record_is_an_error_and_left_in_place() {
         assert_eq!(fs::read_to_string(folder.join(NAME)).unwrap(), damaged);
     }
 }
+
+/// For an upload: the kept file of a version by its digest (the alternate if there is one),
+/// read and checked; and the days a name is kept under, for a version whose day is unknown.
+#[test]
+fn a_version_is_found_by_its_digest_and_a_name_by_its_days() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let first = landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    let changed = landing.keep(&feed(), date(), &name(), b"abd").unwrap();
+    let digest = Sha256::parse_hex(ABC).unwrap();
+
+    let found = landing
+        .version(&feed(), date(), &name(), digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!((found.path.clone(), found.expected), (first.path, Some(digest)));
+    assert_eq!(Landing::read(&found).unwrap().0, b"abc");
+    let found = landing
+        .version(&feed(), date(), &name(), changed.sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.path, changed.path);
+    assert_eq!(Landing::read(&found).unwrap().0, b"abd");
+    // A digest never kept points at the first version, which reading then refuses.
+    let other = Sha256::from_bytes([7; 32]);
+    let found = landing.version(&feed(), date(), &name(), other).unwrap().unwrap();
+    assert!(matches!(Landing::read(&found), Err(LandingError::Mismatch(_))));
+    // Nothing under another day, or for another name.
+    let later = FileDate::parse("2026-01-06").unwrap();
+    assert!(
+        landing
+            .version(&feed(), later, &name(), digest)
+            .unwrap()
+            .is_none()
+    );
+
+    landing.keep(&feed(), later, &name(), b"abc").unwrap();
+    let elsewhere = FileName::parse("XLON-pre-2026-01-05T10_01.csv").unwrap();
+    landing.keep(&feed(), later, &elsewhere, b"abc").unwrap();
+    fs::create_dir_all(root.path().join("lse-pre/not-a-day")).unwrap();
+    fs::write(root.path().join("lse-pre/2026-01-07"), b"a file, not a day").unwrap();
+    assert_eq!(landing.days_with(&feed(), &name()).unwrap(), [date(), later]);
+    assert_eq!(landing.days_with(&feed(), &elsewhere).unwrap(), [later]);
+    assert!(
+        landing
+            .days_with(&FeedId::parse("lse-post").unwrap(), &name())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A feed folder that is a link is refused for a lookup by name too, as for recovery.
+#[cfg(unix)]
+#[test]
+fn days_are_not_looked_for_through_a_linked_feed_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::create_dir_all(elsewhere.path().join("2026-01-05")).unwrap();
+    fs::write(elsewhere.path().join("2026-01-05").join(NAME), b"abc").unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), root.path().join("lse-pre")).unwrap();
+    let landing = Landing::new(root.path());
+    assert!(matches!(
+        landing.days_with(&feed(), &name()),
+        Err(LandingError::Unsafe(_))
+    ));
+}

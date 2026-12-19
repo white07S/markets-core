@@ -23,6 +23,10 @@
 //! transaction advances nothing. A refused (quarantined) file records its version and reason
 //! without a batch.
 //!
+//! **Originals.** The commit that claims a version also records it as pending upload
+//! (`ingestion.original_uploads`, with the landing day), so every version's original gets a
+//! second copy ([`crate::originals`]), a quarantined one's too.
+//!
 //! **Series.** The series of a file's rows are created in a short transaction of their own,
 //! committed before the one that waits for the heads row. A commit that opens a chunk of an
 //! event table takes a SHARE ROW EXCLUSIVE lock on the tables its keys reference
@@ -37,6 +41,7 @@ use market_core::{
     Availability, BatchId, BookLevel, Decimal, Event, FileVersion, FileVersionId, FileVersionKey, IdError,
     IdScheme, InstrumentCode, LineNumber, Notation, SeriesKey, TradeFields, TradePrice,
 };
+use market_ingest::FileDate;
 use postgres::binary_copy::BinaryCopyInWriter;
 use postgres::types::{ToSql, Type};
 use postgres::{Client, GenericClient, Transaction};
@@ -84,6 +89,9 @@ pub enum Content<'a> {
 pub struct File<'a> {
     /// The version, with the id [`open`] gave it.
     pub version: &'a FileVersion,
+    /// The landing area's day folder its original is kept in (`<feed>/<day>/<name>`), recorded
+    /// for its upload ([`crate::originals`]); `None` when the caller keeps no original there.
+    pub landed_on: Option<FileDate>,
     /// The header's fields as delivered (empty when the file has none).
     pub header: &'a [String],
     /// Its events or why it was refused.
@@ -640,6 +648,10 @@ fn insert_version(tx: &mut Transaction<'_>, file: &File<'_>) -> Result<(), Ledge
             &rule,
             &rule_version,
         ],
+    )?;
+    tx.execute(
+        "INSERT INTO ingestion.original_uploads (file_version_id, landed_on) VALUES ($1, $2::text::date)",
+        &[&version.id.get(), &file.landed_on.map(|day| day.to_string())],
     )?;
     Ok(())
 }

@@ -156,6 +156,14 @@ def test_the_compose_smoke_test_configurations_load(name):
     assert s.dmd_url == "http://feed:8080/api/web" and s.host == "0.0.0.0"
 
 
+def test_the_compose_smoke_test_s3_section_loads(tmp_path):
+    """The smoke test appends ci/smoke/s3.toml to bundled-db.toml where the profile s3 runs."""
+    smoke = ROOT / "ci" / "smoke"
+    path = write(tmp_path, (smoke / "bundled-db.toml").read_text() + (smoke / "s3.toml").read_text())
+    s = load(path, {"S3_ACCESS_KEY_ID": "smoke-access", "S3_SECRET_ACCESS_KEY": "smoke-secret"})
+    assert s.s3 and s.s3.bucket == "markets" and s.s3.endpoint.startswith("http://s3:7070")
+
+
 def test_the_path_comes_from_markets_config(tmp_path):
     path = write(tmp_path, '[database]\nurl = "postgresql:///markets"\n')
     assert load(env={"MARKETS_CONFIG": str(path)}).database_url == "postgresql:///markets"
