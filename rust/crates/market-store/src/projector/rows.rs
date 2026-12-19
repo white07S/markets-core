@@ -94,11 +94,11 @@ fn instrument(row: &Row, scheme: usize, code: usize) -> Result<Option<Instrument
 
 /// Series keys by id, read once per projection.
 #[derive(Debug, Default)]
-pub(super) struct SeriesKeys(BTreeMap<i64, SeriesKey>);
+pub(crate) struct SeriesKeys(BTreeMap<i64, SeriesKey>);
 
 impl SeriesKeys {
     /// Reads the keys of `ids` not read yet.
-    pub(super) fn load(
+    pub(crate) fn load(
         &mut self,
         tx: &mut Transaction<'_>,
         ids: impl IntoIterator<Item = i64>,
@@ -142,7 +142,7 @@ impl SeriesKeys {
 }
 
 /// The columns of a trade row, aliased `t`, in the order [`trade`] reads them.
-pub(super) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, t.received_ns,
+pub(crate) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, t.received_ns,
     t.source_sequence::text, t.scheme::text, t.instrument::text, t.distributed_ns, t.published_ns,
     t.executed_ns, t.execution_mic::text, t.lifecycle::text, t.transaction_id::text, t.flags,
     t.price::text, t.price_unit::text, t.notation::text, t.missing_price::text, t.quantity::text,
@@ -150,15 +150,15 @@ pub(super) const TRADE: &str = "t.file_version_id, t.line::bigint, t.series_id, 
 
 /// A stored trade report with what the projector needs beside it.
 #[derive(Debug)]
-pub(super) struct StoredTrade {
-    pub(super) event: TradeEvent,
-    pub(super) series: SeriesId,
-    pub(super) received: i64,
+pub(crate) struct StoredTrade {
+    pub(crate) event: TradeEvent,
+    pub(crate) series: SeriesId,
+    pub(crate) received: i64,
     /// Whether it is kept in `market.late_events`.
-    pub(super) late: bool,
-    pub(super) available: UtcNanos,
+    pub(crate) late: bool,
+    pub(crate) available: UtcNanos,
     /// Its stored status, for a report projected before.
-    pub(super) status: Option<TradeStatus>,
+    pub(crate) status: Option<TradeStatus>,
 }
 
 /// The stored line digest of a trade row, or for a report stored before digests were kept, the
@@ -176,7 +176,7 @@ fn line_digest(row: &Row) -> Result<Option<Sha256>, ProjectError> {
 
 /// A trade row: [`TRADE`], then `late`, `available_ns`, the stored status (or NULL) and the
 /// file's header.
-pub(super) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, ProjectError> {
+pub(crate) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, ProjectError> {
     let series: i64 = row.try_get(2)?;
     let lifecycle = match text(row, 11)?.as_deref() {
         Some("new") => Lifecycle::New,
@@ -248,7 +248,7 @@ pub(super) fn trade(row: &Row, keys: &SeriesKeys) -> Result<StoredTrade, Project
 }
 
 /// The columns of a quote row, aliased `t`, in the order [`quote`] reads them.
-pub(super) const QUOTE: &str = "t.file_version_id, t.line::bigint, t.series_id, t.source_sequence::text,
+pub(crate) const QUOTE: &str = "t.file_version_id, t.line::bigint, t.series_id, t.source_sequence::text,
     t.scheme::text, t.instrument::text, t.distributed_ns,
     t.bid::text, t.bid_unit::text, t.bid_notation::text, t.bid_size::text,
     t.offer::text, t.offer_unit::text, t.offer_notation::text, t.offer_size::text";
@@ -273,7 +273,7 @@ fn level(row: &Row, first: usize) -> Result<Option<BookLevel>, ProjectError> {
 }
 
 /// A quote row: [`QUOTE`].
-pub(super) fn quote(row: &Row, keys: &SeriesKeys) -> Result<(SeriesId, QuoteEvent), ProjectError> {
+pub(crate) fn quote(row: &Row, keys: &SeriesKeys) -> Result<(SeriesId, QuoteEvent), ProjectError> {
     let series: i64 = row.try_get(2)?;
     let distributed = nanos(row, 6)?.ok_or_else(|| stored("distribution time"))?;
     let event = QuoteEvent::new(QuoteFields {
@@ -290,14 +290,14 @@ pub(super) fn quote(row: &Row, keys: &SeriesKeys) -> Result<(SeriesId, QuoteEven
 }
 
 /// The columns of a trade bar, aliased `m`, in the order [`trade_bar`] reads them.
-pub(super) const TRADE_BAR: &str = "m.series_id, m.unit::text, m.notation::text, m.execution_mic::text,
+pub(crate) const TRADE_BAR: &str = "m.series_id, m.unit::text, m.notation::text, m.execution_mic::text,
     m.first_ns, m.last_ns, m.reports, m.priced_first_ns, m.priced_last_ns,
     m.open::text, m.high::text, m.low::text, m.close::text,
     m.quantity::text, m.priced_quantity::text, m.price_quantity::text, m.cash_turnover::text,
     m.last_available_ns";
 
 /// A stored trade minute: [`TRADE_BAR`].
-pub(super) fn trade_bar(row: &Row) -> Result<(SeriesId, TradeBarKey, TradeBar), ProjectError> {
+pub(crate) fn trade_bar(row: &Row) -> Result<(SeriesId, TradeBarKey, TradeBar), ProjectError> {
     let key = TradeBarKey {
         unit: unit(&text(row, 1)?.ok_or_else(|| stored("bar unit"))?)?,
         notation: notation(row, 2)?,

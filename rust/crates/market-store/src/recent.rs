@@ -1,0 +1,447 @@
+//! Reads of the recent store for queries, all in one consistent snapshot: the heads, the
+//! file versions and reviews that decide what counts, trade reports with every report of their
+//! chains, quotes, and the served trade minutes.
+//!
+//! These reads decide nothing: which versions count at a knowledge cutoff, how chains resolve
+//! and how bars are built belong to `market-engine`; routing and the request model to
+//! `market-query`. Every function filters only by what the schema keys on (series, time, batch).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use market_core::{
+    Availability, AvailableAt, BatchId, EstimateRule, FeedId, FileVersionId, IdError, QuoteEvent, SeriesId,
+    TradeEvent, UtcNanos,
+};
+use market_engine::bars::{TradeBar, TradeBarKey};
+use market_engine::knowledge::{Recorded, Review, VersionRecord};
+use postgres::{Client, IsolationLevel, Row, Transaction};
+
+use crate::projector::ProjectError;
+use crate::projector::rows::{self, QUOTE, SeriesKeys, TRADE, TRADE_BAR};
+
+/// Why the recent store could not be read.
+#[derive(Debug)]
+pub enum ReadError {
+    /// PostgreSQL refused an operation or the connection failed.
+    Database(postgres::Error),
+    /// A stored row does not rebuild into a valid domain value: what was wrong.
+    Stored(String),
+    /// An id read from the store is outside its domain.
+    Id(IdError),
+}
+
+impl From<postgres::Error> for ReadError {
+    fn from(error: postgres::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<IdError> for ReadError {
+    fn from(error: IdError) -> Self {
+        Self::Id(error)
+    }
+}
+
+impl From<ProjectError> for ReadError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::Database(error) => Self::Database(error),
+            ProjectError::Id(error) => Self::Id(error),
+            ProjectError::Stored(what) => Self::Stored(what),
+            other @ (ProjectError::Bar(_) | ProjectError::HeadMoved) => Self::Stored(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "reading the recent store: {error}"),
+            Self::Stored(what) => write!(f, "reading the recent store: a stored {what} is invalid"),
+            Self::Id(error) => write!(f, "reading the recent store: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Id(error) => Some(error),
+            Self::Stored(_) => None,
+        }
+    }
+}
+
+fn stored(what: &str) -> ReadError {
+    ReadError::Stored(what.to_owned())
+}
+
+/// The progress heads: I, the last committed batch, and Q, the last projected (visible) one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Heads {
+    /// I; absent before the first batch.
+    pub ingested: Option<BatchId>,
+    /// Q; absent before the first batch is projected.
+    pub projected: Option<BatchId>,
+}
+
+/// Which time of a trade report a range selects on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportClock {
+    /// The effective view's: execution time, else publication time.
+    Bar,
+    /// As published: publication time, else execution time (the ordering time).
+    Published,
+}
+
+/// The availability of the versions committed for some feeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedAvailability {
+    /// The latest availability of any of them; absent when there is none.
+    pub latest: Option<UtcNanos>,
+    /// Whether any of them has an estimated availability.
+    pub any_estimated: bool,
+}
+
+/// One read-only REPEATABLE READ transaction: every read sees the same committed state, the
+/// heads included, so an answer is consistent with the head it names.
+pub struct Snapshot<'c> {
+    tx: Transaction<'c>,
+    keys: SeriesKeys,
+}
+
+impl<'c> Snapshot<'c> {
+    /// Starts the snapshot on `client`, which must have read access (`markets_read`).
+    ///
+    /// # Errors
+    /// [`ReadError::Database`] when the transaction cannot start.
+    pub fn open(client: &'c mut Client) -> Result<Self, ReadError> {
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()?;
+        Ok(Self {
+            tx,
+            keys: SeriesKeys::default(),
+        })
+    }
+
+    /// Ends the snapshot.
+    ///
+    /// # Errors
+    /// [`ReadError::Database`] when the transaction cannot end cleanly.
+    pub fn close(self) -> Result<(), ReadError> {
+        Ok(self.tx.commit()?)
+    }
+
+    /// The heads I and Q.
+    ///
+    /// # Errors
+    /// A query failure, or a stored head outside its domain.
+    pub fn heads(&mut self) -> Result<Heads, ReadError> {
+        let row = self
+            .tx
+            .query_one("SELECT ingested, projected FROM ingestion.heads", &[])?;
+        let head = |index: usize| -> Result<Option<BatchId>, ReadError> {
+            Ok(row
+                .try_get::<_, Option<i64>>(index)?
+                .map(BatchId::new)
+                .transpose()?)
+        };
+        Ok(Heads {
+            ingested: head(0)?,
+            projected: head(1)?,
+        })
+    }
+
+    /// The feed of each of `series` that exists.
+    ///
+    /// # Errors
+    /// A query failure, or a stored id outside its domain.
+    pub fn feeds(&mut self, series: &[SeriesId]) -> Result<BTreeMap<SeriesId, FeedId>, ReadError> {
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let rows = self.tx.query(
+            "SELECT series_id, feed_id::text FROM ref.event_series WHERE series_id = ANY($1::bigint[])",
+            &[&ids],
+        )?;
+        rows.iter()
+            .map(|row| {
+                let feed = FeedId::parse(&row.try_get::<_, String>(1)?).map_err(|_| stored("feed"))?;
+                Ok((SeriesId::new(row.try_get(0)?)?, feed))
+            })
+            .collect()
+    }
+
+    /// Whether a review counts by `upto` that the projector has not applied yet: the serving
+    /// tables then do not show it.
+    ///
+    /// # Errors
+    /// A query failure.
+    pub fn reviews_pending(&mut self, upto: BatchId) -> Result<bool, ReadError> {
+        Ok(self
+            .tx
+            .query_one(
+                "SELECT EXISTS (
+                     SELECT 1 FROM ingestion.replacements r
+                      WHERE r.effective_batch <= $1
+                        AND NOT EXISTS (SELECT 1 FROM market.uncounted_versions u
+                                         WHERE u.file_version_id = r.previous_id AND u.reason = 'replaced'))",
+                &[&upto.get()],
+            )?
+            .try_get(0)?)
+    }
+
+    /// The availability of every version committed by `upto` in the feeds of `series`.
+    ///
+    /// # Errors
+    /// A query failure.
+    pub fn feed_availability(
+        &mut self,
+        series: &[SeriesId],
+        upto: BatchId,
+    ) -> Result<FeedAvailability, ReadError> {
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let row = self.tx.query_one(
+            "SELECT max(f.available_ns), coalesce(bool_or(f.availability = 'estimated'), false)
+               FROM ingestion.file_versions f
+               JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
+              WHERE b.batch_id <= $2
+                AND f.feed_id IN (SELECT feed_id FROM ref.event_series WHERE series_id = ANY($1::bigint[]))",
+            &[&ids, &upto.get()],
+        )?;
+        Ok(FeedAvailability {
+            latest: row.try_get::<_, Option<i64>>(0)?.map(UtcNanos::from_nanos),
+            any_estimated: row.try_get(1)?,
+        })
+    }
+
+    /// The trade reports committed by `upto` of `series` whose time on `clock` is in
+    /// `[start, end)`, and every report committed by `upto` of the chains (feed and transaction
+    /// id) they belong to, whatever their series and time. Held and replaced versions included:
+    /// which count is the caller's decision.
+    ///
+    /// Reads the reports the projector has recorded (`market.trade_lifecycle`), so `upto` must
+    /// not be after Q.
+    ///
+    /// # Errors
+    /// A query failure, or a stored row that does not rebuild.
+    pub fn reports(
+        &mut self,
+        series: &[SeriesId],
+        (start, end): (UtcNanos, UtcNanos),
+        clock: ReportClock,
+        upto: BatchId,
+    ) -> Result<Vec<Recorded<TradeEvent>>, ReadError> {
+        let column = match clock {
+            ReportClock::Bar => "bar_ns",
+            ReportClock::Published => "at_ns",
+        };
+        let join = "t.feed_id = l.feed_id AND t.chunk_time = l.chunk_time
+                    AND t.file_version_id = l.file_version_id AND t.line = l.line";
+        let sql = format!(
+            "WITH hit AS (
+                 SELECT feed_id, transaction_id, file_version_id, line FROM market.trade_lifecycle
+                  WHERE series_id = ANY($1::bigint[]) AND {column} >= $2 AND {column} < $3 AND batch_id <= $4),
+             picked AS (
+                 SELECT file_version_id, line FROM hit WHERE transaction_id IS NULL
+                 UNION
+                 SELECT l.file_version_id, l.line FROM market.trade_lifecycle l
+                   JOIN (SELECT DISTINCT feed_id, transaction_id FROM hit WHERE transaction_id IS NOT NULL) c
+                     ON l.feed_id = c.feed_id AND l.transaction_id = c.transaction_id
+                  WHERE l.batch_id <= $4)
+             SELECT {TRADE}, l.late, f.available_ns, NULL::text, f.header, l.batch_id
+               FROM picked p
+               JOIN market.trade_lifecycle l ON l.file_version_id = p.file_version_id AND l.line = p.line
+               JOIN market.trade_reports t ON NOT l.late AND {join}
+               JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
+             UNION ALL
+             SELECT {TRADE}, l.late, f.available_ns, NULL::text, f.header, l.batch_id
+               FROM picked p
+               JOIN market.trade_lifecycle l ON l.file_version_id = p.file_version_id AND l.line = p.line
+               JOIN market.late_events t ON l.late AND t.stream = 'trade' AND {join}
+               JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id"
+        );
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let rows = self
+            .tx
+            .query(&sql, &[&ids, &start.nanos(), &end.nanos(), &upto.get()])?;
+        self.load_keys(&rows)?;
+        rows.iter()
+            .map(|row| {
+                let trade = rows::trade(row, &self.keys)?;
+                Ok(Recorded {
+                    event: trade.event,
+                    series: trade.series,
+                    batch: BatchId::new(row.try_get(27)?)?,
+                })
+            })
+            .collect()
+    }
+
+    /// The quotes committed by `upto` of `series` distributed in `[start, end)`, kept on time or
+    /// late. Held and replaced versions included.
+    ///
+    /// # Errors
+    /// A query failure, or a stored row that does not rebuild.
+    pub fn quotes(
+        &mut self,
+        series: &[SeriesId],
+        (start, end): (UtcNanos, UtcNanos),
+        upto: BatchId,
+    ) -> Result<Vec<Recorded<QuoteEvent>>, ReadError> {
+        // The chunk clock is the distribution time floored to microseconds: it narrows the
+        // chunks, the nanoseconds decide.
+        let sql = format!(
+            "SELECT {QUOTE}, t.batch_id FROM market.quote_events t
+              WHERE t.series_id = ANY($1::bigint[]) AND t.batch_id <= $4
+                AND t.chunk_time >= market.floor_micros($2) AND t.chunk_time <= market.floor_micros($3)
+                AND t.distributed_ns >= $2 AND t.distributed_ns < $3
+             UNION ALL
+             SELECT {QUOTE}, t.batch_id FROM market.late_events t
+              WHERE t.stream = 'quote' AND t.series_id = ANY($1::bigint[]) AND t.batch_id <= $4
+                AND t.distributed_ns >= $2 AND t.distributed_ns < $3"
+        );
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let rows = self
+            .tx
+            .query(&sql, &[&ids, &start.nanos(), &end.nanos(), &upto.get()])?;
+        self.load_keys(&rows)?;
+        rows.iter()
+            .map(|row| {
+                let (series, quote) = rows::quote(row, &self.keys)?;
+                Ok(Recorded {
+                    event: quote,
+                    series,
+                    batch: BatchId::new(row.try_get(15)?)?,
+                })
+            })
+            .collect()
+    }
+
+    /// What decides whether each of `ids` counts: its availability, whether it is the first
+    /// version of its logical file with a batch, and the reviews naming it. Versions without a
+    /// batch are left out.
+    ///
+    /// # Errors
+    /// A query failure, or a stored availability or id outside its domain.
+    pub fn versions(&mut self, ids: &[FileVersionId]) -> Result<Vec<VersionRecord>, ReadError> {
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        let rows = self.tx.query(
+            "SELECT f.file_version_id, f.available_ns, f.availability, f.rule_name, f.rule_version,
+                    NOT EXISTS (SELECT 1 FROM ingestion.file_versions o
+                                  JOIN ingestion.batches ob ON ob.file_version_id = o.file_version_id
+                                 WHERE o.feed_id = f.feed_id AND o.logical_name = f.logical_name
+                                   AND ob.batch_id < b.batch_id),
+                    rp.previous_id, rp.effective_batch,
+                    rb.replacement_id, rb.effective_batch,
+                    rf.available_ns, rf.availability, rf.rule_name, rf.rule_version
+               FROM ingestion.file_versions f
+               JOIN ingestion.batches b ON b.file_version_id = f.file_version_id
+               LEFT JOIN ingestion.replacements rp ON rp.replacement_id = f.file_version_id
+               LEFT JOIN ingestion.replacements rb ON rb.previous_id = f.file_version_id
+               LEFT JOIN ingestion.file_versions rf ON rf.file_version_id = rb.replacement_id
+              WHERE f.file_version_id = ANY($1::bigint[])",
+            &[&ids],
+        )?;
+        rows.iter().map(version).collect()
+    }
+
+    /// The served trade minutes of `series` from `start` to `end`, both minute starts.
+    ///
+    /// # Errors
+    /// A query failure, or a stored bar that does not rebuild.
+    pub fn served_trade_minutes(
+        &mut self,
+        series: &[SeriesId],
+        (start, end): (UtcNanos, UtcNanos),
+    ) -> Result<Vec<(SeriesId, TradeBarKey, TradeBar)>, ReadError> {
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let rows = self.tx.query(
+            &format!(
+                "SELECT {TRADE_BAR} FROM serving_v2.trade_minute m
+                  WHERE m.series_id = ANY($1::bigint[])
+                    AND m.minute >= market.floor_micros($2) AND m.minute < market.floor_micros($3)"
+            ),
+            &[&ids, &start.nanos(), &end.nanos()],
+        )?;
+        Ok(rows.iter().map(rows::trade_bar).collect::<Result<_, _>>()?)
+    }
+
+    fn load_keys(&mut self, rows: &[Row]) -> Result<(), ReadError> {
+        let series = rows
+            .iter()
+            .map(|row| row.try_get(2))
+            .collect::<Result<Vec<i64>, _>>()?;
+        Ok(self.keys.load(&mut self.tx, series)?)
+    }
+}
+
+/// An availability as stored: the instant, the method and, for an estimate, its rule.
+fn availability(row: &Row, first: usize) -> Result<AvailableAt, ReadError> {
+    let at = UtcNanos::from_nanos(row.try_get(first)?);
+    let method: String = row.try_get(first.saturating_add(1))?;
+    let rule: Option<String> = row.try_get(first.saturating_add(2))?;
+    let version: Option<i32> = row.try_get(first.saturating_add(3))?;
+    let method = match (method.as_str(), rule.as_deref(), version) {
+        ("observed", None, None) => Availability::Observed,
+        ("estimated", Some(name), Some(version))
+            if name == EstimateRule::DmdMinutePlusDelayV1.name()
+                && i32::from(EstimateRule::DmdMinutePlusDelayV1.version()) == version =>
+        {
+            Availability::Estimated(EstimateRule::DmdMinutePlusDelayV1)
+        }
+        _ => return Err(stored("availability")),
+    };
+    Ok(AvailableAt { at, method })
+}
+
+/// A review's effective batch as stored: 0 counts from the start.
+fn effective(batch: i64) -> Result<Option<BatchId>, ReadError> {
+    Ok(if batch == 0 {
+        None
+    } else {
+        Some(BatchId::new(batch)?)
+    })
+}
+
+/// A row of [`Snapshot::versions`].
+fn version(row: &Row) -> Result<VersionRecord, ReadError> {
+    let id = FileVersionId::new(row.try_get(0)?)?;
+    let available = availability(row, 1)?;
+    let replaces = match (
+        row.try_get::<_, Option<i64>>(6)?,
+        row.try_get::<_, Option<i64>>(7)?,
+    ) {
+        (Some(previous), Some(batch)) => Some(Review {
+            previous: FileVersionId::new(previous)?,
+            replacement: id,
+            effective: effective(batch)?,
+            replacement_available: available,
+        }),
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => return Err(stored("review")),
+    };
+    let replaced_by = match (
+        row.try_get::<_, Option<i64>>(8)?,
+        row.try_get::<_, Option<i64>>(9)?,
+    ) {
+        (Some(replacement), Some(batch)) => Some(Review {
+            previous: id,
+            replacement: FileVersionId::new(replacement)?,
+            effective: effective(batch)?,
+            replacement_available: availability(row, 10)?,
+        }),
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => return Err(stored("review")),
+    };
+    Ok(VersionRecord {
+        id,
+        available,
+        first_of_file: row.try_get(5)?,
+        replaces,
+        replaced_by,
+    })
+}

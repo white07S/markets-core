@@ -40,7 +40,7 @@
 //! projector writes none, so it is false. Unresolved and orphan corrections are kept in
 //! `market.trade_lifecycle` and excluded from every effective figure.
 
-mod rows;
+pub(crate) mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

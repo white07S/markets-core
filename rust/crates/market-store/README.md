@@ -176,6 +176,22 @@ there, visible as I − Q.
 projector does not do. `instrument_day` is not written yet; it needs series
 linked to instruments.
 
+## Read for queries
+
+`market_store::recent::Snapshot` reads the recent store for `market-query`, under the
+`markets_read` role, in one read-only REPEATABLE READ transaction, so the heads and every row
+read are of the same committed state. `Snapshot::open(&mut client)?` starts it and
+`close()` ends it. It reads the heads; the feed of each series; trade reports by series and
+time (execution or publication), with every report of their chains; quotes by series and
+distribution time; for each file version its availability and method, whether it is the first
+of its logical file, and the reviews that name it; whether a review counts that the projector
+has not applied; and the served trade minutes. It decides nothing: which versions count at a
+knowledge cutoff is `market_engine::knowledge`'s rule. Reports are found through
+`market.trade_lifecycle`, so a read as of a batch after Q finds nothing of that batch.
+
+Migration 6 indexes `market.trade_lifecycle` by series and execution time for every status:
+as of an earlier batch or a cutoff, a report may be effective that is no longer.
+
 ## Tests
 
 From `rust/`, run `cargo test --locked -p market-store -- --nocapture` with
