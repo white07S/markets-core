@@ -16,13 +16,13 @@ use market_ingest::{Commit, FileError, Ledger, Opened, Outcome, Version};
 use market_store::ledger::{self, Content, File, LedgerError, Row};
 use postgres::Client;
 
-use crate::database::Database;
+use crate::database::{ConnectError, Database};
 
 /// Why the ledger could not be used; the scheduler retries the file at its next round.
 #[derive(Debug)]
 pub enum Error {
     /// No session could be opened.
-    Connect(postgres::Error),
+    Connect(ConnectError),
     /// The batch ledger refused or failed; after a database error the commit may have been
     /// applied, which the retry finds out.
     Ledger(LedgerError),
@@ -36,7 +36,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Connect(error) => write!(f, "connecting to the database: {}", crate::describe(error)),
+            Self::Connect(error) => write!(f, "connecting to the database: {error}"),
             Self::Ledger(error) => f.write_str(&crate::describe(error)),
             Self::NotText(error) => write!(f, "reading the raw lines: {error}"),
             Self::NoLine(line) => write!(f, "no raw line {} for an event", line.get()),

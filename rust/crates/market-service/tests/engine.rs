@@ -83,6 +83,46 @@ fn a_connection_the_client_refuses_as_configured_stops_the_start() {
     });
 }
 
+/// A login the server refuses (a wrong password, a database that does not exist) stops the
+/// start at once, naming the options, rather than being retried as an unreachable server is.
+#[test]
+fn a_login_the_server_refuses_stops_the_start() {
+    let Some(server_config) = test_server() else {
+        return;
+    };
+    let originals = tempfile::tempdir().unwrap();
+    let mut wrong_password = server_config.clone();
+    wrong_password.password("not-the-password");
+    let mut no_database = server_config;
+    no_database.dbname("markets_engine_test_no_such_database");
+    for (config, says) in [
+        (wrong_password, "password authentication failed"),
+        (no_database, "does not exist"),
+    ] {
+        let settings = settings(
+            "http://127.0.0.1:9/api/web",
+            originals.path(),
+            free_port(),
+            config,
+        );
+        let stop = Stop::default();
+        let (done, outcome) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| done.send(run_until(&settings, &stop)).unwrap());
+            let result = outcome.recv_timeout(Duration::from_secs(20));
+            stop.stop();
+            let error = result.expect("still retrying after 20 s").unwrap_err();
+            assert!(matches!(error, Failure::Connection(_)), "{error:?}");
+            let text = error.to_string();
+            assert!(
+                text.starts_with("database.url, database.password_env: "),
+                "{text}"
+            );
+            assert!(text.contains(says), "{text}");
+        });
+    }
+}
+
 #[test]
 fn a_port_in_use_is_refused_naming_the_options() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();

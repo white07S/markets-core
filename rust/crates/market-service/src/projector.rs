@@ -34,7 +34,7 @@ pub(crate) fn run(database: &Database, health: &Health, committed: &Committed, s
                 Ok(session) => client.insert(session),
                 Err(error) => {
                     health.set_database(false);
-                    tracing::warn!(error = %crate::describe(&error), retry_in_seconds = backoff.as_secs(), "projector: connecting");
+                    tracing::warn!(error = %error, retry_in_seconds = backoff.as_secs(), "projector: connecting");
                     if stop.wait(backoff) {
                         break;
                     }

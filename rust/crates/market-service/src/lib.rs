@@ -33,7 +33,7 @@ use market_store::coverage::Reader;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-pub use database::Database;
+pub use database::{ConnectError, Database};
 pub use health::{Answer, Health, Phase};
 pub use ledger::{Committed, StoreLedger};
 pub use settings::{DEFAULT_PORT, Settings};
@@ -54,8 +54,9 @@ pub enum Failure {
     Feed(market_core::IdError),
     /// The store's schema is not the one this build writes: not migrated, newer or changed.
     Schema(MigrationError),
-    /// The PostgreSQL client refused the connection as configured (a password the server asks
-    /// for and the configuration does not give, say): no retry can succeed.
+    /// The connection was refused in a way no retry changes: by the PostgreSQL client as
+    /// configured (a password the server asks for and the configuration does not give, say), or
+    /// by the server (a wrong password, an unknown role or database, no right to connect).
     Connection(String),
     /// A worker panicked; the others were stopped.
     Worker(&'static str),
@@ -100,7 +101,7 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
 /// # Errors
 /// The database cannot be reached, or refuses the migration.
 pub fn migrate(settings: &Settings) -> Result<(), Box<dyn std::error::Error>> {
-    let database = Database::new(settings.database.clone())?;
+    let database = Database::new(settings.database.clone(), None)?;
     let mut client = database.connect()?;
     market_store::migrate(&mut client)?;
     Ok(())
@@ -181,7 +182,8 @@ pub fn run(settings: &Settings) -> Result<(), Failure> {
 /// # Errors
 /// [`Failure`]: the engine could not start, or a worker failed.
 pub fn run_until(settings: &Settings, stop: &Stop) -> Result<(), Failure> {
-    let database = Database::new(settings.database.clone()).map_err(Failure::Tls)?;
+    let database =
+        Database::new(settings.database.clone(), Some(database::STATEMENT_TIMEOUT)).map_err(Failure::Tls)?;
     let server = tiny_http::Server::http(settings.listen)
         .map_err(|error| Failure::Listen(format!("cannot listen on {}: {error}", settings.listen)))?;
     let collector = Collector::new(&settings.collector).map_err(Failure::Feed)?;
@@ -296,8 +298,8 @@ impl Drop for StopOnExit<'_> {
 
 /// Waits until the database answers and its schema is this build's: `Ok(true)`, or `Ok(false)`
 /// when stopped first.
-/// A refusal that no retry can change (the schema, or a connection the client refuses as
-/// configured) stops the start.
+/// A refusal that no retry can change (the schema, a connection the client refuses as
+/// configured, or a login the server refuses) stops the start.
 fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<bool, Failure> {
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -307,13 +309,14 @@ fn wait_for_store(database: &Database, health: &Health, stop: &Stop) -> Result<b
                     health.set_database(true);
                     return Ok(true);
                 }
+                Err(MigrationError::Database(error)) if database::is_refused_login(&error) => {
+                    return Err(Failure::Connection(describe(&error)));
+                }
                 Err(MigrationError::Database(error)) => describe(&error),
                 Err(refused) => return Err(Failure::Schema(refused)),
             },
-            Err(error) if database::is_configuration(&error) => {
-                return Err(Failure::Connection(describe(&error)));
-            }
-            Err(error) => describe(&error),
+            Err(error) if error.is_refusal() => return Err(Failure::Connection(error.to_string())),
+            Err(error) => error.to_string(),
         };
         tracing::warn!(error = %problem, retry_in_seconds = backoff.as_secs(), "waiting for the database");
         if stop.wait(backoff) {
@@ -331,7 +334,9 @@ fn scrape(
     let now = SystemClock.now();
     let day = FileDate::utc(now);
     let database_error = |error: postgres::Error| format!("reading the store: {}", describe(&error));
-    let mut client = database.connect().map_err(database_error)?;
+    let mut client = database
+        .connect()
+        .map_err(|error| format!("reading the store: {error}"))?;
     let mut tx = client
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::RepeatableRead)

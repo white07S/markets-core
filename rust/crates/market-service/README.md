@@ -50,6 +50,14 @@ place).
   `sslmode=prefer` (the default) or `require`, the server's certificate is verified against the
   Mozilla roots and its host name, which is stricter than libpq: a server with a self-signed
   certificate needs `sslmode=disable` on a network you trust.
+- Deadlines, the engine's defaults where `database.url` sets none: a connection attempt as a
+  whole (TCP, TLS and the login) ends after `connect_timeout` (10 s) per host, also against a
+  server that accepts and then says nothing; the kernel closes a connection whose peer stops
+  acknowledging after `tcp_user_timeout` (30 s) and probes an idle one after
+  `keepalives_idle` (30 s); and the server cancels any statement of the engine's sessions that
+  runs longer than 60 s (`statement_timeout`; `markets-engine migrate` has none). A URL raises
+  one with its own option, as in
+  `postgresql://markets@db.example.com/markets?connect_timeout=20&options=-c%20statement_timeout%3D5min`.
 - Run it under a login granted `markets_ingest` and nothing else (`CREATE ROLE example_engine
   LOGIN PASSWORD '…' IN ROLE markets_ingest`); `migrate` needs the owner's rights, as
   `market_store::migrate` says. Errors are logged with their causes.
@@ -58,8 +66,11 @@ place).
 ready meanwhile, retrying with a pause up to 30 s) and checks the store's schema
 (`market_store::verify`): a schema not migrated, newer than this build or changed stops it with
 exit status 1, naming `markets-engine migrate`; so does a connection the client refuses as
-configured (a password the server asks for and the configuration does not give, say), since no
-retry can change it. Then the collector, after recovering the landing area, and the projector
+configured (a password the server asks for and the configuration does not give, say) or the
+server refuses (a wrong password or an unknown role, `28P01` and `28000`; no such database,
+`3D000`; no right to connect or read the store, `42501`), naming `database.url` and
+`database.password_env` with the server's message, since no retry can change it. A server that
+is starting, shutting down or full is waited for. Then the collector, after recovering the landing area, and the projector
 start. It is ready once a collector round has ended with nothing queued or being committed and
 no file left to retry (so every recovered file is committed), and a projector step begun after
 that found Q = I;
@@ -101,14 +112,19 @@ every retry with its error. Errors from PostgreSQL never hold the password.
   wrong-type value included), addresses the client would refuse are refused, the password is
   not in the debug text; readiness waits for recovery and the backlog; a hanging scrape holds up
   neither health endpoint and a second scrape is turned away; the probe's address; an error is
-  described with its causes.
+  described with its causes; the connection deadlines are set where the URL sets none and the
+  URL's own win; a stand-in server that accepts and never answers fails the attempt at its
+  deadline, and the abandoned attempt ends once the server closes; attempts beyond the bound
+  fail at once; a stand-in server's `FATAL` refusals are told apart (`28P01`, `28000`, `3D000`,
+  `42501` stop the start, `57P03`, `53300` are retried).
 - `tests/examples.rs`: the repository's example and smoke-test configurations load, and the
   Compose smoke test's stand-in feed parses without a refused row.
 - `tests/engine.rs`: without a database, the engine is live and not ready, `/metrics` answers
   `503`, `probe_ready` asks the loopback address for an engine on every interface, a stop ends
   it, and a port in use is refused naming the options. With
   `MARKETS_TEST_DATABASE_URL` (it creates and drops the database `markets_engine_test` and the
-  `markets_*` roles, and refuses a cluster where they exist): an unmigrated store is refused,
+  `markets_*` roles, and refuses a cluster where they exist): a wrong password and a database
+  that does not exist stop the start at once, naming the options; an unmigrated store is refused,
   then, run under a login that holds only `markets_ingest`, a stand-in feed on the loopback
   interface is taken in end to end until Q = I = 2, with
   rows in the event and serving tables, both versions' availability observed, the originals

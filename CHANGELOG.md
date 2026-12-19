@@ -6,6 +6,18 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `markets-engine`: every wait on the database has a deadline. A connection attempt as a whole
+  (TCP, TLS and the login) ends after `connect_timeout` (default 10 s) per host, also against a
+  server that accepts and never answers; `tcp_user_timeout` (30 s) and `keepalives_idle` (30 s)
+  default for the engine's connections; the server cancels a statement of the engine's
+  sessions after 60 s (`statement_timeout`; not for `markets-engine migrate`). Options of
+  `database.url` win over each default.
+- `markets-engine`: a login the server refuses at start (a wrong password or an unknown role,
+  no such database, no right to connect) stops it with exit status 1 and the server's message,
+  instead of being retried as an unreachable server is.
+- Breaking (Rust): `market_service::Database::new` takes the statement deadline, and
+  `Database::connect` returns a `market_service::ConnectError`.
+
 ## [0.3.1] - 2026-12-19
 
 - Both collectors leave the feeds' daily archives (`<MIC>-<pre|post>-<YYYY-MM-DD>.csv.gz`) out of the files to
