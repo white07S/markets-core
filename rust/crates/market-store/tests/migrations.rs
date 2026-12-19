@@ -25,7 +25,7 @@ fn timescaledb_migrations() -> Result {
     migrate(&mut tx)?;
     check(
         &mut tx,
-        "SELECT count(*) = 7 AND min(version) = 2 AND max(version) = 8 FROM ingestion.schema_version",
+        "SELECT count(*) = 8 AND min(version) = 2 AND max(version) = 9 FROM ingestion.schema_version",
     )?;
     check(&mut tx, "SELECT count(*) = 4 FROM ingestion.source_rows")?;
     // Force conversion without waiting for a background job. Exercise the
@@ -90,8 +90,8 @@ fn verify_refusals(tx: &mut Transaction<'_>) -> Result {
             "ChecksumMismatch(3)",
         ),
         (
-            "DELETE FROM ingestion.schema_version WHERE version = 8",
-            "Pending(8)",
+            "DELETE FROM ingestion.schema_version WHERE version = 9",
+            "Pending(9)",
         ),
     ] {
         let mut savepoint = tx.transaction()?;
@@ -452,7 +452,7 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
             refused(tx, record, denied)?;
             refused(tx, "UPDATE ingestion.heads SET verified = 1", denied)?;
         }
-        // Chunks are dropped only through market.evict_day (migration 8), by the eviction role.
+        // Chunks are dropped only through market.evict_day (migration 9), by the eviction role.
         refused(tx, drop_quote, denied)?;
         if role == "markets_evict" {
             evict(tx)?;
@@ -466,11 +466,13 @@ fn privileges(tx: &mut Transaction<'_>) -> Result {
 }
 
 /// The quote of 1969-12-31 (UTC day -1) is batch 1's, of the release ending at 1 (B), recorded
-/// with no file: eviction refuses the day until the release records the file holding it.
+/// with no file: eviction refuses the day until the release records the file holding it, and
+/// that file's version under retention.
 const EVICT_QUOTE_DAY: &str = "SELECT * FROM market.evict_day(-1, 1)";
 
 fn evict(tx: &mut Transaction<'_>) -> Result {
     let refusal = &SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
+    let denied = &SqlState::INSUFFICIENT_PRIVILEGE;
     refused(tx, EVICT_QUOTE_DAY, refusal)?;
     // B is batch 1, not 2.
     refused(tx, "SELECT * FROM market.evict_day(-1, 2)", refusal)?;
@@ -480,6 +482,29 @@ fn evict(tx: &mut Transaction<'_>) -> Result {
              VALUES (1, 'quote_events', -1, 'archive/data/quote_events/example.parquet', 1, 10, repeat('0', 64));
          SET LOCAL ROLE markets_evict",
     )?;
+    // The file has no version recorded under retention: nothing the caller says changes that,
+    // since only the publisher may record it.
+    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    let retain = |days: i64| {
+        format!(
+            "UPDATE ingestion.release_files SET version_id = 'v1', lock_mode = 'GOVERNANCE',
+                    retained_until_ns = (extract(epoch FROM now()) * 1e9)::bigint + {days} * 86400000000000"
+        )
+    };
+    refused(tx, &retain(30), denied)?;
+    check(tx, "SELECT count(*) = 1 FROM market.quote_events")?;
+    // Retention ending within a day is not enough.
+    tx.batch_execute(&format!(
+        "RESET ROLE; SET LOCAL ROLE markets_publish; {}",
+        retain(0)
+    ))?;
+    tx.batch_execute("RESET ROLE; SET LOCAL ROLE markets_evict")?;
+    refused(tx, EVICT_QUOTE_DAY, refusal)?;
+    tx.batch_execute(&format!(
+        "RESET ROLE; SET LOCAL ROLE markets_publish; {}",
+        retain(30)
+    ))?;
+    tx.batch_execute("RESET ROLE; SET LOCAL ROLE markets_evict")?;
     let dropped: Vec<(String, i64)> = tx
         .query(EVICT_QUOTE_DAY, &[])?
         .iter()

@@ -1113,16 +1113,49 @@ fn archive_unavailable() {
     });
 }
 
-/// One object of [`MemoryS3`]: its bytes and its `x-amz-meta-*` headers.
+/// One object of [`MemoryS3`]: its bytes, its `x-amz-meta-*` headers and its Object Lock
+/// retention (mode and end, as the PUT `?retention` gave them).
 struct Stored {
     body: Vec<u8>,
     metadata: Vec<(String, String)>,
+    retention: Option<(String, String)>,
+}
+
+/// The mode and the end of an Object Lock retention, from a PutObjectRetention body.
+fn retention(body: &[u8]) -> (String, String) {
+    let mut reader = quick_xml::Reader::from_reader(body);
+    let (mut inside, mut mode, mut until) = (None, String::new(), String::new());
+    let mut buf = Vec::new();
+    loop {
+        let event = reader.read_event_into(&mut buf).unwrap();
+        if let quick_xml::events::Event::Start(start) = &event {
+            inside = Some(String::from_utf8(start.local_name().as_ref().to_vec()).unwrap());
+        } else if let quick_xml::events::Event::Text(text) = &event {
+            let text = std::str::from_utf8(text).unwrap().to_owned();
+            match inside.as_deref() {
+                Some("Mode") => mode = text,
+                Some("RetainUntilDate") => until = text,
+                Some(_) | None => {}
+            }
+        } else if let quick_xml::events::Event::End(_) = &event {
+            inside = None;
+        } else if let quick_xml::events::Event::Eof = &event {
+            break;
+        }
+        buf.clear();
+    }
+    assert!(
+        !mode.is_empty() && !until.is_empty(),
+        "a retention with a mode and an end"
+    );
+    (mode, until)
 }
 
 /// An S3-compatible bucket held in memory on the loopback interface, for `markets-archive`,
 /// `markets-evict` (botocore and DuckDB) and `market_archive::S3`: PUT (with `If-None-Match`),
-/// HEAD, GET with or without a range, and ListObjectsV2 under a prefix, path style, signatures
-/// not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
+/// HEAD, GET with or without a range, ListObjectsV2 under a prefix, and PutObjectRetention
+/// (Object Lock, stated on HEAD and GET), each object with one version (`?versionId=`), path
+/// style, signatures not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
 /// the MD5 of the bytes (as `python/tests/fake_s3.py`).
 struct MemoryS3 {
     port: u16,
@@ -1157,6 +1190,11 @@ impl MemoryS3 {
         format!("\"{hex}\"")
     }
 
+    /// The id of the one version of an object.
+    fn version(body: &[u8]) -> String {
+        format!("v{}", Self::etag(body).trim_matches('"'))
+    }
+
     fn header(name: &str, value: &str) -> tiny_http::Header {
         tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
     }
@@ -1174,6 +1212,10 @@ impl MemoryS3 {
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let bucket = format!("/{}", Self::BUCKET);
         let method = request.method().clone();
+        // One version per key (the archive never overwrites one), named by its bytes.
+        let asked = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(name, _)| name == "versionId")
+            .map(|(_, value)| value.into_owned());
         let field = |request: &tiny_http::Request, name: &str| {
             request
                 .headers()
@@ -1235,6 +1277,17 @@ impl MemoryS3 {
                 }
                 let mut body = Vec::new();
                 io::Read::read_to_end(request.as_reader(), &mut body).unwrap();
+                if url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == "retention") {
+                    let found = objects
+                        .lock()
+                        .unwrap()
+                        .get_mut(&key)
+                        .filter(|stored| asked.as_ref().is_none_or(|v| *v == Self::version(&stored.body)))
+                        .map(|stored| stored.retention = Some(retention(&body)))
+                        .is_some();
+                    let status = if found { 200 } else { 404 };
+                    return Self::reply(request, status, Vec::new(), Vec::new());
+                }
                 let metadata = request
                     .headers()
                     .iter()
@@ -1244,7 +1297,7 @@ impl MemoryS3 {
                             .map(|name| (name.to_owned(), h.value.as_str().to_owned()))
                     })
                     .collect();
-                let etag = Self::etag(&body);
+                let (etag, version) = (Self::etag(&body), Self::version(&body));
                 {
                     let mut objects = objects.lock().unwrap();
                     if field(&request, "If-None-Match").as_deref() == Some("*") && objects.contains_key(&key)
@@ -1257,15 +1310,33 @@ impl MemoryS3 {
                             Vec::new(),
                         );
                     }
-                    objects.insert(key, Stored { body, metadata });
+                    objects.insert(
+                        key,
+                        Stored {
+                            body,
+                            metadata,
+                            retention: None,
+                        },
+                    );
                 }
-                Self::reply(request, 200, Vec::new(), vec![Self::header("ETag", &etag)]);
+                Self::reply(
+                    request,
+                    200,
+                    Vec::new(),
+                    vec![
+                        Self::header("ETag", &etag),
+                        Self::header("x-amz-version-id", &version),
+                    ],
+                );
             }
             tiny_http::Method::Head | tiny_http::Method::Get => {
                 let range = field(&request, "Range");
                 let (status, body, headers) = {
                     let objects = objects.lock().unwrap();
-                    let Some(stored) = objects.get(&key) else {
+                    let Some(stored) = objects
+                        .get(&key)
+                        .filter(|stored| asked.as_ref().is_none_or(|v| *v == Self::version(&stored.body)))
+                    else {
                         drop(objects);
                         return Self::reply(
                             request,
@@ -1277,6 +1348,7 @@ impl MemoryS3 {
                     let length = stored.body.len();
                     let mut headers = vec![
                         Self::header("ETag", &Self::etag(&stored.body)),
+                        Self::header("x-amz-version-id", &Self::version(&stored.body)),
                         Self::header("Last-Modified", "Mon, 05 Jan 2026 00:00:00 GMT"),
                         Self::header("Accept-Ranges", "bytes"),
                     ];
@@ -1286,6 +1358,10 @@ impl MemoryS3 {
                             .iter()
                             .map(|(name, value)| Self::header(&format!("x-amz-meta-{name}"), value)),
                     );
+                    if let Some((mode, until)) = &stored.retention {
+                        headers.push(Self::header("x-amz-object-lock-mode", mode));
+                        headers.push(Self::header("x-amz-object-lock-retain-until-date", until));
+                    }
                     match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
                         Some(range) if method == tiny_http::Method::Get => {
                             let (start, end) = range.split_once('-').unwrap();
@@ -1341,7 +1417,7 @@ fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Op
             "[database]\nurl = \"{url}\"\n{password_env}\
              [s3]\nbucket = \"{}\"\nendpoint = \"{}\"\nregion = \"us-east-1\"\n\
              access_key_id_env = \"DRILL_S3_KEY_ID\"\nsecret_access_key_env = \"DRILL_S3_SECRET\"\n\
-             [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\n\
+             [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\nretain_days = 30\n\
              [evict]\nurl = \"{url}&options=-c%20role%3Dmarkets_evict\"\n{password_env}\
              keep_days = 1\nlock_timeout_seconds = 120\n",
             MemoryS3::BUCKET,
@@ -1447,12 +1523,14 @@ fn eviction_interrupted() {
         eprintln!("{}: {status}\n{said}", log.display());
         (status, said)
     };
+    // Only recording the eviction waits for ingestion.evictions: the day's chunks are dropped by
+    // then, in the eviction's transaction.
     let evictor_waiting = |admin: &mut Client| -> bool {
         admin
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity
-                  WHERE datname = $1 AND application_name = 'markets-evict' AND wait_event_type = 'Lock'
-                    AND query LIKE '%evict_day%'",
+                "SELECT count(*) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid AND NOT l.granted
+                  WHERE a.datname = $1 AND a.application_name = 'markets-evict'
+                    AND l.relation = 'ingestion.evictions'::regclass",
                 &[&SCRATCH],
             )
             .unwrap()
