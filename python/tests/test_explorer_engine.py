@@ -565,3 +565,19 @@ def test_the_rows_of_an_evicted_day_are_refused(store, apis):
         with psycopg.connect(url, autocommit=True) as c, c.transaction():
             c.execute("DELETE FROM ingestion.evictions")
             c.execute("DELETE FROM ingestion.releases")
+
+
+def test_an_engine_only_database_has_no_names_and_still_answers(store):
+    """Without the collector's tables (here: without the right to read its `instruments`), the
+    ranking comes without names rather than failing."""
+    url, _, tmp = store
+    with psycopg.connect(url, autocommit=True) as c:
+        c.execute("REVOKE SELECT ON instruments FROM markets_read")
+    try:
+        _, reader, _ = store
+        with client(tmp, url, reader) as engine:
+            items = engine.get(f"/api/feeds/lse-pre/day?day={DAY}").json()["instruments"]["items"]
+            assert items and all(i["name"] is None for i in items)
+    finally:
+        with psycopg.connect(url, autocommit=True) as c:
+            c.execute("GRANT SELECT ON instruments TO markets_read")

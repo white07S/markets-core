@@ -67,8 +67,9 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
             if not names:
                 names.append(
                     conn.execute(
-                        "SELECT to_regclass('public.instruments') IS NOT NULL"
-                        " AND has_table_privilege('public.instruments', 'SELECT') AS ok"
+                        # CASE: an AND may evaluate the privilege of a table that is not there.
+                        "SELECT CASE WHEN to_regclass('public.instruments') IS NULL THEN false"
+                        " ELSE has_table_privilege('public.instruments', 'SELECT') END AS ok"
                     ).fetchone()["ok"]
                 )
             with conn.transaction():
