@@ -39,6 +39,36 @@ CREATE INDEX ON market.trade_lifecycle (feed_id, transaction_id) WHERE transacti
 CREATE INDEX ON market.trade_lifecycle (series_id, bar_ns) WHERE status = 'effective';
 CREATE INDEX ON market.trade_lifecycle (series_id, at_ns) WHERE status = 'effective';
 
+-- The latest trade is a report as stored: without a price it keeps its unit and
+-- notation, and need not give a reason. Replace the two v2 checks it copied from
+-- the trade columns, as migration 3 did on the event tables.
+DO $$
+DECLARE
+    stale text;
+    dropped integer := 0;
+BEGIN
+    FOR stale IN
+        SELECT conname FROM pg_catalog.pg_constraint
+         WHERE conrelid = 'serving_v2.latest_trade'::regclass AND contype = 'c'
+           AND (pg_catalog.pg_get_constraintdef(oid) LIKE '%(price_unit IS NULL)%'
+                OR pg_catalog.pg_get_constraintdef(oid) LIKE '%num_nonnulls(price, missing_price) = 1%')
+    LOOP
+        EXECUTE format('ALTER TABLE serving_v2.latest_trade DROP CONSTRAINT %I', stale);
+        dropped := dropped + 1;
+    END LOOP;
+    IF dropped <> 2 THEN
+        RAISE EXCEPTION 'expected two v2 trade price checks on serving_v2.latest_trade, found %', dropped;
+    END IF;
+    ALTER TABLE serving_v2.latest_trade
+        ADD CONSTRAINT trade_price CHECK (num_nonnulls(price, missing_price) <= 1),
+        ADD CONSTRAINT trade_report CHECK (
+            coalesce(published_ns, executed_ns) IS NOT NULL
+            AND (lifecycle = 'new' OR transaction_id IS NOT NULL)
+            AND flags IS NOT NULL AND array_position(flags, NULL) IS NULL
+            AND (lifecycle = 'cancel') = ('CANC' = ANY(flags))
+            AND (lifecycle = 'amend') = ('AMND' = ANY(flags)));
+END $$;
+
 -- The latest quote is replaced only by a later one in the full ordering key.
 ALTER TABLE serving_v2.latest_quote ADD COLUMN source_sequence market.source_sequence;
 -- A day's breakdown carries the latest availability of the bars it sums.
