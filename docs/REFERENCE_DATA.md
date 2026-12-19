@@ -582,7 +582,8 @@ and a fact's `known` when it is left out. Everything else is one check, run at c
 the end of each statement under `SET CONSTRAINTS ALL IMMEDIATE`) on the rows as they then stand;
 foreign keys and "one at a time" constraints are `DEFERRABLE INITIALLY DEFERRED` too. As a
 transaction writes, each row adds to the transaction's queue (`ref.pending_check`, which only the
-check reads and writes) what it may have changed: the decision, the fact as written, the ISIN,
+check reads and writes, through two trigger functions that run as the schema's owner, only on
+`ref`'s tables, and that no other role may attach to a table) what it may have changed: the decision, the fact as written, the ISIN,
 listing, venue or feed convention whose links it bears on, the series link itself
 (`ref.row_entries`). The check locks what the queued entries are validated under, in one order
 ("Concurrent writers", below), then validates each entry once, however many rows queued it. A
@@ -695,7 +696,9 @@ neither deadlocks. When each check locked as it met its row, two transactions th
 to two listings in opposite orders could each hold one lock and wait for the other, and one was
 refused. A writer that runs the check early (per statement, or one kind by name) locks, at each
 run, what has been queued since the last, in the same order; across runs its locks follow its
-statements, as row locks do. The Python suite tests this with two connections, for a listing
+statements, as row locks do. An entry is locked only once every row its locks follow from is
+written (a link's series, instrument and listing): a link written before its instrument cannot
+have the lock of the convention its instrument's class needs counted as taken. The Python suite tests this with two connections, for a listing
 correction, a venue correction and an ISIN assignment, and with three for the lock order. The
 queue costs a little on every row: a bulk load checked at commit takes about a fifth longer than
 with the per-row checks this design replaced, and one checked per statement about two thirds

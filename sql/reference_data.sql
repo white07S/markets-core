@@ -1417,59 +1417,6 @@ BEGIN
 END
 $$;
 
--- The locks an entry of the queue is validated under: whatever a concurrent writer could be
--- changing that its own check reads, so that a check run early by name is covered too. A
--- concurrent writer's check over the same ISIN, listing, venue, feed convention or instrument
--- relationship takes the same lock, so one waits for the other and then, in READ COMMITTED,
--- reads what it committed. Reads only rows that never change (series,
--- listings, venues, instruments, notation_class), so the locks are known before any is taken.
-CREATE OR REPLACE FUNCTION ref.check_lock_keys(e ref.pending_check) RETURNS SETOF text
-LANGUAGE plpgsql STABLE AS $$
-DECLARE cur ref.series_link; s ref.series; l ref.listing; v ref.venue; n record;
-BEGIN
-    CASE e.kind
-    WHEN 'isin' THEN RETURN NEXT 'ref.isin:' || (e.key->>'isin');
-    WHEN 'link_isin' THEN
-        SELECT * INTO s FROM ref.series WHERE series_id = (e.key->>'series_id')::bigint;
-        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', e.key->>'series_id')); END IF;
-        RETURN NEXT 'ref.isin:' || s.isin;
-    WHEN 'listing' THEN RETURN NEXT 'ref.listing:' || (e.key->>'listing_id');
-    WHEN 'venue' THEN RETURN NEXT 'ref.venue:' || (e.key->>'venue_id');
-    WHEN 'conventions' THEN
-        RETURN NEXT format('ref.feed_convention:%s:%s:%s', e.key->>'feed', e.key->>'field', e.key->>'reported');
-    WHEN 'relationships' THEN
-        RETURN NEXT format('ref.instrument_relationship:%s:%s', e.key->>'instrument_id', e.key->>'kind');
-    WHEN 'scope' THEN
-        SELECT l2.* INTO l FROM ref.identifier i JOIN ref.listing l2 ON l2.listing_id = i.listing_id
-         WHERE i.identifier_id = (e.key->>'identifier_id')::bigint;
-        IF NOT FOUND THEN
-            PERFORM ref.missing(format('listing %s', (SELECT listing_id FROM ref.identifier
-                                                       WHERE identifier_id = (e.key->>'identifier_id')::bigint)));
-        END IF;
-        RETURN NEXT 'ref.venue:' || l.venue_id;
-    WHEN 'link' THEN
-        -- Its ISIN's assignments and its listing's periods, which its basis relies on; the venue's
-        -- details, when the series names another MIC than the line's; the conventions it needs.
-        cur := ref.current_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
-        SELECT * INTO s FROM ref.series WHERE series_id = cur.series_id;
-        IF NOT FOUND THEN PERFORM ref.missing(format('series %s', cur.series_id)); END IF;
-        RETURN NEXT 'ref.isin:' || s.isin;
-        IF cur.listing_id IS NOT NULL THEN
-            RETURN NEXT 'ref.listing:' || cur.listing_id;
-            SELECT * INTO l FROM ref.listing WHERE listing_id = cur.listing_id;
-            IF NOT FOUND THEN PERFORM ref.missing(format('listing %s', cur.listing_id)); END IF;
-            SELECT * INTO v FROM ref.venue WHERE venue_id = l.venue_id;
-            IF NOT FOUND THEN PERFORM ref.missing(format('venue %s', l.venue_id)); END IF;
-            IF s.mic IS NOT NULL AND s.mic <> v.mic THEN RETURN NEXT 'ref.venue:' || l.venue_id; END IF;
-        END IF;
-        FOR n IN SELECT * FROM ref.link_conventions_needed(cur) LOOP
-            RETURN NEXT format('ref.feed_convention:%s:%s:%s', n.feed, n.field, n.reported);
-        END LOOP;
-    ELSE NULL;
-    END CASE;
-END
-$$;
-
 -- The entries of the given kinds that one row stands for in the queue: the row as written (r),
 -- by an INSERT or an UPDATE (p_op) on table p_table, with its `valid` and `known` where an entry
 -- needs them. The kinds, and what each validates:
@@ -1532,8 +1479,13 @@ $$;
 -- role that may write the queue.
 CREATE OR REPLACE FUNCTION ref.queue_check() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v daterange; k tstzrange; row_no bigint := nextval('ref.pending_check_row');
+DECLARE v daterange; k tstzrange; row_no bigint;
 BEGIN
+    IF TG_TABLE_SCHEMA <> 'ref' THEN    -- it acts as the owner: only on ref's own tables
+        RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege',
+            MESSAGE = format('the commit check runs only on the tables of schema ref, not on %I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME);
+    END IF;
+    row_no := nextval('ref.pending_check_row');
     -- Read as typed values, never through text; only a table that has the column is asked.
     IF 'link' = ANY (TG_ARGV) THEN v := NEW.valid; END IF;
     IF 'fact' = ANY (TG_ARGV) THEN k := NEW.known; END IF;
@@ -1581,6 +1533,10 @@ BEGIN
         cur := ref.current_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
         SELECT * INTO s FROM ref.series WHERE series_id = cur.series_id;
         IF NOT FOUND THEN PERFORM ref.missing(format('series %s', cur.series_id)); END IF;
+        -- The conventions it needs follow from its instrument's class.
+        IF NOT EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = cur.instrument_id) THEN
+            PERFORM ref.missing(format('instrument %s', cur.instrument_id));
+        END IF;
         RETURN NEXT 'ref.isin:' || s.isin;
         IF cur.listing_id IS NOT NULL THEN
             RETURN NEXT 'ref.listing:' || cur.listing_id;
@@ -1598,6 +1554,31 @@ BEGIN
 END
 $$;
 
+-- Whether every row an entry's locks are worked out from is written (ref.check_lock_keys would
+-- raise otherwise): a series, an instrument, a listing and its venue. An entry that is not ready
+-- stays unlocked until it is, or until its own check runs and fails for the missing row.
+CREATE OR REPLACE FUNCTION ref.check_lock_ready(e ref.pending_check) RETURNS boolean
+LANGUAGE plpgsql STABLE AS $$
+DECLARE cur ref.series_link;
+BEGIN
+    CASE e.kind
+    WHEN 'link_isin' THEN
+        RETURN EXISTS (SELECT 1 FROM ref.series WHERE series_id = (e.key->>'series_id')::bigint);
+    WHEN 'scope' THEN
+        RETURN EXISTS (SELECT 1 FROM ref.identifier i JOIN ref.listing l ON l.listing_id = i.listing_id
+                        WHERE i.identifier_id = (e.key->>'identifier_id')::bigint);
+    WHEN 'link' THEN
+        cur := ref.current_link((e.key->>'series_id')::bigint, e.valid, lower(e.known));
+        RETURN EXISTS (SELECT 1 FROM ref.series WHERE series_id = cur.series_id)
+           AND EXISTS (SELECT 1 FROM ref.instrument WHERE instrument_id = cur.instrument_id)
+           AND (cur.listing_id IS NULL
+                OR EXISTS (SELECT 1 FROM ref.listing l JOIN ref.venue v ON v.venue_id = l.venue_id
+                            WHERE l.listing_id = cur.listing_id));
+    ELSE RETURN true;
+    END CASE;
+END
+$$;
+
 -- The commit check. One function, wired as the deferred constraint triggers g90_<check> (below),
 -- each of which validates the kinds of entries its arguments name. It fires once for each row
 -- written, at commit, and
@@ -1605,9 +1586,12 @@ $$;
 --      queue; none, when another row's firing has validated them already;
 --   2. when one of them is not locked yet, locks what the entries not locked yet of its row, and
 --      of every row written after it, are validated under (ref.check_lock_keys), each key once,
---      in ascending order of its 64-bit lock id. At commit the first firing finds every entry and
---      takes every lock, so two writers checking at commit take their locks in the same order and
---      never deadlock on them;
+--      in ascending order of its 64-bit lock id. Its own entries fail for a row they need that is
+--      not written yet; another row's entry in that state stays unlocked (ref.check_lock_ready)
+--      until a later run, so a check run early is not refused for what it does not check. At
+--      commit, every row being written, the first firing finds every entry and takes every lock,
+--      so two writers checking at commit take their locks in the same order and never deadlock
+--      on them;
 --   3. takes its entries from the queue (a failure puts them back: the error undoes the statement,
 --      or the transaction) and validates each, in the order written, on the rows as they now
 --      stand.
@@ -1619,6 +1603,10 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE me xid8 := pg_current_xact_id(); v daterange; k tstzrange; x record;
         e ref.pending_check; taken ref.pending_check[] := '{}'; low bigint; lock_id bigint; v_isin text;
 BEGIN
+    IF TG_TABLE_SCHEMA <> 'ref' THEN    -- it acts as the owner: only on ref's own tables
+        RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege',
+            MESSAGE = format('the commit check runs only on the tables of schema ref, not on %I.%I', TG_TABLE_SCHEMA, TG_TABLE_NAME);
+    END IF;
     IF 'link' = ANY (TG_ARGV) THEN v := NEW.valid; END IF;
     IF 'fact' = ANY (TG_ARGV) OR 'link' = ANY (TG_ARGV) THEN k := NEW.known; END IF;
     -- One delete by the whole key per entry: the queue's index holds every entry the transaction
@@ -1641,8 +1629,9 @@ BEGIN
     -- transaction ends.
     IF low IS NOT NULL THEN
         FOR lock_id IN
-            WITH fresh AS (UPDATE ref.pending_check SET locked = true
-                            WHERE xact = me AND NOT locked AND row_seq >= low RETURNING *),
+            WITH fresh AS (UPDATE ref.pending_check p SET locked = true
+                            WHERE p.xact = me AND NOT p.locked AND p.row_seq >= low AND ref.check_lock_ready(p)
+                            RETURNING p.*),
                  todo AS (SELECT ROW(f.seq, f.xact, f.row_seq, f.kind, f.key, f.valid, f.known, f.locked)::ref.pending_check AS t
                             FROM fresh f
                           UNION ALL
@@ -1676,6 +1665,9 @@ BEGIN
     RETURN NULL;
 END
 $$;
+-- Both run as the owner, so nobody else may put them on a table: by default every role could,
+-- on a table of its own (a temporary one, say), and run its own code through them as the owner.
+REVOKE EXECUTE ON FUNCTION ref.queue_check(), ref.run_checks() FROM PUBLIC;
 
 -- Foreign keys and the "one at a time" (exclusion) constraints are deferred to commit like the
 -- guards, so a fact may come before its anchor, a corrected row before the closing of the row it
