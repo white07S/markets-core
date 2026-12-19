@@ -104,7 +104,8 @@ The full design is [REFERENCE_DATA.md](REFERENCE_DATA.md). In short:
 
 An absent publication time stays unknown; an estimate is labelled as one. `available_at` carries
 its method: **observed** (the first catalogue response that listed the file, an upper bound on
-the listing) when a file is taken in live, otherwise **estimated** by the rule
+the listing, recorded in the landing area so a restart keeps it) when a collector saw the file
+listed before taking it in, otherwise **estimated** by the rule
 `dmd-minute-plus-delay` v1 (the end of the file's minute plus the feed's delay), since a later
 listing cannot be excluded. A listing before the minute's start plus the delay, or after the
 estimate, raises an alert. File membership is kept, not rebuilt from row times: a few rows fall

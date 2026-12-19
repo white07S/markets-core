@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::Path;
 
-use market_core::{FeedId, FileName, Sha256};
+use market_core::{FeedId, FileName, Sha256, UtcNanos};
 use market_ingest::{FileDate, Landing, LandingError};
 
 const NAME: &str = "XLON-pre-2026-01-05T10_00.csv";
@@ -345,4 +345,65 @@ fn a_record_that_cannot_be_read_now_is_an_error_to_retry_not_damage() {
     assert!(matches!(error, LandingError::Io { .. }), "{error:?}");
     fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(Landing::read(&found).unwrap().1.to_string(), ABC);
+}
+
+#[test]
+fn the_first_listing_recorded_stays_and_is_found_again_for_the_first_version() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let (first, later) = (UtcNanos::from_nanos(1_000), UtcNanos::from_nanos(2_000));
+    assert_eq!(
+        landing.first_listed(&feed(), date(), &name(), first).unwrap(),
+        first
+    );
+    assert_eq!(
+        landing.first_listed(&feed(), date(), &name(), later).unwrap(),
+        first
+    );
+    let record = root.path().join(".listed/lse-pre/2026-01-05").join(NAME);
+    assert_eq!(fs::read_to_string(&record).unwrap(), "1000\n");
+    assert!(
+        listing(record.parent().unwrap())
+            .iter()
+            .all(|entry| entry == NAME),
+        "no temporary left"
+    );
+
+    // The kept first version finds it; an alternate version, published later, does not.
+    landing.keep(&feed(), date(), &name(), b"abc").unwrap();
+    landing.keep(&feed(), date(), &name(), b"abd").unwrap();
+    let scan = landing.scan(&feed()).unwrap();
+    let found: Vec<_> = scan
+        .found
+        .iter()
+        .map(|found| landing.listed(&feed(), found).unwrap())
+        .collect();
+    assert_eq!(found, vec![Some(first), None]);
+    // Not listed: no record.
+    let other = FileName::parse("XLON-pre-2026-01-05T10_01.csv").unwrap();
+    let unlisted = market_ingest::Found {
+        date: date(),
+        name: other,
+        path: root
+            .path()
+            .join("lse-pre/2026-01-05/XLON-pre-2026-01-05T10_01.csv"),
+        expected: None,
+    };
+    assert_eq!(landing.listed(&feed(), &unlisted).unwrap(), None);
+}
+
+#[test]
+fn a_damaged_listing_record_is_an_error_and_left_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let folder = root.path().join(".listed/lse-pre/2026-01-05");
+    fs::create_dir_all(&folder).unwrap();
+    for damaged in ["", "-5\n", "soon\n", "12 34\n"] {
+        fs::write(folder.join(NAME), damaged).unwrap();
+        let error = landing
+            .first_listed(&feed(), date(), &name(), UtcNanos::from_nanos(1))
+            .unwrap_err();
+        assert!(matches!(error, LandingError::Io { .. }), "{damaged:?}: {error}");
+        assert_eq!(fs::read_to_string(folder.join(NAME)).unwrap(), damaged);
+    }
 }

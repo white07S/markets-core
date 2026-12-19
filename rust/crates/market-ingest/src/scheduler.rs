@@ -96,9 +96,10 @@ pub struct Version<'a> {
     pub key: &'a FileVersionKey,
     /// When this system first held its bytes.
     pub received: ReceivedAt,
-    /// When a catalogue response that listed the file was read, if this run read one before
-    /// taking the file on: an upper bound on the moment it was listed. `None` for a file taken
-    /// from the landing area at start, whose listing this run did not see.
+    /// When the first catalogue response that listed the file was read, if one was seen before
+    /// the file was taken on, by this run or by an earlier one that recorded it in the landing
+    /// area: an upper bound on the moment it was listed. `None` for a file whose listing was
+    /// never recorded (one kept before listing records, or an alternate version).
     pub listed: Option<UtcNanos>,
     /// The bytes as kept, which the outcome was parsed from.
     pub bytes: &'a [u8],
@@ -276,9 +277,10 @@ pub struct Scheduler<'a, A, L, C> {
     limits: Limits,
     queue: ByteQueue<Item>,
     discovered: Mutex<BTreeMap<FeedId, UtcNanos>>,
-    /// When this run first saw each listed file in a catalogue response, so a download retried
-    /// at a later round keeps the first time. Forgotten with the catalogue's own entry, so it
-    /// stays the size of the catalogue; a restart starts it afresh.
+    /// When each listed file was first seen in a catalogue response, so a download retried at a
+    /// later round keeps the first time: read from the landing area's listing record (which a
+    /// restart keeps) at its first listing in this run, then held here. Forgotten with the
+    /// catalogue's own entry, so it stays the size of the catalogue.
     first_listed: Mutex<HashMap<(usize, FileDate, FileName), UtcNanos>>,
     /// Held for the length of a run: one run at a time.
     running: Mutex<()>,
@@ -467,12 +469,18 @@ where
             }
             for found in scan.found {
                 lock(queued).insert((index, found.date, found.name.clone()));
+                // Seen listed by an earlier run, if it recorded that; without a record the
+                // availability is estimated. A record that cannot be read is reported.
+                let listed = self.landing.listed(&source.feed, &found).unwrap_or_else(|error| {
+                    Self::fail(report, &source.feed, Some(&found.name), Stage::Recover, error);
+                    None
+                });
                 let again = Again {
                     source: index,
                     bytes: kept_size(&found),
                     found,
                     received: None,
-                    listed: None,
+                    listed,
                 };
                 self.take_on(again.bytes);
                 if self.requeue(again, queue, report, retry) {
@@ -606,7 +614,7 @@ where
                             bytes: kept_size(&found),
                             found,
                             received: None,
-                            listed: Some(self.first_listed(&key, discovered_at)),
+                            listed: Some(self.first_listed(&source.feed, &key, discovered_at, report)),
                         };
                         // Taken on by this run from here: queued now, or retried each round.
                         lock(queued).insert(key);
@@ -614,7 +622,7 @@ where
                         self.requeue(again_item, queue, report, again);
                     }
                     Ok(None) => {
-                        let first = self.first_listed(&key, discovered_at);
+                        let first = self.first_listed(&source.feed, &key, discovered_at, report);
                         work.push((index, listing, first));
                     }
                     Err(error) => Self::fail(report, &source.feed, Some(&listing.name), Stage::Land, error),
@@ -695,9 +703,28 @@ where
         }
     }
 
-    /// The time this run first saw `key` listed, `now` if this is the first time.
-    fn first_listed(&self, key: &(usize, FileDate, FileName), now: UtcNanos) -> UtcNanos {
-        *lock(&self.first_listed).entry(key.clone()).or_insert(now)
+    /// The time `key` was first seen listed: held by this run, else recorded in the landing
+    /// area by this or an earlier run, else `now`, recorded there. A record that cannot be read
+    /// or written is reported once, and this run keeps `now`.
+    fn first_listed(
+        &self,
+        feed: &FeedId,
+        key: &(usize, FileDate, FileName),
+        now: UtcNanos,
+        report: &Mutex<Report>,
+    ) -> UtcNanos {
+        if let Some(listed) = lock(&self.first_listed).get(key) {
+            return *listed;
+        }
+        let (_, date, name) = key;
+        let listed = self
+            .landing
+            .first_listed(feed, *date, name, now)
+            .unwrap_or_else(|error| {
+                Self::fail(report, feed, Some(name), Stage::Discover, error);
+                now
+            });
+        *lock(&self.first_listed).entry(key.clone()).or_insert(listed)
     }
 
     /// Downloads, keeps and queues one file; true once it is queued.

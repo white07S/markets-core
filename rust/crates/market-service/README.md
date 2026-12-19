@@ -15,8 +15,9 @@ http: /livez /readyz /metrics
   also uses.
 - **Ledger:** `StoreLedger` implements the scheduler's `Ledger` port over the batch ledger of
   `market-store`: each file version is committed once, with its events, their raw lines, its
-  rejections and its availability (observed at the catalogue listing the scheduler saw, or
-  estimated by `dmd-minute-plus-delay` v1 for a file found in the landing area at start).
+  rejections and its availability (observed at the first catalogue listing a collector run
+  recorded for it, this run's or an earlier one's, or estimated by `dmd-minute-plus-delay` v1
+  for a kept file with no listing record).
   Sessions come from a small pool; a session that failed is dropped, so a restarted database
   costs one failed commit, which the scheduler retries from the landing area.
 - **Projector:** `market_store::projector::project_next` one batch per transaction until Q

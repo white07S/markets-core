@@ -15,6 +15,10 @@ no stable API: a minor version may change any public item, and the entry says ho
 - `markets-engine`: a login the server refuses at start (a wrong password or an unknown role,
   no such database, no right to connect) stops it with exit status 1 and the server's message,
   instead of being retried as an unreachable server is.
+- `markets-engine` records when it first sees each file listed, in the landing area
+  (`<originals>/.listed/<feed>/<date>/<name>`), so a file downloaded, or kept and committed,
+  only after a restart keeps the time of its first listing as its observed availability,
+  instead of the restarted run's listing or an estimate.
 - The Python programs name an unknown feed in `collector.feeds` by its position (`item 2 is
   not a known feed`), as the engine does, instead of quoting it.
 - Breaking (Rust): `market_service::Database::new` takes the statement deadline, and

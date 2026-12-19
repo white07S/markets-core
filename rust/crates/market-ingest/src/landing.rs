@@ -22,6 +22,12 @@
 //! version without a record (kept by a version of either collector from before records) is read
 //! as it is. A record that cannot be read for now is an I/O error, tried again; only one that
 //! holds no digest is damage.
+//!
+//! **Listing records.** The first time a collector sees a file listed in its feed's catalogue,
+//! it records that time at `<root>/.listed/<feed>/<date>/<name>` (nanoseconds since the Unix
+//! epoch, decimal, one line; [`Landing::first_listed`]). The first record written stays, so a
+//! file downloaded only after a restart, or kept and committed only after one, keeps the time
+//! it was first seen listed rather than a later run's.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -157,6 +163,8 @@ pub struct Landing {
 
 /// The folder under the root that holds the digest records of first versions.
 const RECORDS: &str = ".sha256";
+/// The folder under the root that holds the times files were first seen listed.
+const LISTINGS: &str = ".listed";
 
 /// Makes temporary names unique within the process; the process id makes them unique between
 /// processes, and `create_new` catches anything else.
@@ -286,6 +294,57 @@ impl Landing {
         Ok(path)
     }
 
+    /// When `name` of `feed`, dated `date`, was first seen listed: the recorded time, or else
+    /// `now`, recorded durably first. Of two writers recording at once, the first record stays
+    /// and both get its time.
+    ///
+    /// # Errors
+    /// An unsafe path, a file system failure, or a record that holds no time (left in place).
+    pub fn first_listed(
+        &self,
+        feed: &FeedId,
+        date: FileDate,
+        name: &FileName,
+        now: UtcNanos,
+    ) -> Result<UtcNanos, LandingError> {
+        plain_component("file name", name.as_str())?;
+        let folder = self.records_folder(LISTINGS, feed, date)?;
+        let record = folder.join(name.as_str());
+        if let Some(listed) = listed_at(&record)? {
+            return Ok(listed);
+        }
+        create_dirs(&folder)?;
+        let folder = self.records_folder(LISTINGS, feed, date)?;
+        let (temporary, mut file) = temporary_file(&folder, name)?;
+        let written = file
+            .write_all(format!("{}\n", now.nanos()).as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(io_error(&temporary))
+            .and_then(|()| link(&temporary, &record));
+        let _ = fs::remove_file(&temporary);
+        if !written? {
+            // Another writer recorded it first.
+            return listed_at(&record)?.ok_or_else(|| io_error(&record)(io::ErrorKind::NotFound.into()));
+        }
+        sync_up(&folder)?;
+        Ok(now)
+    }
+
+    /// When the file `found` was first seen listed, if that was recorded
+    /// ([`Landing::first_listed`]). `None` for an alternate version: its bytes were published
+    /// after the name was first listed.
+    ///
+    /// # Errors
+    /// An unsafe path, a file system failure, or a record that holds no time.
+    pub fn listed(&self, feed: &FeedId, found: &Found) -> Result<Option<UtcNanos>, LandingError> {
+        if found.expected.is_some() {
+            return Ok(None);
+        }
+        plain_component("file name", found.name.as_str())?;
+        let folder = self.records_folder(LISTINGS, feed, found.date)?;
+        listed_at(&folder.join(found.name.as_str()))
+    }
+
     /// Every file kept for `feed`, for recovery after a restart. Temporary files (`.*`) are
     /// skipped: they are either being written now or the remains of a crash, never a kept file.
     ///
@@ -399,8 +458,14 @@ impl Landing {
     /// The folder of the digest records of `feed` on `date`. Its parts are checked as a kept
     /// file's are, and none of its folders may be a link.
     fn record_folder(&self, feed: &FeedId, date: FileDate) -> Result<PathBuf, LandingError> {
+        self.records_folder(RECORDS, feed, date)
+    }
+
+    /// The folder of `feed` on `date` in the record tree `tree` under the root. Its parts are
+    /// checked as a kept file's are, and none of its folders may be a link.
+    fn records_folder(&self, tree: &str, feed: &FeedId, date: FileDate) -> Result<PathBuf, LandingError> {
         plain_component("feed", feed.as_str())?;
-        let records = self.root.join(RECORDS);
+        let records = self.root.join(tree);
         let feed_folder = records.join(feed.as_str());
         let folder = feed_folder.join(date.to_string());
         for part in [&records, &feed_folder, &folder] {
@@ -500,6 +565,27 @@ fn recorded_at(record: &Path, file: &Path) -> Result<Option<Sha256>, LandingErro
     let text = std::str::from_utf8(&bytes).map_err(|_| damaged())?;
     let line = text.strip_suffix('\n').unwrap_or(text);
     Sha256::parse_hex(line).map(Some).map_err(|_| damaged())
+}
+
+/// The time the listing record at `record` holds; `None` without a record. One that is not a
+/// regular file holding a time is an error ([`io::ErrorKind::InvalidData`]), left in place.
+fn listed_at(record: &Path) -> Result<Option<UtcNanos>, LandingError> {
+    let damaged = || io_error(record)(io::Error::new(io::ErrorKind::InvalidData, "not a listing record"));
+    match fs::symlink_metadata(record) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(damaged()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(record)(error)),
+    }
+    let text = fs::read_to_string(record).map_err(io_error(record))?;
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    // Digits only: `parse` alone would take a sign.
+    if line.is_empty() || !line.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(damaged());
+    }
+    line.parse::<i64>()
+        .map(|nanos| Some(UtcNanos::from_nanos(nanos)))
+        .map_err(|_| damaged())
 }
 
 /// Whether `path` is a folder (false if absent); [`LandingError::Unsafe`] for a link or

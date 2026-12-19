@@ -422,10 +422,36 @@ fn a_crash_between_landing_and_parsing_loses_nothing_after_the_feed_forgot_the_f
     assert_eq!((report.recovered, report.committed), (6, 6));
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_each_committed_once(&ledger, 0..6);
-    // A recovered file's received time is when it was kept, not the restart's clock, and this run
-    // saw no listing of it.
+    // A recovered file's received time is when it was kept, not the restart's clock; its listing
+    // time is the one the first run recorded.
     assert!(ledger.received().iter().all(|r| r.utc().nanos() != NOW));
-    assert_eq!(ledger.listed(), vec![None; 6]);
+    assert_eq!(ledger.listed(), vec![Some(UtcNanos::from_nanos(NOW)); 6]);
+}
+
+#[test]
+fn a_file_downloaded_only_after_a_restart_keeps_the_time_it_was_first_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let landing = Landing::new(root.path());
+    let feed = Feed::new(0..1);
+    let ledger = FakeLedger::new(Fault::None);
+    let sources = [Source {
+        feed: feed.feed.id.clone(),
+        adapter: &feed,
+    }];
+    // The first run lists the file, fails to download it, and stops.
+    *feed.failing.lock().unwrap() = 1;
+    let first = Stepped(Mutex::new(NOW));
+    let report = Scheduler::new(&sources, &landing, &ledger, &first, Limits::default()).run(|_| false);
+    assert_eq!(report.landed, 0, "{report:?}");
+    // Restarted an hour later, it downloads and commits it.
+    let later = Stepped(Mutex::new(NOW + 3_600_000_000_000));
+    let report = Scheduler::new(&sources, &landing, &ledger, &later, Limits::default()).run(|_| false);
+    assert_eq!((report.landed, report.committed), (1, 1), "{report:?}");
+    assert_eq!(
+        ledger.listed(),
+        vec![Some(UtcNanos::from_nanos(NOW))],
+        "listed at the first run's catalogue read, not the restart's"
+    );
 }
 
 #[test]
