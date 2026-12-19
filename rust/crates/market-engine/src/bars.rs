@@ -513,38 +513,133 @@ pub type CurrencyKey = (Currency, Option<Notation>);
 /// One minute bar of a series, as day breakdowns read it.
 pub type SeriesBar<'a> = (SeriesId, &'a TradeBarKey, &'a TradeBar);
 
+/// The venue group a bar of `key` counts in: venue of execution, unit and notation. A bar
+/// without a venue counts in none.
+#[must_use]
+pub fn venue_key(key: &TradeBarKey) -> Option<VenueKey> {
+    key.venue
+        .clone()
+        .map(|venue| (venue, key.unit.clone(), key.notation))
+}
+
+/// The currency group a bar of `key` counts in: the price currency and the notation. A bar whose
+/// price has no currency counts in none.
+#[must_use]
+pub fn currency_key(key: &TradeBarKey) -> Option<CurrencyKey> {
+    match &key.unit {
+        PriceUnit::Currency(currency) => Some((currency.clone(), key.notation)),
+        PriceUnit::BookUnit | PriceUnit::NotReported => None,
+    }
+}
+
+/// An optional sum over bars, with how many bars give a value to it: absent exactly when none
+/// does, so a bar can be taken out again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counted {
+    /// The sum, absent when no bar gives a value.
+    pub sum: Option<Decimal>,
+    /// The bars that give a value.
+    pub bars: u64,
+}
+
+impl Counted {
+    fn add(&mut self, value: Option<Decimal>) -> Result<(), BarError> {
+        if let Some(value) = value {
+            self.sum = add(self.sum, Some(value))?;
+            self.bars = count(self.bars, 1)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, value: Option<Decimal>) -> Result<(), BarError> {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let sum = self.sum.ok_or(BarError::Count)?;
+        self.bars = self.bars.checked_sub(1).ok_or(BarError::Count)?;
+        self.sum = if self.bars == 0 {
+            None
+        } else {
+            Some(sum.checked_sub(value)?)
+        };
+        Ok(())
+    }
+}
+
+/// The additive part of a day's breakdown for one group: reports and the optional sums, which
+/// bars can be added to and taken out of. A sum's scale is the largest of the values that ever
+/// entered it; its value and whether it is absent are those of the bars it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DaySums {
+    /// Effective reports.
+    pub reports: u64,
+    /// Σ quantity.
+    pub quantity: Counted,
+    /// Σ quantity of priced reports.
+    pub priced_quantity: Counted,
+    /// Σ price × quantity.
+    pub price_quantity: Counted,
+    /// Σ cash turnover (monetary notation only).
+    pub cash_turnover: Counted,
+}
+
+impl DaySums {
+    /// Adds a bar.
+    ///
+    /// # Errors
+    /// A sum that does not fit.
+    pub fn add(&mut self, bar: &TradeBar) -> Result<(), BarError> {
+        self.reports = count(self.reports, bar.reports)?;
+        self.quantity.add(bar.quantity)?;
+        self.priced_quantity.add(bar.priced_quantity)?;
+        self.price_quantity.add(bar.price_quantity)?;
+        self.cash_turnover.add(bar.cash_turnover)
+    }
+
+    /// Takes out a bar added before.
+    ///
+    /// # Errors
+    /// [`BarError::Count`] when the sums cannot hold the bar (it was never added); a difference
+    /// that does not fit.
+    pub fn remove(&mut self, bar: &TradeBar) -> Result<(), BarError> {
+        self.reports = self.reports.checked_sub(bar.reports).ok_or(BarError::Count)?;
+        self.quantity.remove(bar.quantity)?;
+        self.priced_quantity.remove(bar.priced_quantity)?;
+        self.price_quantity.remove(bar.price_quantity)?;
+        self.cash_turnover.remove(bar.cash_turnover)
+    }
+}
+
 fn breakdown<K: Ord>(
     bars: &[SeriesBar<'_>],
     key_of: impl Fn(&TradeBarKey) -> Option<K>,
 ) -> Result<BTreeMap<K, Breakdown>, BarError> {
-    let mut sums: BTreeMap<K, (TradeBar, BTreeSet<SeriesId>)> = BTreeMap::new();
+    let mut groups: BTreeMap<K, (DaySums, UtcNanos, BTreeSet<SeriesId>)> = BTreeMap::new();
     for &(series, key, bar) in bars {
         let Some(group) = key_of(key) else {
             continue;
         };
-        match sums.get_mut(&group) {
-            Some((sum, members)) => {
-                *sum = sum.merge(bar)?;
-                members.insert(series);
-            }
-            None => {
-                sums.insert(group, (*bar, BTreeSet::from([series])));
-            }
-        }
+        let (sums, available, members) = groups
+            .entry(group)
+            .or_insert_with(|| (DaySums::default(), bar.last_available, BTreeSet::new()));
+        sums.add(bar)?;
+        *available = (*available).max(bar.last_available);
+        members.insert(series);
     }
-    sums.into_iter()
-        .map(|(group, (sum, members))| {
+    groups
+        .into_iter()
+        .map(|(group, (sums, last_available, members))| {
             let series = u64::try_from(members.len()).map_err(|_| BarError::Count)?;
             Ok((
                 group,
                 Breakdown {
-                    reports: sum.reports,
+                    reports: sums.reports,
                     series,
-                    quantity: sum.quantity,
-                    priced_quantity: sum.priced_quantity,
-                    price_quantity: sum.price_quantity,
-                    cash_turnover: sum.cash_turnover,
-                    last_available: sum.last_available,
+                    quantity: sums.quantity.sum,
+                    priced_quantity: sums.priced_quantity.sum,
+                    price_quantity: sums.price_quantity.sum,
+                    cash_turnover: sums.cash_turnover.sum,
+                    last_available,
                 },
             ))
         })
@@ -557,11 +652,7 @@ fn breakdown<K: Ord>(
 /// # Errors
 /// A sum that does not fit.
 pub fn venue_day(bars: &[SeriesBar<'_>]) -> Result<BTreeMap<VenueKey, Breakdown>, BarError> {
-    breakdown(bars, |key| {
-        key.venue
-            .clone()
-            .map(|venue| (venue, key.unit.clone(), key.notation))
-    })
+    breakdown(bars, venue_key)
 }
 
 /// A day's effective trades per price currency and notation, from its minute bars. Bars whose
@@ -570,8 +661,5 @@ pub fn venue_day(bars: &[SeriesBar<'_>]) -> Result<BTreeMap<VenueKey, Breakdown>
 /// # Errors
 /// A sum that does not fit.
 pub fn currency_day(bars: &[SeriesBar<'_>]) -> Result<BTreeMap<CurrencyKey, Breakdown>, BarError> {
-    breakdown(bars, |key| match &key.unit {
-        PriceUnit::Currency(currency) => Some((currency.clone(), key.notation)),
-        PriceUnit::BookUnit | PriceUnit::NotReported => None,
-    })
+    breakdown(bars, currency_key)
 }

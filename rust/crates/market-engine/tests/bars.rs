@@ -18,7 +18,7 @@ use market_core::{
     UtcNanos,
 };
 use market_engine::bars::{
-    Effective, MINUTE_NS, QuoteBarKey, QuoteStatus, TradeBar, TradeBarKey, currency_day, minute_of,
+    DaySums, Effective, MINUTE_NS, QuoteBarKey, QuoteStatus, TradeBar, TradeBarKey, currency_day, minute_of,
     quote_bars, trade_bars, venue_day,
 };
 use proptest::prelude::*;
@@ -293,4 +293,78 @@ fn a_spread_beyond_28_digits_is_an_error() {
     let wide = quote(1, 10, Some("0.000000000000001"), Some("100000000000000"));
     assert!(QuoteStatus::of(&wide).is_err());
     assert!(quote_bars(UtcNanos::from_nanos(T0), &[&wide]).is_err());
+}
+
+/// An optional amount of up to six digits and four decimals, any sign.
+fn amount() -> impl Strategy<Value = Option<Decimal>> {
+    proptest::option::of((-999_999_i128..1_000_000, 0_u8..5))
+        .prop_map(|parts| parts.map(|(mantissa, scale)| Decimal::from_parts(mantissa, scale).unwrap()))
+}
+
+fn bar() -> impl Strategy<Value = TradeBar> {
+    (1_u64..5, amount(), amount(), amount(), amount()).prop_map(
+        |(reports, quantity, priced_quantity, price_quantity, cash_turnover)| TradeBar {
+            first: UtcNanos::from_nanos(T0),
+            last: UtcNanos::from_nanos(T0),
+            reports,
+            prices: None,
+            quantity,
+            priced_quantity,
+            price_quantity,
+            cash_turnover,
+            last_available: UtcNanos::from_nanos(T0),
+        },
+    )
+}
+
+/// The sums' values and presence, apart from the scale they were written with.
+fn values(sums: &DaySums) -> [(Option<Decimal>, u64); 4] {
+    [
+        sums.quantity,
+        sums.priced_quantity,
+        sums.price_quantity,
+        sums.cash_turnover,
+    ]
+    .map(|counted| (counted.sum.map(Decimal::normalized), counted.bars))
+}
+
+proptest! {
+    /// Taking bars out of a day's sums leaves what adding only the others gives: the same
+    /// reports, the same values, and a sum absent exactly when no remaining bar gives one.
+    #[test]
+    fn day_sums_take_bars_out_exactly(
+        bars in proptest::collection::vec((bar(), any::<bool>()), 0..30),
+    ) {
+        let mut delta = DaySums::default();
+        for (bar, _) in &bars {
+            delta.add(bar).unwrap();
+        }
+        let mut kept = DaySums::default();
+        for (bar, keep) in &bars {
+            if *keep {
+                kept.add(bar).unwrap();
+            } else {
+                delta.remove(bar).unwrap();
+            }
+        }
+        prop_assert_eq!(delta.reports, kept.reports);
+        prop_assert_eq!(values(&delta), values(&kept));
+    }
+}
+
+/// A bar that was never added cannot be taken out.
+#[test]
+fn day_sums_refuse_a_bar_never_added() {
+    let bar = TradeBar {
+        first: UtcNanos::from_nanos(T0),
+        last: UtcNanos::from_nanos(T0),
+        reports: 1,
+        prices: None,
+        quantity: Some(dec("1")),
+        priced_quantity: None,
+        price_quantity: None,
+        cash_turnover: None,
+        last_available: UtcNanos::from_nanos(T0),
+    };
+    assert!(DaySums::default().remove(&bar).is_err());
 }
