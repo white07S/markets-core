@@ -189,14 +189,16 @@ pub fn project_next(client: &mut Client) -> Result<Step, ProjectError> {
 }
 
 /// Applies the reviews that count by `at` and are not applied yet, each under its own feed, with
-/// `at` as the batch that changed what they change.
+/// `at` as the batch that changed what they change, in the order they were recorded
+/// (`sequence`): the order they were first applied in, which a replay must repeat, since it
+/// decides, for one, the scale a day's sums keep.
 fn apply_reviews(tx: &mut Transaction<'_>, at: BatchId) -> Result<(), ProjectError> {
     let due = tx.query(
         "SELECT r.previous_id, r.replacement_id, r.feed_id::text FROM ingestion.replacements r
           WHERE r.effective_batch <= $1
             AND NOT EXISTS (SELECT 1 FROM market.uncounted_versions u
                              WHERE u.file_version_id = r.previous_id AND u.reason = 'replaced')
-          ORDER BY r.effective_batch, r.previous_id",
+          ORDER BY r.sequence",
         &[&at.get()],
     )?;
     for review in due {
