@@ -57,13 +57,16 @@ ORDER BY c.range_start
 """
 
 # Where a chunk's rows are stored now. TimescaleDB's public views do not name a chunk's
-# compressed relation, so this reads its catalog. Status bit 8 marks a partially compressed
-# chunk: some of its rows are still in the chunk itself.
+# compressed relation, so this reads its catalog (as of TimescaleDB 2.32). Status bit 8 marks a
+# partially compressed chunk: some of its rows are still in the chunk itself. No row: the chunk
+# is gone.
 _STORED = """
-SELECT c.status & 8 <> 0 AS partial, cc.schema_name AS compressed_schema, cc.table_name AS compressed_name
+SELECT c.status & 8 <> 0 AS partial, n.nspname AS compressed_schema, r.relname AS compressed_name
 FROM _timescaledb_catalog.chunk c
-LEFT JOIN _timescaledb_catalog.chunk cc ON cc.id = c.compressed_chunk_id
-WHERE c.schema_name = %s AND c.table_name = %s AND NOT c.dropped
+LEFT JOIN _timescaledb_catalog.compression_settings s ON s.relid = c.relid
+LEFT JOIN pg_class r ON r.oid = s.compress_relid
+LEFT JOIN pg_namespace n ON n.oid = r.relnamespace
+WHERE c.relid = to_regclass(format('%%I.%%I', %s::text, %s::text))
 """
 
 # A compressed chunk is read in its compressed form: one row per batch of up to 1,000 rows,

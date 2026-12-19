@@ -1249,9 +1249,8 @@ def stored_share(conn, relation: str, rows: str = "count(*)") -> dict:
 
 def compressed_relation(conn, chunk: str) -> str:
     return conn.execute(
-        """SELECT format('%%I.%%I', cc.schema_name, cc.table_name) AS name
-           FROM _timescaledb_catalog.chunk c JOIN _timescaledb_catalog.chunk cc ON cc.id = c.compressed_chunk_id
-           WHERE format('%%I.%%I', c.schema_name, c.table_name)::regclass = %s::regclass""",
+        "SELECT compress_relid::text AS name FROM _timescaledb_catalog.compression_settings"
+        " WHERE relid = %s::regclass",
         [chunk],
     ).fetchone()["name"]
 
