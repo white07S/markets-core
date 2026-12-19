@@ -105,13 +105,13 @@ def test_the_full_example_sets_every_option():
             duckdb_threads=4,
             duckdb_memory_mib=2048,
             process_memory_mib=4096,
+            retain_days=3650,
+            retention_mode="compliance",
         ),
         evict=EvictSettings(
             database_url=s.evict.database_url,
             keep_days=60,
             lock_timeout_seconds=10,
-            retain_days=3650,
-            retention_mode="compliance",
         ),
     )
     assert conninfo_to_dict(s.evict.database_url)["user"] == "markets_evict"
@@ -447,15 +447,13 @@ def test_a_bad_archive_section_is_refused(tmp_path, text, message):
 
 def test_eviction_uses_the_database_login_unless_it_names_its_own(tmp_path):
     text = '[database]\nurl = "postgresql:///m"\npassword_env = "MARKETS_DATABASE_PASSWORD"\n' + S3_SECTION
-    s = load(write(tmp_path, text + "[archive]\n[evict]\nkeep_days = 30\nretain_days = 400\n"), SECRETS)
-    assert s.evict == EvictSettings(
-        s.database_url, keep_days=30, lock_timeout_seconds=5, retain_days=400, retention_mode="governance"
-    )
+    s = load(write(tmp_path, text + "[archive]\n[evict]\nkeep_days = 30\n"), SECRETS)
+    assert s.evict == EvictSettings(s.database_url, keep_days=30, lock_timeout_seconds=5)
+    assert (s.archive.retain_days, s.archive.retention_mode) == (None, "governance")
     s = load(
         write(
             tmp_path,
-            text
-            + "[archive]\n[evict]\nkeep_days = 30\nretain_days = 400\npassword_env = 'MARKETS_EVICT_PASSWORD'\n",
+            text + "[archive]\n[evict]\nkeep_days = 30\npassword_env = 'MARKETS_EVICT_PASSWORD'\n",
         ),
         SECRETS,
     )
@@ -466,21 +464,17 @@ def test_eviction_uses_the_database_login_unless_it_names_its_own(tmp_path):
 @pytest.mark.parametrize(
     "text, message",
     [
-        (S3_SECTION + "[evict]\nkeep_days = 30\nretain_days = 400\n", "evict: needs the [archive] section"),
-        (S3_SECTION + "[archive]\n[evict]\nretain_days = 400\n", "evict.keep_days: required"),
-        (S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\n", "evict.retain_days: required"),
-        (
-            S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nretain_days = 400\nretention_mode = 'legal'\n",
-            "evict.retention_mode",
-        ),
+        (S3_SECTION + "[evict]\nkeep_days = 30\n", "evict: needs the [archive] section"),
+        (S3_SECTION + "[archive]\n[evict]\n", "evict.keep_days: required"),
+        (S3_SECTION + "[archive]\nretention_mode = 'legal'\n", "archive.retention_mode"),
+        (S3_SECTION + "[archive]\nretain_days = 0\n", "archive.retain_days"),
         (S3_SECTION + "[archive]\n[evict]\nkeep_days = 0\n", "evict.keep_days"),
         (
-            S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nretain_days = 400\nlock_timeout_seconds = 0\n",
+            S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nlock_timeout_seconds = 0\n",
             "evict.lock_timeout",
         ),
         (
-            S3_SECTION
-            + "[archive]\n[evict]\nkeep_days = 30\nretain_days = 400\nurl = 'postgresql://a:hunter2@h/m'\n",
+            S3_SECTION + "[archive]\n[evict]\nkeep_days = 30\nurl = 'postgresql://a:hunter2@h/m'\n",
             "give the password through evict.password_env",
         ),
     ],

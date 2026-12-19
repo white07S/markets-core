@@ -12,6 +12,11 @@ later run, so no newer release is published over it.
 The catalog is copied under `archive/catalog/<release>/` for the release B names, before
 another is published, and for each new one; `--restore-catalog` loads the newest copy of a
 release that checks out into an empty schema.
+
+With `archive.retain_days`, each run then puts every recorded release file not yet retained under
+S3 Object Lock: its bytes are checked against the store's record, that exact object version is
+retained and the version, mode and end recorded (store migration 9). `markets-evict` evicts only
+days whose files are so retained.
 """
 
 import argparse
@@ -20,8 +25,9 @@ import json
 import logging
 import resource
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import duckdb
@@ -57,8 +63,12 @@ class Release:
         return f"{self.first:012d}-{self.last:012d}"
 
 
-def run(settings: Settings, now: datetime) -> Release | None:
-    """One nightly run: finish a release left unverified, publish the next, back up the catalog.
+def run(
+    settings: Settings, now: datetime, clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+) -> Release | None:
+    """One nightly run: finish a release left unverified, publish the next, back up the catalog,
+    then put every recorded file not yet retained under Object Lock (with `archive.retain_days`).
+    `now` decides which batches are closed; `clock` is the object store's time, for retention.
     Returns the release published, if any."""
     archive, s3 = settings.archive, settings.s3
     if archive is None or s3 is None:
@@ -83,7 +93,49 @@ def run(settings: Settings, now: datetime) -> Release | None:
                 _backup(pg, con, bucket, archive, release, now)
         finally:
             con.close()
+        _retain_recorded(pg, bucket, archive, clock())
     return release
+
+
+def _retain_recorded(pg: psycopg.Connection, bucket: Bucket, archive: ArchiveSettings, now: datetime) -> None:
+    """Put every recorded release file without a retained version under S3 Object Lock, and record
+    the version, mode and end of retention (store migration 9) for `markets-evict`. Each file's
+    bytes are read and checked against the store's record first, and the version retained is the
+    one S3 states those bytes for. The eviction role cannot write this record."""
+    if archive.retain_days is None:
+        log.info("archive.retain_days is unset: release files are not retained, and nothing can be evicted")
+        return
+    until = (now + timedelta(days=archive.retain_days)).replace(microsecond=0)
+    files = pg.execute(
+        "SELECT object_key, bytes, sha256 FROM ingestion.release_files WHERE version_id IS NULL ORDER BY 1"
+    ).fetchall()
+    folder = archive.work_dir / "retain"
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    try:
+        for key, size, sha256 in files:
+            path = folder / "object"
+            bucket.download(key, path)
+            found, md5 = file_digests(path)
+            if (path.stat().st_size, found) != (size, sha256):
+                raise Refused(f"{key} is not the file the release recorded; it is not retained")
+            try:
+                version, mode, retained = bucket.protect(
+                    key, sha256, size, md5, archive.retention_mode, until
+                )
+            except ClientError as error:
+                raise Refused(
+                    f"{key} could not be put under Object Lock retention (the bucket must have versioning"
+                    f" and Object Lock enabled): {error}"
+                ) from None
+            pg.execute(
+                "UPDATE ingestion.release_files SET version_id = %s, lock_mode = %s, retained_until_ns = %s"
+                " WHERE object_key = %s",
+                [version, mode, int(retained.timestamp()) * 1_000_000_000, key],
+            )
+            log.info("%s: version %s retained (%s) until %s", key, version, mode, retained)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _heads(pg: psycopg.Connection) -> tuple[int, int]:

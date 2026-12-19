@@ -55,17 +55,18 @@ cluster-wide role names and refuses pre-existing roles with those names.
 | `markets_read` | None |
 | `markets_ingest` | Reserve file version ids, append events and lineage, maintain work and projections, advance ingestion and projection heads |
 | `markets_publish` | Advance the verified head |
-| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through, files)` (migration 8) |
+| `markets_evict` | Evict a UTC day of event rows through `market.evict_day(day, through)` (migration 9) |
 
 ## Evict a day
 
-Migration 8 lets the eviction role drop event chunks only through
-`market.evict_day(target_day, through, files)`, a function that runs as the
-owner (the role's earlier `market.drop_chunks` grant is revoked). `target_day`
-is a UTC day as days since 1970-01-01, `through` the release head B the caller
-verified against, and `files` a JSON array of what the caller attests of each
-release file of the day: `{"object_key", "sha256", "retained_until_ns"}`, the
-last being when the object store's retention (S3 Object Lock) ends. It runs only
+Migration 9 lets the eviction role drop event chunks only through
+`market.evict_day(target_day, through)`, a function that runs as the owner (the
+role's earlier `market.drop_chunks` grant is revoked). `target_day` is a UTC day
+as days since 1970-01-01, `through` the release head B the caller verified
+against. The migration also adds to `ingestion.release_files` the object version
+`markets-archive` put under S3 Object Lock retention, its mode and when the
+retention ends (`version_id`, `lock_mode`, `retained_until_ns`); only
+`markets_publish` may write them. It runs only
 in a READ COMMITTED transaction (in REPEATABLE READ the snapshot could predate
 the lock, and miss a row committed while it waited). In the caller's transaction
 it:
@@ -77,11 +78,11 @@ it:
    `market.trade_reports` or `market.late_events` is in a batch after B, and,
    for each table, each release's rows of the day are as many as the
    `ingestion.release_files` row of that release, table and day records, and
-   every such file is attested with its recorded SHA-256 and a retention ending
-   an hour from now at least;
+   every such file has a recorded version retained until a day from now at
+   least;
 3. drops the day's chunks of the three tables, checks that no row of the day is
    left (a chunk not aligned to the day is refused), and records the day, B and
-   the rows dropped per table and the attestation in `ingestion.evictions`. It
+   the rows dropped per table in `ingestion.evictions`. It
    returns the rows dropped per table.
 
 It does not compare the rows with the archive's objects: that is the caller's

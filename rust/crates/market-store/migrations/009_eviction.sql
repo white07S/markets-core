@@ -7,6 +7,17 @@
 -- may add rows to an evicted day again (a correction routed there); they stay until a release
 -- holds them and the day is evicted again. The highest `through_batch` is how far the store no
 -- longer holds every row of its batches: a reader that needs those batches reads the archive.
+-- What keeps the archive's copy of a file: `markets-archive` (role markets_publish) puts the
+-- exact object version it verified under S3 Object Lock retention and records it here. The
+-- eviction role cannot write these columns, so what eviction relies on comes from the publisher,
+-- never from the caller of market.evict_day.
+ALTER TABLE ingestion.release_files
+    ADD COLUMN version_id text CHECK (version_id <> ''),
+    ADD COLUMN lock_mode text CHECK (lock_mode IN ('GOVERNANCE', 'COMPLIANCE')),
+    ADD COLUMN retained_until_ns bigint,
+    ADD CHECK ((version_id IS NULL) = (lock_mode IS NULL) AND (lock_mode IS NULL) = (retained_until_ns IS NULL));
+GRANT UPDATE (version_id, lock_mode, retained_until_ns) ON ingestion.release_files TO markets_publish;
+
 CREATE TABLE ingestion.evictions (
     day integer NOT NULL,
     through_batch bigint NOT NULL REFERENCES ingestion.releases,
@@ -14,9 +25,6 @@ CREATE TABLE ingestion.evictions (
     quote_rows bigint NOT NULL CHECK (quote_rows >= 0),
     trade_rows bigint NOT NULL CHECK (trade_rows >= 0),
     late_rows bigint NOT NULL CHECK (late_rows >= 0),
-    -- What the caller attested for each release file of the day: its object, SHA-256 and the
-    -- instant until which the object store retains it (see market.evict_day).
-    files jsonb NOT NULL,
     PRIMARY KEY (day, through_batch),
     CHECK (quote_rows + trade_rows + late_rows > 0)
 );
@@ -43,20 +51,17 @@ END $$;
 -- Drops the event chunks of UTC day `target_day` (days since 1970-01-01) and records the
 -- eviction, or refuses (SQLSTATE 55000) and drops nothing.
 --
--- The database cannot read the object store, so the caller attests, in `files`, what it has
--- verified of each release file of the day: a JSON array of {"object_key", "sha256",
--- "retained_until_ns"}, the last being the instant until which the object store's retention
--- (S3 Object Lock) keeps the object from deletion. The function refuses unless every file
--- holding the day's rows is attested with the SHA-256 the release recorded and a retention at
--- least an hour beyond now, and keeps the attestation with the eviction. It checks again, under
--- the lock, what the store alone can tell: B is still `through`, the releases up to B are
--- recorded, no row of the day is in a batch after B, and each release's rows of the day are as
--- many as its recorded file holds.
+-- The database cannot read the object store. It relies on what the publisher recorded: every
+-- file holding the day's rows must have a recorded object version under Object Lock retention
+-- ending a day from now at least. It checks again, under the lock, what the store alone can
+-- tell: B is still `through`, the releases up to B are recorded, no row of the day is in a batch
+-- after B, and each release's rows of the day are as many as its recorded file holds. The
+-- caller (`markets-evict`) verifies the recorded versions against the store's rows before.
 --
 -- It runs only in a READ COMMITTED transaction: there each statement sees every commit before
 -- it, those made while it waited for the lock included. A REPEATABLE READ transaction would keep
 -- the snapshot it took before the lock was granted, and could drop a row committed meanwhile.
-CREATE FUNCTION market.evict_day(target_day integer, through bigint, files jsonb)
+CREATE FUNCTION market.evict_day(target_day integer, through bigint)
 RETURNS TABLE (evicted_table text, evicted_rows bigint)
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
@@ -76,15 +81,11 @@ DECLARE
     differs bigint;
     filed bigint;
     held bigint;
-    attested text;
+    unretained text;
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'evict_day runs only in a READ COMMITTED transaction, not %',
             current_setting('transaction_isolation')
-            USING ERRCODE = 'object_not_in_prerequisite_state';
-    END IF;
-    IF jsonb_typeof(files) IS DISTINCT FROM 'array' THEN
-        RAISE EXCEPTION 'files must be a JSON array of attested release files'
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
     head := market.lock_for_eviction();
@@ -129,8 +130,8 @@ BEGIN
                 differs, tables[i], target_day, coalesce(filed::text, 'no file, so no'), held
                 USING ERRCODE = 'object_not_in_prerequisite_state';
         END IF;
-        -- Every file holding rows of the day is attested: its SHA-256 as recorded, retained an
-        -- hour beyond now at least (the drop commits well within it).
+        -- Every file holding rows of the day keeps a version under retention, as recorded by
+        -- the publisher, a day beyond now at least.
         EXECUTE format(
             'WITH batches AS (
                  SELECT DISTINCT batch_id FROM market.%I WHERE chunk_time >= $1 AND chunk_time < $2),
@@ -140,16 +141,13 @@ BEGIN
              SELECT f.object_key FROM held h
                JOIN ingestion.release_files f
                  ON f.last_batch = h.last_batch AND f.table_name = $3 AND f.day = $4
-               LEFT JOIN jsonb_to_recordset($5) AS a(object_key text, sha256 text, retained_until_ns bigint)
-                 ON a.object_key = f.object_key
-              WHERE a.sha256 IS DISTINCT FROM f.sha256
-                 OR a.retained_until_ns IS NULL OR a.retained_until_ns < $6
+              WHERE f.version_id IS NULL OR f.retained_until_ns < $5
               ORDER BY f.last_batch LIMIT 1',
             tables[i])
-            INTO attested USING start_at, end_at, tables[i], target_day, files, now_ns + 3600000000000;
-        IF attested IS NOT NULL THEN
-            RAISE EXCEPTION '% is not attested as verified with its recorded SHA-256 and retained for an hour at least',
-                attested
+            INTO unretained USING start_at, end_at, tables[i], target_day, now_ns + 86400000000000;
+        IF unretained IS NOT NULL THEN
+            RAISE EXCEPTION '% has no object version recorded under Object Lock retention for a day at least; run markets-archive with archive.retain_days set',
+                unretained
                 USING ERRCODE = 'object_not_in_prerequisite_state';
         END IF;
         PERFORM public.drop_chunks(format('market.%I', tables[i])::regclass,
@@ -171,13 +169,13 @@ BEGIN
         RAISE EXCEPTION 'UTC day % holds no event rows to evict', target_day
             USING ERRCODE = 'object_not_in_prerequisite_state';
     END IF;
-    INSERT INTO ingestion.evictions (day, through_batch, evicted_ns, quote_rows, trade_rows, late_rows, files)
-    VALUES (target_day, head, now_ns, counts[1], counts[2], counts[3], files);
+    INSERT INTO ingestion.evictions (day, through_batch, evicted_ns, quote_rows, trade_rows, late_rows)
+    VALUES (target_day, head, now_ns, counts[1], counts[2], counts[3]);
 END $$;
 
 REVOKE ALL ON FUNCTION market.lock_for_eviction() FROM PUBLIC;
-REVOKE ALL ON FUNCTION market.evict_day(integer, bigint, jsonb) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION market.lock_for_eviction(), market.evict_day(integer, bigint, jsonb) TO markets_evict;
+REVOKE ALL ON FUNCTION market.evict_day(integer, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION market.lock_for_eviction(), market.evict_day(integer, bigint) TO markets_evict;
 -- Eviction drops chunks only through evict_day, which checks and records what it drops.
 REVOKE EXECUTE ON FUNCTION market.drop_chunks(regclass, timestamptz, timestamptz) FROM markets_evict;
 

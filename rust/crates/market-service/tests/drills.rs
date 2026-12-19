@@ -1154,7 +1154,8 @@ fn retention(body: &[u8]) -> (String, String) {
 /// An S3-compatible bucket held in memory on the loopback interface, for `markets-archive`,
 /// `markets-evict` (botocore and DuckDB) and `market_archive::S3`: PUT (with `If-None-Match`),
 /// HEAD, GET with or without a range, ListObjectsV2 under a prefix, and PutObjectRetention
-/// (Object Lock, stated on HEAD and GET), path style, signatures not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
+/// (Object Lock, stated on HEAD and GET), each object with one version (`?versionId=`), path
+/// style, signatures not checked. Like a store that keeps no additional checksums, HEAD returns none: the ETag is
 /// the MD5 of the bytes (as `python/tests/fake_s3.py`).
 struct MemoryS3 {
     port: u16,
@@ -1189,6 +1190,11 @@ impl MemoryS3 {
         format!("\"{hex}\"")
     }
 
+    /// The id of the one version of an object.
+    fn version(body: &[u8]) -> String {
+        format!("v{}", Self::etag(body).trim_matches('"'))
+    }
+
     fn header(name: &str, value: &str) -> tiny_http::Header {
         tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
     }
@@ -1206,6 +1212,10 @@ impl MemoryS3 {
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         let bucket = format!("/{}", Self::BUCKET);
         let method = request.method().clone();
+        // One version per key (the archive never overwrites one), named by its bytes.
+        let asked = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(name, _)| name == "versionId")
+            .map(|(_, value)| value.into_owned());
         let field = |request: &tiny_http::Request, name: &str| {
             request
                 .headers()
@@ -1272,6 +1282,7 @@ impl MemoryS3 {
                         .lock()
                         .unwrap()
                         .get_mut(&key)
+                        .filter(|stored| asked.as_ref().is_none_or(|v| *v == Self::version(&stored.body)))
                         .map(|stored| stored.retention = Some(retention(&body)))
                         .is_some();
                     let status = if found { 200 } else { 404 };
@@ -1286,7 +1297,7 @@ impl MemoryS3 {
                             .map(|name| (name.to_owned(), h.value.as_str().to_owned()))
                     })
                     .collect();
-                let etag = Self::etag(&body);
+                let (etag, version) = (Self::etag(&body), Self::version(&body));
                 {
                     let mut objects = objects.lock().unwrap();
                     if field(&request, "If-None-Match").as_deref() == Some("*") && objects.contains_key(&key)
@@ -1308,13 +1319,24 @@ impl MemoryS3 {
                         },
                     );
                 }
-                Self::reply(request, 200, Vec::new(), vec![Self::header("ETag", &etag)]);
+                Self::reply(
+                    request,
+                    200,
+                    Vec::new(),
+                    vec![
+                        Self::header("ETag", &etag),
+                        Self::header("x-amz-version-id", &version),
+                    ],
+                );
             }
             tiny_http::Method::Head | tiny_http::Method::Get => {
                 let range = field(&request, "Range");
                 let (status, body, headers) = {
                     let objects = objects.lock().unwrap();
-                    let Some(stored) = objects.get(&key) else {
+                    let Some(stored) = objects
+                        .get(&key)
+                        .filter(|stored| asked.as_ref().is_none_or(|v| *v == Self::version(&stored.body)))
+                    else {
                         drop(objects);
                         return Self::reply(
                             request,
@@ -1326,6 +1348,7 @@ impl MemoryS3 {
                     let length = stored.body.len();
                     let mut headers = vec![
                         Self::header("ETag", &Self::etag(&stored.body)),
+                        Self::header("x-amz-version-id", &Self::version(&stored.body)),
                         Self::header("Last-Modified", "Mon, 05 Jan 2026 00:00:00 GMT"),
                         Self::header("Accept-Ranges", "bytes"),
                     ];
@@ -1394,9 +1417,9 @@ fn archive_config(scratch: &Scratch, s3: &MemoryS3, work: &Path) -> (PathBuf, Op
             "[database]\nurl = \"{url}\"\n{password_env}\
              [s3]\nbucket = \"{}\"\nendpoint = \"{}\"\nregion = \"us-east-1\"\n\
              access_key_id_env = \"DRILL_S3_KEY_ID\"\nsecret_access_key_env = \"DRILL_S3_SECRET\"\n\
-             [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\n\
+             [archive]\nwork_dir = \"{}\"\nduckdb_threads = 1\nduckdb_memory_mib = 256\nretain_days = 30\n\
              [evict]\nurl = \"{url}&options=-c%20role%3Dmarkets_evict\"\n{password_env}\
-             keep_days = 1\nretain_days = 30\nlock_timeout_seconds = 120\n",
+             keep_days = 1\nlock_timeout_seconds = 120\n",
             MemoryS3::BUCKET,
             s3.endpoint(),
             work.join("archive-work").display()

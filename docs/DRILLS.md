@@ -146,8 +146,9 @@ counts in no figure, unless no version of that file was committed before.
 
 The engine takes in two files (I = Q = 2); their batches are dated a day back, and
 `markets-archive` publishes them to an S3 stand-in in the drill, which holds objects in memory
-(B = 2); the stand-in keeps Object Lock retention too. `markets-evict` runs with
-`evict.keep_days = 1` and `evict.retain_days = 30`, logged in with the `markets_evict` role. The drill checks that:
+(B = 2); the stand-in keeps one version per object and Object Lock retention, and the run puts
+each file's version under retention (`archive.retain_days = 30`). `markets-evict` runs with
+`evict.keep_days = 1`, logged in with the `markets_evict` role. The drill checks that:
 
 - the query layer answers the day's quotes and trades the same from the store alone and through
   the archive (`market_archive::Lake` reading the stand-in), naming release 2;

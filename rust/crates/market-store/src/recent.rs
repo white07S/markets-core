@@ -7,7 +7,7 @@
 //! day. A snapshot reads how far it has gone (`ingestion.evictions`) and refuses to read rows of
 //! a batch up to there: the archive holds them. It takes its lock on `ingestion.heads` before
 //! anything else, so that it never starts in a state an eviction is about to drop (an eviction
-//! holds that row exclusively, migration 8).
+//! holds that row exclusively, migration 9).
 //!
 //! These reads decide nothing: which versions count at a knowledge cutoff, how chains resolve
 //! and how bars are built belong to `market-engine`; routing and the request model to

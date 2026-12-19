@@ -335,11 +335,12 @@ found by day, and in late-event files by the distribution times recorded for the
 **Decided** for eviction (`markets-evict`, [README](../README.md#eviction)): a UTC day is the
 unit, all three event tables together, and eviction runs only as the eviction role (never a
 superuser or the tables' owner), through one function of the store (`market.evict_day`) that
-checks and records what it drops. The store cannot see the object store, so the caller attests
-each file it verified (object, SHA-256, end of retention) and the function refuses a day whose
-files are not all attested; the attestation is kept with the eviction. What keeps the archive's
-copy is S3 Object Lock: every file of a day is retained for `evict.retain_days` before the day
-is dropped, and the bucket must support it. A day goes when
+checks and records what it drops. What keeps the archive's copy is S3 Object Lock: the
+publisher (`markets-archive`, `archive.retain_days`) checks each file's bytes against the store's
+record, puts that exact object version under retention and records version, mode and end; the
+store refuses to evict a day whose files have no such record, which the eviction role cannot
+write. Eviction verifies and relies on that recorded version only, and sets no retention of its
+own. A day goes when
 it is older than `evict.keep_days`, every event row of it is in a batch up to B, and each
 release's rows of it are those of the file that release recorded for the day; the files are
 verified again against the store (object, length, SHA-256, replay order, rows and digest per

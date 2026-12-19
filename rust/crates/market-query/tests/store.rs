@@ -902,17 +902,12 @@ fn scenario_day() -> i32 {
 }
 
 /// Evicts the scenario's day through the eviction role, as `markets-evict` does once it has
-/// verified the release files and put them under retention (attested here for every recorded
-/// file of the day): `Ok` with the rows dropped per table, or the store's refusal.
+/// verified the release files: `Ok` with the rows dropped per table, or the store's refusal.
 fn evict(session: &mut Client, through: i64) -> std::result::Result<Vec<(String, i64)>, postgres::Error> {
     let mut tx = session.transaction()?;
     let dropped = tx
         .query(
-            "SELECT evicted_table, evicted_rows FROM market.evict_day($1, $2, (
-                 SELECT coalesce(jsonb_agg(jsonb_build_object('object_key', object_key, 'sha256', sha256,
-                            'retained_until_ns', (extract(epoch FROM now()) * 1e9)::bigint + 7 * 86400000000000)),
-                        '[]')
-                   FROM ingestion.release_files WHERE day = $1))",
+            "SELECT evicted_table, evicted_rows FROM market.evict_day($1, $2)",
             &[&scenario_day(), &through],
         )?
         .iter()
@@ -922,7 +917,7 @@ fn evict(session: &mut Client, through: i64) -> std::result::Result<Vec<(String,
     Ok(dropped)
 }
 
-/// Eviction through the store (`market.evict_day`, migration 8) drops a day only once every row
+/// Eviction through the store (`market.evict_day`, migration 9) drops a day only once every row
 /// of it is in a recorded release up to B; until then it refuses and drops nothing. Once the day
 /// is gone, every answer through the archive is the one the store gave while it held the rows;
 /// the recent store alone refuses rather than answer without them; a reader's open snapshot
@@ -1109,6 +1104,75 @@ fn a_minute_whose_late_quote_was_evicted_is_not_recomputed() -> Result {
     );
     // The minute is as it was, and Q stays.
     assert_eq!(minute(&mut admin)?, [(1, 1)]);
+    let q: Option<i64> = admin
+        .query_one("SELECT projected FROM ingestion.heads", &[])?
+        .try_get(0)?;
+    assert_eq!(q, Some(1));
+    Ok(())
+}
+
+/// The projector waits for the release head while an eviction holds it, and the eviction then
+/// commits. However the session defaults (here REPEATABLE READ, whose snapshot would be taken
+/// before the wait), the projector must see the eviction and refuse the minute whose late quote
+/// it removed, not recompute it without that quote.
+#[test]
+fn a_projector_that_waited_for_an_eviction_sees_it() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create("markets_query_evict_wait_test")? else {
+        return Ok(());
+    };
+    let mut admin = scratch.admin()?;
+    let mut writer = scratch.session("markets_ingest")?;
+    let mut evictor = scratch.session("markets_evict")?;
+    admin.execute(
+        "INSERT INTO ingestion.seals VALUES ('example', 'quote', $1)",
+        &[&at(0).nanos()],
+    )?;
+    let first = version(&mut writer, "quotes-late-1", 0, observed(100))?;
+    commit(
+        &mut writer,
+        &first,
+        &[Event::Quote(quote(first.id, 1, -86_400 + 5, "9.9", "10.1"))],
+    )?;
+    projector::project_pending(&mut writer)?;
+    let mut bucket = Bucket::default();
+    publish(&mut admin, &mut bucket, (1, 1))?;
+    admin.execute("UPDATE ingestion.heads SET verified = 1", &[])?;
+    // A quote of the same minute, received the next day: it is kept on that day, not the one
+    // being evicted.
+    let mut second = version(&mut writer, "quotes-late-2", 0, observed(200))?;
+    second.received = ReceivedAt::new(at(86_400 + 3_600));
+    commit(
+        &mut writer,
+        &second,
+        &[Event::Quote(quote(second.id, 1, -86_400 + 10, "9.8", "10.2"))],
+    )?;
+
+    // The eviction has dropped the day and holds the head, uncommitted.
+    let mut eviction = evictor.transaction()?;
+    eviction.query("SELECT * FROM market.evict_day($1, 1)", &[&scenario_day()])?;
+    writer.batch_execute("SET default_transaction_isolation = 'repeatable read'")?;
+    let projecting = std::thread::spawn(move || projector::project_next(&mut writer));
+    let waiting = |admin: &mut Client| -> Result<bool> {
+        Ok(admin
+            .query_one(
+                "SELECT count(*) > 0 FROM pg_locks WHERE NOT granted AND relation = 'ingestion.heads'::regclass",
+                &[],
+            )?
+            .try_get(0)?)
+    };
+    let mut tries = 0;
+    while !waiting(&mut admin)? {
+        tries += 1;
+        assert!(tries < 300, "the projector never waited for the head");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    eviction.commit()?;
+    let projected = projecting.join().map_err(|_| "the projector panicked")?;
+    assert!(
+        matches!(projected, Err(ProjectError::Evicted(day)) if day == UtcNanos::from_nanos(i64::from(scenario_day()) * 86_400 * common::SECOND)),
+        "{projected:?}"
+    );
     let q: Option<i64> = admin
         .query_one("SELECT projected FROM ingestion.heads", &[])?
         .try_get(0)?;

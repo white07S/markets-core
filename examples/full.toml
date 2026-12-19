@@ -60,6 +60,11 @@ work_dir = "/srv/markets/archive-work"
 duckdb_threads = 4
 duckdb_memory_mib = 2048
 process_memory_mib = 4096
+# Days for which the verified version of each release file is kept under S3 Object Lock
+# retention, and its mode (governance or compliance); the bucket must have versioning and Object
+# Lock enabled. Without it, nothing can be evicted.
+retain_days = 3650
+retention_mode = "compliance"
 
 [evict]
 # The login that evicts (the markets_evict role), in the same database as [database];
@@ -69,10 +74,6 @@ password_env = "MARKETS_EVICT_PASSWORD"
 # Whole UTC days of event rows kept in the store, today included; older days go once verified
 # releases hold every row of them.
 keep_days = 60
-# Days for which every release file of an evicted day is put under S3 Object Lock retention, and
-# its mode (governance or compliance); the bucket must have Object Lock enabled.
-retain_days = 3650
-retention_mode = "compliance"
 # How long to wait for readers and writers of the store before giving up on a day.
 lock_timeout_seconds = 10
 

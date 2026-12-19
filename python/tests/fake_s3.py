@@ -5,14 +5,20 @@ returns no x-amz-checksum-sha256: the ETag is the MD5 of a single PUT's bytes.
 Path-style requests only (`/<bucket>/<key>`); signatures are not checked. Tests can make the
 next requests fail, and act after a PUT or a HEAD.
 
+Versions: every PUT makes a version with an id (`x-amz-version-id`); HEAD, GET and
+PutObjectRetention take `?versionId=`; the key alone means the current version. Tests that
+replace `Store.objects[key]` replace the current version only.
+
 Object Lock: PutObjectRetention (`PUT ?retention`) is taken when the bucket has Object Lock
-enabled (`Store.object_lock`), never shortening a retention; HEAD and GET state it, and
-`Store.delete` refuses an object under retention, as a store does.
+enabled (`Store.object_lock`), never shortening a retention nor turning compliance into
+governance; HEAD and GET state it. `Store.delete` with a version refuses one under retention;
+without one it hides the current version, as a delete marker does.
 """
 
 import hashlib
 import threading
 import time
+import uuid
 from base64 import b64decode
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,9 +39,11 @@ class Object:
     # Object Lock: the mode and the end of the retention, as the PUT ?retention gave them.
     lock_mode: str | None = None
     retain_until: datetime | None = None
+    version_id: str = ""
 
     def __post_init__(self):
         self.etag = self.etag or hashlib.md5(self.body).hexdigest()
+        self.version_id = self.version_id or uuid.uuid4().hex
 
 
 @dataclass
@@ -49,6 +57,8 @@ class Failure:
 @dataclass
 class Store:
     objects: dict[str, Object] = field(default_factory=dict)
+    # Every version PUT, by version id, with its key.
+    versions: dict[str, tuple[str, Object]] = field(default_factory=dict)
     failures: list[Failure] = field(default_factory=list)
     requests: list[tuple[str, str]] = field(default_factory=list)
     # Called with the key after every PUT the store accepts, and after every HEAD answered.
@@ -63,14 +73,27 @@ class Store:
         with self.lock:
             self.failures.append(Failure(method, key_part, times, status))
 
-    def delete(self, key: str) -> bool:
-        """Delete an object, as DeleteObject would: refused (False) while it is retained."""
+    def delete(self, key: str, version_id: str | None = None) -> bool:
+        """DeleteObject: with a version, refused (False) while that version is retained; without,
+        the current version is hidden (a delete marker) and the versions stay."""
         with self.lock:
-            obj = self.objects.get(key)
+            if version_id is None:
+                self.objects.pop(key, None)
+                return True
+            obj = self.get(key, version_id)
             if obj is not None and obj.retain_until is not None and obj.retain_until > datetime.now(UTC):
                 return False
-            self.objects.pop(key, None)
+            self.versions.pop(version_id, None)
+            if self.objects.get(key) is obj:
+                del self.objects[key]
             return True
+
+    def get(self, key: str, version_id: str | None) -> Object | None:
+        """The version `version_id` of `key`, or its current version."""
+        if version_id is None:
+            return self.objects.get(key)
+        found = self.versions.get(version_id)
+        return found[1] if found is not None and found[0] == key else None
 
     def _failure(self, method: str, key: str) -> int | None:
         with self.lock:
@@ -140,11 +163,14 @@ def handler_for(store: Store, bucket: str):
                 if self.headers.get("If-None-Match") == "*" and key in store.objects:
                     _error(self, 412, "PreconditionFailed")
                     return
-                store.objects[key] = Object(body, metadata, modified=time.time())
+                obj = Object(body, metadata, modified=time.time())
+                store.objects[key] = obj
+                store.versions[obj.version_id] = (key, obj)
             if store.after_put:
                 store.after_put(key)
             self.send_response(200)
-            self.send_header("ETag", f'"{store.objects[key].etag}"')
+            self.send_header("ETag", f'"{obj.etag}"')
+            self.send_header("x-amz-version-id", obj.version_id)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
@@ -157,11 +183,12 @@ def handler_for(store: Store, bucket: str):
             mode = tree.findtext(f"{ns}Mode")
             until = datetime.fromisoformat(tree.findtext(f"{ns}RetainUntilDate"))
             with store.lock:
-                obj = store.objects.get(key)
+                obj = store.get(key, self._version())
                 if obj is None:
                     _error(self, 404, "NoSuchKey")
                     return
-                if obj.retain_until is not None and until < obj.retain_until:
+                weaker = obj.lock_mode == "COMPLIANCE" and mode != "COMPLIANCE"
+                if obj.retain_until is not None and (until < obj.retain_until or weaker):
                     _error(self, 403, "AccessDenied")
                     return
                 obj.lock_mode, obj.retain_until = mode, until
@@ -169,11 +196,14 @@ def handler_for(store: Store, bucket: str):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _version(self) -> str | None:
+            return parse_qs(urlsplit(self.path).query).get("versionId", [None])[0]
+
         def _object(self) -> tuple[str, Object] | None:
             key = self._start()
             if key is None:
                 return None
-            obj = store.objects.get(key)
+            obj = store.get(key, self._version())
             if obj is None:
                 _error(self, 404, "NoSuchKey")
                 return None
@@ -182,6 +212,7 @@ def handler_for(store: Store, bucket: str):
         def _headers(self, obj: Object, length: int) -> None:
             self.send_header("Content-Length", str(length))
             self.send_header("ETag", f'"{obj.etag}"')
+            self.send_header("x-amz-version-id", obj.version_id)
             self.send_header("Last-Modified", formatdate(obj.modified, usegmt=True))
             self.send_header("Accept-Ranges", "bytes")
             for name, value in obj.metadata.items():

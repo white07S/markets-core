@@ -12,22 +12,24 @@ A day is a candidate when it is older than `evict.keep_days` and a release recor
    length and SHA-256 recorded, S3 must state the same (HEAD), its rows must be in the store's
    replay order, and per series its rows and their digest must be the store's rows of its
    release's batches on that day.
-3. **Retain** each of those files under S3 Object Lock until at least now + `evict.retain_days`
-   (extended, never shortened): once the store's copy is gone, the archive's cannot be deleted.
-   The bucket must have Object Lock enabled.
-4. **Drop**, in one READ COMMITTED transaction (a REPEATABLE READ snapshot could predate the
+   This reads, and checks, the exact object version the release recorded as retained.
+3. **Drop**, in one READ COMMITTED transaction (a REPEATABLE READ snapshot could predate the
    lock and miss a row committed while it waited): lock the release head's row exclusively
    (every reader of the recent store and every writer takes it too, so none is in a snapshot
    that could still need the rows), check that B has not moved, plan the day again and find it
-   unchanged, compare the store's rows with what was verified, HEAD every object again for its
-   digest and its retention, then `market.evict_day` checks the plan's conditions once more
-   with the files attested, drops the day's chunks and records the eviction. A crash anywhere
-   leaves the day whole or gone, never in part.
+   unchanged, compare the store's rows with what was verified, HEAD every recorded version again
+   for its digest and its Object Lock retention, then `market.evict_day` checks the plan's
+   conditions once more, the recorded retention included, drops the day's chunks and records
+   the eviction. A crash anywhere leaves the day whole or gone, never in part.
 
-`--dry-run` does all of this but setting retention, and rolls the drop back: it says for each
-day what would go and why it is safe, or why it is kept, by the same checks as a real run (a
-file whose retention would be extended is checked as if it had been). A release that fails
-verification stops the run with exit status 1: nothing more is evicted until it is resolved.
+What keeps the archive's copy is S3 Object Lock, which `markets-archive` puts on each file's
+verified version and records (`archive.retain_days`); the eviction role cannot write that record,
+and eviction neither sets nor relies on a retention of its own. A day whose files have no
+recorded retained version is kept.
+
+`--dry-run` runs every one of these checks and rolls the drop back: it says for each day what
+would go and why it is safe, or why it is kept. A release that fails verification stops the run
+with exit status 1: nothing more is evicted until it is resolved.
 
 The run refuses to start unless it is logged in with the `markets_evict` role alone: neither a
 superuser nor a member of the role that owns the event tables.
@@ -39,7 +41,6 @@ store to be verified against, so eviction refuses to run while B names an unreco
 
 import argparse
 import bisect
-import json
 import logging
 import shutil
 from collections.abc import Callable
@@ -76,12 +77,26 @@ class File:
     # Filled by verification: the object's MD5 (for HEAD) and its rows per series.
     md5: str = ""
     series: dict[int, tuple[int, int]] = field(default_factory=dict, compare=False)
-    # The end of its Object Lock retention (for a dry run, what it would be extended to).
+    # The version `markets-archive` retained, its Object Lock mode and the end of its retention.
+    version_id: str | None = None
+    lock_mode: str | None = None
     retained_until: datetime | None = None
 
     def recorded(self) -> tuple:
         """What the store records of it."""
-        return (self.first, self.last, self.release, self.table, self.key, self.rows, self.bytes, self.sha256)
+        return (
+            self.first,
+            self.last,
+            self.release,
+            self.table,
+            self.key,
+            self.rows,
+            self.bytes,
+            self.sha256,
+            self.version_id,
+            self.lock_mode,
+            self.retained_until,
+        )
 
 
 @dataclass
@@ -105,7 +120,7 @@ class Outcome:
             lines.append(
                 f"  {f.table}: {f.rows} rows of batches {f.first}-{f.last} in release {f.release},"
                 f" {f.key} ({f.bytes} bytes, SHA-256 {f.sha256[:16]}…), verified for {len(f.series)} series,"
-                f" retained until {f.retained_until:%Y-%m-%dT%H:%M:%SZ}"
+                f" version {f.version_id} retained ({f.lock_mode}) until {f.retained_until:%Y-%m-%dT%H:%M:%SZ}"
             )
         return lines
 
@@ -148,8 +163,8 @@ def run(
         else:
             days = _candidates(pg, newest)
         for number in days:
-            retain_until = (clock() + timedelta(days=evict.retain_days)).replace(microsecond=0)
-            outcome = _one_day(pg, bucket, archive, evict, number, dry_run, retain_until)
+            # S3 must keep each version for a day at least beyond the drop, as the store does.
+            outcome = _one_day(pg, bucket, archive, evict, number, dry_run, clock() + timedelta(days=1))
             outcomes.append(outcome)
             report(outcome)
             if outcome.action == "failed":
@@ -190,23 +205,23 @@ def _one_day(
     evict: EvictSettings,
     day: int,
     dry_run: bool,
-    retain_until: datetime,
+    retained_by: datetime,
 ) -> Outcome:
     try:
         head, files, rows = _plan(pg, day)
         files = _verify(pg, bucket, archive, day, files)
-        files = _retain(bucket, evict, files, retain_until, dry_run)
-        dropped = _drop(pg, bucket, evict, day, (head, files, rows), retain_until, dry_run)
+        _check_retention(bucket, files, retained_by)
+        dropped = _drop(pg, bucket, evict, day, (head, files, rows), retained_by, dry_run)
     except Keep as kept:
         return Outcome(day, "kept", str(kept))
     except Refused as refused:
         return Outcome(day, "failed", str(refused))
     except (OSError, BotoCoreError, ClientError, duckdb.Error) as error:
-        return Outcome(day, "failed", f"the release files could not be verified or retained: {error}")
+        return Outcome(day, "failed", f"the release files could not be verified: {error}")
     reason = (
         f"B is batch {head}; every row of the day is in a batch up to it, each release's rows of the"
-        " day are those of its file, verified again just now, and every file is under Object Lock"
-        f" retention until {retain_until:%Y-%m-%dT%H:%M:%SZ} at least"
+        " day are those of its file, verified again just now in the version the archive retained, and"
+        f" S3 keeps every such version under Object Lock until {retained_by:%Y-%m-%dT%H:%M:%SZ} at least"
     )
     return Outcome(day, "would evict" if dry_run else "evicted", reason, dropped, files, head)
 
@@ -244,9 +259,10 @@ def _plan(pg: psycopg.Connection, day: int) -> tuple[int, list[File], dict[str, 
         )
     lasts = [last for _, last, _ in releases]
     recorded = {
-        (table, last): (key, rows, size, sha256)
-        for last, table, key, rows, size, sha256 in pg.execute(
-            "SELECT last_batch, table_name, object_key, rows, bytes, sha256 FROM ingestion.release_files"
+        (table, last): (key, rows, size, sha256, version, mode, until)
+        for last, table, key, rows, size, sha256, version, mode, until in pg.execute(
+            "SELECT last_batch, table_name, object_key, rows, bytes, sha256, version_id, lock_mode,"
+            " retained_until_ns FROM ingestion.release_files"
             " WHERE day = %s AND last_batch <= %s",
             [day, head],
         ).fetchall()
@@ -270,7 +286,16 @@ def _plan(pg: psycopg.Connection, day: int) -> tuple[int, list[File], dict[str, 
                     f"release {release} records {'no file' if filed is None else f'{filed[1]} rows'} of"
                     f" market.{table} on this day, the store holds {held[last]} rows of its batches"
                 )
-            files.append(File(first, last, release, table, filed[0], filed[1], filed[2], filed[3]))
+            key, count, size, sha256, version, mode, until = filed
+            if version is None:
+                raise Keep(
+                    f"{key} has no version recorded under Object Lock retention; run markets-archive with"
+                    " archive.retain_days set"
+                )
+            retained = datetime.fromtimestamp(until // 1_000_000_000, UTC)
+            files.append(
+                File(first, last, release, table, key, count, size, sha256, "", {}, version, mode, retained)
+            )
     if not any(counts.values()):
         raise Keep("the store holds no event rows of the day")
     return head, files, counts
@@ -306,7 +331,7 @@ def _verify(
     try:
         for f in files:
             path = folder / f"{f.table}-{f.last}.parquet"
-            bucket.download(f.key, path)
+            bucket.download(f.key, path, f.version_id)
             sha256, md5 = file_digests(path)
             size = path.stat().st_size
             if (size, sha256) != (f.bytes, f.sha256):
@@ -314,7 +339,7 @@ def _verify(
                     f"{f.key} has {size} bytes and SHA-256 {sha256}; release {f.release} recorded"
                     f" {f.bytes} bytes and {f.sha256}"
                 )
-            bucket.verify(f.key, f.sha256, f.bytes, md5, legacy=False)
+            bucket.verify(f.key, f.sha256, f.bytes, md5, legacy=False, version_id=f.version_id)
             table = TABLES[f.table]
             misplaced = lake.out_of_order(con, table, str(path))
             if misplaced:
@@ -335,26 +360,16 @@ def _verify(
     return verified
 
 
-def _retain(
-    bucket: Bucket, evict: EvictSettings, files: list[File], until: datetime, dry_run: bool
-) -> list[File]:
-    """Put each file under Object Lock retention until `until` at least; a dry run only says
-    what it would be. Returns the files with the end of their retention."""
-    retained = []
+def _check_retention(bucket: Bucket, files: list[File], retained_by: datetime) -> None:
+    """S3 states, for the very version each file recorded, the recorded Object Lock mode and a
+    retention lasting until `retained_by` at least."""
     for f in files:
-        _, current = bucket.retention(f.key)
-        if current is None or current < until:
-            if not dry_run:
-                try:
-                    bucket.retain(f.key, evict.retention_mode, until)
-                except ClientError as error:
-                    raise Refused(
-                        f"{f.key} could not be put under Object Lock retention (the bucket must have"
-                        f" Object Lock enabled): {error}"
-                    ) from None
-            current = until
-        retained.append(replace(f, retained_until=current))
-    return retained
+        mode, until = bucket.retention(f.key, f.version_id)
+        if mode != f.lock_mode or until is None or until < retained_by:
+            raise Refused(
+                f"{f.key}: version {f.version_id} is not under {f.lock_mode} retention until"
+                f" {retained_by:%Y-%m-%dT%H:%M:%SZ} (S3 says {mode} until {until})"
+            )
 
 
 def _drop(
@@ -363,7 +378,7 @@ def _drop(
     evict: EvictSettings,
     day: int,
     plan: tuple[int, list[File], dict[str, int]],
-    retain_until: datetime,
+    retained_by: datetime,
     dry_run: bool,
 ) -> dict[str, int]:
     """Under the lock on the release head, check everything again and drop the day; a dry run
@@ -392,22 +407,12 @@ def _drop(
                     raise Refused(
                         f"the store's rows of release {f.release} in market.{f.table} changed during the run"
                     )
-                bucket.verify(f.key, f.sha256, f.bytes, f.md5, legacy=False)
-                _, until = bucket.retention(f.key)
-                if not dry_run and (until is None or until < retain_until):
-                    raise Refused(f"{f.key} is no longer under Object Lock retention until {retain_until}")
-            attested = [
-                {
-                    "object_key": f.key,
-                    "sha256": f.sha256,
-                    "retained_until_ns": int(f.retained_until.timestamp()) * 1_000_000_000,
-                }
-                for f in files
-            ]
+                bucket.verify(f.key, f.sha256, f.bytes, f.md5, legacy=False, version_id=f.version_id)
+            _check_retention(bucket, files, retained_by)
             dropped = dict(
                 pg.execute(
-                    "SELECT evicted_table, evicted_rows FROM market.evict_day(%s, %s, %s::jsonb)",
-                    [day, head, json.dumps(attested)],
+                    "SELECT evicted_table, evicted_rows FROM market.evict_day(%s, %s)",
+                    [day, head],
                 ).fetchall()
             )
             if dry_run:

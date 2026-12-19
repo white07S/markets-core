@@ -311,9 +311,13 @@ pub(crate) fn publish(admin: &mut Client, bucket: &mut Bucket, (first, last): (i
     )?;
     for (table, day, key, rows, bytes, sha256, (low, high)) in files {
         tx.execute(
+            // Each file's version kept under Object Lock retention for 30 days, as
+            // `markets-archive` records it with `archive.retain_days` set.
             "INSERT INTO ingestion.release_files
-                 (last_batch, table_name, day, object_key, rows, bytes, sha256, quotes_first_ns, quotes_last_ns)
-             VALUES ($1, $2, $3::bigint::integer, $4, $5, $6, $7, $8, $9)",
+                 (last_batch, table_name, day, object_key, rows, bytes, sha256, quotes_first_ns, quotes_last_ns,
+                  version_id, lock_mode, retained_until_ns)
+             VALUES ($1, $2, $3::bigint::integer, $4, $5, $6, $7, $8, $9,
+                     'v1', 'GOVERNANCE', (extract(epoch FROM now()) * 1e9)::bigint + 30 * 86400000000000)",
             &[
                 &last,
                 &table,

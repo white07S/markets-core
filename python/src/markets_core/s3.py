@@ -69,13 +69,16 @@ class Bucket:
         *,
         legacy: bool,
         written_before: datetime | None = None,
+        version_id: str | None = None,
     ) -> str:
         """Return the verified SHA-256. Without the store's SHA-256, trust the ETag of a
         single-part PUT, which is the MD5 of its bytes; `md5` was computed from the same
         local bytes as `digest`. Only an object which may predate `x-amz-meta-sha256` may lack
         that metadata then: any object when `legacy` (a read-only check, which cannot know),
         or one whose Last-Modified is more than CLOCK_MARGIN before `written_before`."""
-        head = self.client.head_object(Bucket=self.name, Key=key, ChecksumMode="ENABLED")
+        head = self.client.head_object(
+            Bucket=self.name, Key=key, ChecksumMode="ENABLED", **_version(version_id)
+        )
         if head.get("ContentLength") != size:
             raise OSError(f"{key}: S3 size missing or different")
         # Metadata names are case-insensitive, and botocore keeps the case the store returns.
@@ -103,21 +106,40 @@ class Bucket:
             for obj in page.get("Contents", [])
         }
 
-    def retention(self, key: str) -> tuple[str | None, datetime | None]:
-        """The object's S3 Object Lock mode and the instant its retention ends, if any."""
-        head = self.client.head_object(Bucket=self.name, Key=key)
+    def retention(self, key: str, version_id: str) -> tuple[str | None, datetime | None]:
+        """The Object Lock mode of one version of the object, and when its retention ends."""
+        head = self.client.head_object(Bucket=self.name, Key=key, VersionId=version_id)
         return head.get("ObjectLockMode"), head.get("ObjectLockRetainUntilDate")
 
-    def retain(self, key: str, mode: str, until: datetime) -> None:
-        """Put the object under Object Lock retention until `until` (the bucket must have Object
-        Lock enabled; a store refuses to shorten a retention)."""
-        self.client.put_object_retention(
-            Bucket=self.name, Key=key, Retention={"Mode": mode.upper(), "RetainUntilDate": until}
-        )
+    def protect(
+        self, key: str, digest: str, size: int, md5: str, mode: str, until: datetime
+    ) -> tuple[str, str, datetime]:
+        """Put the current version of the object, verified as `digest`, under Object Lock retention
+        until `until` at least, in `mode` (a version already under compliance stays so; a
+        retention is never shortened). Returns that version's id, mode and end of retention, as
+        S3 states them for that very version after the change. The bucket must have versioning
+        and Object Lock enabled."""
+        version = self.client.head_object(Bucket=self.name, Key=key).get("VersionId")
+        if not version or version == "null":
+            raise OSError(f"{key}: the bucket keeps no versions; enable versioning and Object Lock")
+        self.verify(key, digest, size, md5, legacy=False, version_id=version)
+        current_mode, current_until = self.retention(key, version)
+        wanted = "COMPLIANCE" if "COMPLIANCE" in (mode.upper(), current_mode) else "GOVERNANCE"
+        if current_until is None or current_until < until or current_mode != wanted:
+            self.client.put_object_retention(
+                Bucket=self.name,
+                Key=key,
+                VersionId=version,
+                Retention={"Mode": wanted, "RetainUntilDate": max(until, current_until or until)},
+            )
+        mode_now, until_now = self.retention(key, version)
+        if mode_now != wanted or until_now is None or until_now < until:
+            raise OSError(f"{key}: version {version} is not under {wanted} retention until {until}")
+        return version, mode_now, until_now
 
-    def download(self, key: str, path: Path) -> None:
-        """Write the object's bytes to `path`, a chunk at a time."""
-        body = self.client.get_object(Bucket=self.name, Key=key)["Body"]
+    def download(self, key: str, path: Path, version_id: str | None = None) -> None:
+        """Write the object's bytes (of one version, if given) to `path`, a chunk at a time."""
+        body = self.client.get_object(Bucket=self.name, Key=key, **_version(version_id))["Body"]
         with path.open("wb") as out:
             while chunk := body.read(1 << 20):
                 out.write(chunk)
@@ -135,6 +157,10 @@ class Bucket:
                 for batch in pages.paginate(Bucket=self.name, Prefix=prefix):
                     keys.update(obj["Key"] for obj in batch.get("Contents", []))
         return keys
+
+
+def _version(version_id: str | None) -> dict[str, str]:
+    return {"VersionId": version_id} if version_id else {}
 
 
 def _older(modified: datetime | None, than: datetime | None) -> bool:

@@ -50,7 +50,7 @@
 //! projects the batch after it. A failed batch is an error and Q stays put; the next call tries
 //! the same batch again.
 //!
-//! **Evicted days.** Eviction (`markets-evict`, migration 8) drops the event rows of a UTC day
+//! **Evicted days.** Eviction (`markets-evict`, migration 9) drops the event rows of a UTC day
 //! that a verified release holds; the serving rows, the lifecycle and the versions stay. A batch
 //! that would recompute anything of an evicted day (a minute, a chain whose report is gone, a
 //! withdrawn version's quotes, a latest quote found again) is refused with
@@ -163,7 +163,13 @@ impl std::error::Error for ProjectError {
 /// # Errors
 /// [`ProjectError`] leaves Q and every table as they were; a retry is safe.
 pub fn project_next(client: &mut Client) -> Result<Step, ProjectError> {
-    let mut tx = client.transaction()?;
+    // READ COMMITTED, whatever the session's default: the advisory lock's statement would fix a
+    // REPEATABLE READ snapshot before the heads are read, and an eviction committed while the
+    // projector waited for them would stay unseen, its dropped rows silently missing.
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()?;
     tx.batch_execute(
         "SET LOCAL synchronous_commit = on;
          SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('market-store:project', 0));",
