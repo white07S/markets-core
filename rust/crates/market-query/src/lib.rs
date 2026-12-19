@@ -8,13 +8,16 @@
 //! does not withdraw a trade before it. Pinning the revision the answer names (its last batch
 //! and the reviews recorded by then) gives the same answer whenever it is asked.
 //!
-//! [`RecentStore`] answers from the recent store (route A). A [`Source`] finds rows; the archive
-//! will be another source, and [`compute`] applies the rules over whatever the sources read.
+//! [`Store`] answers from the recent store and, when it is given an [`Archive`], reads the
+//! batches up to the release head B from the archive's verified release ([`Routed`]). A
+//! [`Source`] finds rows; [`compute`] applies the rules over whatever the sources read, so the
+//! answer does not depend on where B is.
 
 pub mod compute;
-mod recent;
 pub mod request;
+mod route;
 mod source;
+mod store;
 
 use std::fmt;
 
@@ -24,9 +27,10 @@ use market_engine::knowledge::MissingVersion;
 use market_engine::lifecycle::TradeStatus;
 
 pub use market_engine::knowledge::{Cutoff, Estimates, Knowledge, Revision};
-pub use recent::RecentStore;
 pub use request::{Basis, Request, RequestError, Resolution, SeriesSet, TimeRange, Version};
-pub use source::Source;
+pub use route::{Archive, NoArchive, RouteError, Routed};
+pub use source::{Batches, Rows, Source};
+pub use store::{Store, StoreError};
 
 /// An answer and what it is as of.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +39,9 @@ pub struct Answer<T> {
     /// ask the same again. Absent only when no batch was visible and none was pinned; the
     /// answer is then empty.
     pub revision: Option<Revision>,
+    /// The last batch of the archive release the rows up to it were read from; absent when
+    /// every row came from the recent store.
+    pub released: Option<BatchId>,
     /// What was read.
     pub read: Read,
     /// The rows or bars.
@@ -142,12 +149,6 @@ impl<E> From<MissingVersion> for QueryError<E> {
 impl<E> From<BarError> for QueryError<E> {
     fn from(error: BarError) -> Self {
         Self::Bar(error)
-    }
-}
-
-impl From<market_store::recent::ReadError> for QueryError<market_store::recent::ReadError> {
-    fn from(error: market_store::recent::ReadError) -> Self {
-        Self::Source(error)
     }
 }
 

@@ -1,6 +1,7 @@
 //! Reads of the recent store for queries, all in one consistent snapshot: the heads, the
-//! file versions and reviews that decide what counts, trade reports with every report of their
-//! chains, quotes, and the served trade minutes.
+//! file versions and reviews that decide what counts, trade reports and the reports of their
+//! chains, quotes, and the served trade minutes. Rows are read for a range of batches, so that a
+//! caller can read the batches up to the release head B elsewhere.
 //!
 //! These reads decide nothing: which versions count at a knowledge cutoff, how chains resolve
 //! and how bars are built belong to `market-engine`; routing and the request model to
@@ -11,7 +12,7 @@ use std::fmt;
 
 use market_core::{
     Availability, AvailableAt, BatchId, EstimateRule, FeedId, FileVersionId, IdError, QuoteEvent, SeriesId,
-    TradeEvent, UtcNanos,
+    TradeEvent, TransactionId, UtcNanos,
 };
 use market_engine::bars::{TradeBar, TradeBarKey};
 use market_engine::knowledge::{Recorded, Review, VersionRecord};
@@ -78,14 +79,16 @@ fn stored(what: &str) -> ReadError {
     ReadError::Stored(what.to_owned())
 }
 
-/// The progress heads: I, the last committed batch, Q, the last projected (visible) one, and
-/// the number of reviews recorded.
+/// The progress heads: I, the last committed batch, Q, the last projected (visible) one, B, the
+/// last batch of the verified archive release, and the number of reviews recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Heads {
     /// I; absent before the first batch.
     pub ingested: Option<BatchId>,
     /// Q; absent before the first batch is projected.
     pub projected: Option<BatchId>,
+    /// B; absent before the first release is verified. Never after Q.
+    pub released: Option<BatchId>,
     /// How many reviews of replaced files have been recorded.
     pub reviewed: u64,
 }
@@ -140,14 +143,15 @@ impl<'c> Snapshot<'c> {
         Ok(self.tx.commit()?)
     }
 
-    /// The heads I and Q.
+    /// The heads I, Q and B, and the reviews recorded.
     ///
     /// # Errors
     /// A query failure, or a stored head outside its domain.
     pub fn heads(&mut self) -> Result<Heads, ReadError> {
-        let row = self
-            .tx
-            .query_one("SELECT ingested, projected, reviewed FROM ingestion.heads", &[])?;
+        let row = self.tx.query_one(
+            "SELECT ingested, projected, verified, reviewed FROM ingestion.heads",
+            &[],
+        )?;
         let head = |index: usize| -> Result<Option<BatchId>, ReadError> {
             Ok(row
                 .try_get::<_, Option<i64>>(index)?
@@ -157,7 +161,8 @@ impl<'c> Snapshot<'c> {
         Ok(Heads {
             ingested: head(0)?,
             projected: head(1)?,
-            reviewed: u64::try_from(row.try_get::<_, i64>(2)?).map_err(|_| stored("review count"))?,
+            released: head(2)?,
+            reviewed: u64::try_from(row.try_get::<_, i64>(3)?).map_err(|_| stored("review count"))?,
         })
     }
 
@@ -226,13 +231,13 @@ impl<'c> Snapshot<'c> {
         })
     }
 
-    /// The trade reports committed by `upto` of `series` whose time on `clock` is in
-    /// `[start, end)`, and every report committed by `upto` of the chains (feed and transaction
-    /// id) they belong to, whatever their series and time. Held and replaced versions included:
-    /// which count is the caller's decision.
+    /// The trade reports committed in `batches` (after the first, up to the second) of `series`
+    /// whose time on `clock` is in `[start, end)`. Held and replaced versions included: which
+    /// count is the caller's decision. The other reports of their chains are
+    /// [`Snapshot::chain_reports`].
     ///
-    /// Reads the reports the projector has recorded (`market.trade_lifecycle`), so `upto` must
-    /// not be after Q.
+    /// Reads the reports the projector has recorded (`market.trade_lifecycle`), so the batches
+    /// must not go past Q.
     ///
     /// # Errors
     /// A query failure, or a stored row that does not rebuild.
@@ -241,25 +246,52 @@ impl<'c> Snapshot<'c> {
         series: &[SeriesId],
         (start, end): (UtcNanos, UtcNanos),
         clock: ReportClock,
-        upto: BatchId,
+        batches: (Option<BatchId>, BatchId),
     ) -> Result<Vec<Recorded<TradeEvent>>, ReadError> {
         let column = match clock {
             ReportClock::Bar => "bar_ns",
             ReportClock::Published => "at_ns",
         };
+        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
+        let picked = format!(
+            "SELECT file_version_id, line FROM market.trade_lifecycle
+              WHERE series_id = ANY($3::bigint[]) AND {column} >= $4 AND {column} < $5
+                AND batch_id > $1 AND batch_id <= $2"
+        );
+        self.picked_reports(&picked, batches, &[&ids, &start.nanos(), &end.nanos()])
+    }
+
+    /// Every trade report committed in `batches` of the chains (feed and transaction id)
+    /// `chains`, whatever its series and time. Held and replaced versions included.
+    ///
+    /// # Errors
+    /// A query failure, or a stored row that does not rebuild.
+    pub fn chain_reports(
+        &mut self,
+        chains: &[(FeedId, TransactionId)],
+        batches: (Option<BatchId>, BatchId),
+    ) -> Result<Vec<Recorded<TradeEvent>>, ReadError> {
+        let feeds: Vec<&str> = chains.iter().map(|(feed, _)| feed.as_str()).collect();
+        let ids: Vec<&str> = chains.iter().map(|(_, id)| id.as_str()).collect();
+        let picked = "SELECT l.file_version_id, l.line FROM market.trade_lifecycle l
+                        JOIN unnest($3::text[], $4::text[]) AS c(feed_id, transaction_id)
+                          ON l.feed_id = c.feed_id AND l.transaction_id = c.transaction_id
+                       WHERE l.batch_id > $1 AND l.batch_id <= $2";
+        self.picked_reports(picked, batches, &[&feeds, &ids])
+    }
+
+    /// The reports of the lifecycle rows `picked` selects (file version and line), whose
+    /// batch bounds are `$1` (exclusive) and `$2`, and whose own parameters start at `$3`.
+    fn picked_reports(
+        &mut self,
+        picked: &str,
+        (after, upto): (Option<BatchId>, BatchId),
+        params: &[&(dyn postgres::types::ToSql + Sync)],
+    ) -> Result<Vec<Recorded<TradeEvent>>, ReadError> {
         let join = "t.feed_id = l.feed_id AND t.chunk_time = l.chunk_time
                     AND t.file_version_id = l.file_version_id AND t.line = l.line";
         let sql = format!(
-            "WITH hit AS (
-                 SELECT feed_id, transaction_id, file_version_id, line FROM market.trade_lifecycle
-                  WHERE series_id = ANY($1::bigint[]) AND {column} >= $2 AND {column} < $3 AND batch_id <= $4),
-             picked AS (
-                 SELECT file_version_id, line FROM hit WHERE transaction_id IS NULL
-                 UNION
-                 SELECT l.file_version_id, l.line FROM market.trade_lifecycle l
-                   JOIN (SELECT DISTINCT feed_id, transaction_id FROM hit WHERE transaction_id IS NOT NULL) c
-                     ON l.feed_id = c.feed_id AND l.transaction_id = c.transaction_id
-                  WHERE l.batch_id <= $4)
+            "WITH picked AS ({picked})
              SELECT {TRADE}, l.late, f.available_ns, NULL::text, f.header, l.batch_id
                FROM picked p
                JOIN market.trade_lifecycle l ON l.file_version_id = p.file_version_id AND l.line = p.line
@@ -272,10 +304,11 @@ impl<'c> Snapshot<'c> {
                JOIN market.late_events t ON l.late AND t.stream = 'trade' AND {join}
                JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id"
         );
-        let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
-        let rows = self
-            .tx
-            .query(&sql, &[&ids, &start.nanos(), &end.nanos(), &upto.get()])?;
+        let after = after.map_or(0, BatchId::get);
+        let upto = upto.get();
+        let mut all: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&after, &upto];
+        all.extend_from_slice(params);
+        let rows = self.tx.query(&sql, &all)?;
         self.load_keys(&rows)?;
         rows.iter()
             .map(|row| {
@@ -289,8 +322,8 @@ impl<'c> Snapshot<'c> {
             .collect()
     }
 
-    /// The quotes committed by `upto` of `series` distributed in `[start, end)`, kept on time or
-    /// late. Held and replaced versions included.
+    /// The quotes committed in `batches` (after the first, up to the second) of `series`
+    /// distributed in `[start, end)`, kept on time or late. Held and replaced versions included.
     ///
     /// # Errors
     /// A query failure, or a stored row that does not rebuild.
@@ -298,24 +331,31 @@ impl<'c> Snapshot<'c> {
         &mut self,
         series: &[SeriesId],
         (start, end): (UtcNanos, UtcNanos),
-        upto: BatchId,
+        (after, upto): (Option<BatchId>, BatchId),
     ) -> Result<Vec<Recorded<QuoteEvent>>, ReadError> {
         // The chunk clock is the distribution time floored to microseconds: it narrows the
         // chunks, the nanoseconds decide.
         let sql = format!(
             "SELECT {QUOTE}, t.batch_id FROM market.quote_events t
-              WHERE t.series_id = ANY($1::bigint[]) AND t.batch_id <= $4
+              WHERE t.series_id = ANY($1::bigint[]) AND t.batch_id > $5 AND t.batch_id <= $4
                 AND t.chunk_time >= market.floor_micros($2) AND t.chunk_time <= market.floor_micros($3)
                 AND t.distributed_ns >= $2 AND t.distributed_ns < $3
              UNION ALL
              SELECT {QUOTE}, t.batch_id FROM market.late_events t
-              WHERE t.stream = 'quote' AND t.series_id = ANY($1::bigint[]) AND t.batch_id <= $4
-                AND t.distributed_ns >= $2 AND t.distributed_ns < $3"
+              WHERE t.stream = 'quote' AND t.series_id = ANY($1::bigint[])
+                AND t.batch_id > $5 AND t.batch_id <= $4 AND t.distributed_ns >= $2 AND t.distributed_ns < $3"
         );
         let ids: Vec<i64> = series.iter().map(|series| series.get()).collect();
-        let rows = self
-            .tx
-            .query(&sql, &[&ids, &start.nanos(), &end.nanos(), &upto.get()])?;
+        let rows = self.tx.query(
+            &sql,
+            &[
+                &ids,
+                &start.nanos(),
+                &end.nanos(),
+                &upto.get(),
+                &after.map_or(0, BatchId::get),
+            ],
+        )?;
         self.load_keys(&rows)?;
         rows.iter()
             .map(|row| {

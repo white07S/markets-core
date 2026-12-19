@@ -1,8 +1,11 @@
 # market-query
 
 Answers a request without the caller knowing where the data lives
-([the design](../../../docs/DESIGN.md#8-the-request-model-and-routing)). Route A, the recent
-store, is in place; releases of the archive (routes B and C) are still to come.
+([the design](../../../docs/DESIGN.md#8-the-request-model-and-routing)). The rows of batches up
+to the release head B can be read from the archive's verified release and the later ones from
+the recent store (routes B and C); the answer is the same wherever B is. A reader of the
+DuckLake archive is not part of this crate yet: an archive is anything that implements
+`Archive` (see [Extending](#extending-sources-and-the-archive)).
 
 ## The request
 
@@ -35,7 +38,7 @@ With a `postgres::Client` that has the `markets_read` role:
 ```rust
 use market_core::{SeriesId, UtcNanos};
 use market_query::{
-    Basis, Cutoff, Estimates, Knowledge, RecentStore, Request, Resolution, SeriesSet, TimeRange, Version,
+    Basis, Cutoff, Estimates, Knowledge, Request, Resolution, SeriesSet, Store, TimeRange, Version,
 };
 
 let request = Request {
@@ -45,7 +48,7 @@ let request = Request {
     knowledge: Knowledge::Cutoff(Cutoff { at: UtcNanos::from_nanos(decision), estimates: Estimates::Exclude }),
     version: Version::Visible,
 };
-let mut store = RecentStore::new(&mut client);
+let mut store = Store::new(&mut client); // or Store::with_archive(&mut client, archive)
 let bars = store.trade_bars(&request, Resolution::minutes(5)?)?;
 // Ask again as of the same revision:
 let again = Request { version: Version::Pinned(bars.revision.expect("a batch is visible")), ..request };
@@ -67,20 +70,60 @@ version committed in the series' feeds or named a replacement by a review (a ref
 no batch but still replaces). Otherwise the events are read and the rules applied for the request. Both
 give the same bars; `Answer::read` says which was used.
 
+## Routing by the release head B
+
+`Store::new` reads every row from the recent store (route A). `Store::with_archive` takes an
+`Archive` as well. In the request's snapshot it reads B (`ingestion.heads.verified`, advanced
+by `markets-archive`) with Q and the reviews, opens the release whose last batch is B, and
+reads:
+
+| Rows | From |
+| --- | --- |
+| Trade reports and quotes of batches up to B | the release |
+| Trade reports and quotes of batches B+1 up to the revision's batch | the recent store |
+| File versions and reviews, which decide what counts | the recent store, which keeps them |
+
+A revision at or before B reads its rows from the release alone (route B). A revision after B
+reads the release plus the tail (route C). Before the first release is verified, every row
+comes from the recent store. Trade reports are found by series and time on each side, and
+then every report of their chains (feed and transaction id) on both sides. A cancellation in
+the tail of a trade in the release, published outside the range asked, is therefore still
+applied. The rules then run once over everything read. `Answer::released` names the release
+read (its last batch), or is absent when every row came from the recent store.
+
+- **No other release in its place.** `Archive::release(B)` returns the release ending at B
+  or fails. An older release would leave batches out; a newer one would count them twice.
+  The request then fails with `QueryError::Source(RouteError::Archive(_))`. It does not fall
+  back to the recent store, even though the recent store still holds every row until
+  eviction exists.
+- **Trade bars from the serving tables** are used on route A only. With a release, bars are
+  computed from the rows read.
+
 Refusals (`QueryError`): an invalid request (`Request`), a series that does not exist
 (`UnknownSeries`), a pinned revision not yet visible (`NotVisible`), a bar sum beyond 28 digits
 (`Bar`), a source that left out a version of a replacement chain (`IncompleteSource`), and a
-failed read (`Source`, retrying may succeed). Before any batch is visible, a request for
+failed read (`Source`, retrying may succeed; `RouteError` says whether the archive or the recent
+store failed). Before any batch is visible, a request for
 `Version::Visible` has an empty answer without a revision.
 
-## Extending: sources
+## Extending: sources and the archive
 
-A `Source` finds rows: trade reports by series and time with every report of their chains,
-quotes, and what decides whether each file version counts, for every version of their
-replacement chains. `compute` applies the rules over
-whatever a source read, so a release of the archive, or a release plus the recent tail, gives
-answers by the same rules. The recent store's snapshot (`market_store::recent::Snapshot`) is a
-source.
+- `Rows` finds the rows of a range of batches (`Batches`, after one batch up to another):
+  trade reports by series and time, every trade report of given chains (feed and transaction
+  id) whatever its series and time, and quotes by series and time. Reports and quotes of every
+  version, counted or not.
+- `Source` is `Rows` plus what decides whether each file version counts, for every version of
+  their replacement chains. The recent store's snapshot (`market_store::recent::Snapshot`) is a
+  source.
+- `Archive` opens one verified release by its last batch; the release is `Rows`. It returns
+  that release or an error, never another release.
+- `Routed` puts a release and a source together at B. `compute` applies the rules over
+  whatever it reads, so any source, routed or not, gives answers by the same rules.
+
+The tests hold the contract in memory (`tests/common/memory.rs`). A property test
+(`tests/route.rs`) checks that routing at any B gives the recent store's answer. It covers
+every revision, cutoff, range and basis, with correction chains on both sides of B, and with
+the recent store either keeping or no longer holding the released batches.
 
 ## Not yet
 
@@ -89,5 +132,9 @@ source.
   rule has one version today, and coverage is read apart (`market_store::coverage`).
 - Paging of raw rows; a request is bounded by its series and range only.
 - Quote bars longer than a minute.
-- Routes B and C, the archive's releases and the lease that protects them.
+- A reader of the DuckLake archive that `markets-archive` publishes (an `Archive`), and the lease
+  that keeps a release's files from cleanup while it is read. Nothing is cleaned up or evicted
+  yet.
+- A fallback to the recent store when the archive cannot be read and the rows are still local:
+  this needs eviction's coverage floor to know they are.
 - An HTTP surface.

@@ -14,20 +14,16 @@
 
 mod common;
 
-use std::collections::BTreeSet;
-use std::convert::Infallible;
-
+use common::memory::Memory;
 use common::{MINUTE, T0, at, price, quote, report, trade};
 use market_core::{
-    Availability, AvailableAt, BatchId, EstimateRule, FileVersionId, Lifecycle, QuoteEvent, SeriesId,
-    TradeEvent, UtcNanos,
+    Availability, AvailableAt, BatchId, EstimateRule, FileVersionId, Lifecycle, SeriesId, UtcNanos,
 };
-use market_engine::bars::bar_time;
 use market_engine::knowledge::{Recorded, Review, Revision, VersionRecord};
 use market_engine::lifecycle::TradeStatus::{self, Cancellation, Cancelled, Effective};
 use market_query::{
-    Basis, Cutoff, Estimates, Knowledge, QueryError, Request, RequestError, Resolution, SeriesSet, Source,
-    TimeRange, Version, compute,
+    Basis, Cutoff, Estimates, Knowledge, QueryError, Request, RequestError, Resolution, SeriesSet, TimeRange,
+    Version, compute,
 };
 
 const TRADES: i64 = 1;
@@ -61,79 +57,6 @@ fn estimated(seconds: i64) -> AvailableAt {
     AvailableAt {
         at: at(seconds),
         method: Availability::Estimated(EstimateRule::DmdMinutePlusDelayV1),
-    }
-}
-
-/// Rows held in memory, found as the recent store finds them.
-#[derive(Default)]
-struct Memory {
-    reports: Vec<Recorded<TradeEvent>>,
-    quotes: Vec<Recorded<QuoteEvent>>,
-    versions: Vec<VersionRecord>,
-}
-
-impl Source for Memory {
-    type Error = Infallible;
-
-    fn reports(
-        &mut self,
-        series: &SeriesSet,
-        range: TimeRange,
-        basis: Basis,
-        upto: BatchId,
-    ) -> Result<Vec<Recorded<TradeEvent>>, Infallible> {
-        let time = |event: &TradeEvent| match basis {
-            Basis::Effective => bar_time(event),
-            Basis::AsPublished => event.ordering_key().at,
-        };
-        let chain = |event: &TradeEvent| {
-            let fields = event.fields();
-            fields
-                .transaction_id
-                .as_ref()
-                .map(|tid| (fields.series.feed().clone(), tid.as_str().to_owned()))
-        };
-        let committed: Vec<&Recorded<TradeEvent>> = self
-            .reports
-            .iter()
-            .filter(|report| report.batch <= upto)
-            .collect();
-        let hit = |report: &Recorded<TradeEvent>| {
-            series.contains(report.series) && range.contains(time(&report.event))
-        };
-        let chains: BTreeSet<_> = committed
-            .iter()
-            .filter(|report| hit(report))
-            .filter_map(|report| chain(&report.event))
-            .collect();
-        Ok(committed
-            .into_iter()
-            .filter(|report| hit(report) || chain(&report.event).is_some_and(|key| chains.contains(&key)))
-            .cloned()
-            .collect())
-    }
-
-    fn quotes(
-        &mut self,
-        series: &SeriesSet,
-        range: TimeRange,
-        upto: BatchId,
-    ) -> Result<Vec<Recorded<QuoteEvent>>, Infallible> {
-        Ok(self
-            .quotes
-            .iter()
-            .filter(|quote| {
-                quote.batch <= upto
-                    && series.contains(quote.series)
-                    && range.contains(quote.event.ordering_key().at)
-            })
-            .cloned()
-            .collect())
-    }
-
-    /// Every version: a superset of the chains of `ids`.
-    fn versions(&mut self, _ids: &[FileVersionId]) -> Result<Vec<VersionRecord>, Infallible> {
-        Ok(self.versions.clone())
     }
 }
 

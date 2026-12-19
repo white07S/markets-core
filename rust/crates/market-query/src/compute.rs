@@ -1,16 +1,19 @@
-//! Answers computed from the rows of a [`Source`]: the versions that count as of the revision and
-//! the knowledge cutoff, the trade chains resolved over the reports that count, then rows or
-//! bars. The rules are `market-engine`'s; this module only applies them to a request.
+//! Answers computed from the rows of a [`Source`]: the reports found and every report of their
+//! chains, the versions that count as of the revision and the knowledge cutoff, the trade chains
+//! resolved over the reports that count, then rows or bars. The rules are `market-engine`'s;
+//! this module only applies them to a request.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use market_core::{AvailableAt, FileVersionId, QuoteEvent, SeriesId, TradeEvent, UtcNanos};
+use market_core::{
+    AvailableAt, FeedId, FileVersionId, QuoteEvent, SeriesId, TradeEvent, TransactionId, UtcNanos,
+};
 use market_engine::bars::{self, Effective, bar_time, minute_of};
 use market_engine::knowledge::{self, Knowledge, Recorded, Revision};
 use market_engine::lifecycle::TradeStatus;
 
 use crate::request::{Basis, Request, Resolution};
-use crate::source::Source;
+use crate::source::{Batches, Source};
 use crate::{QueryError, QuoteBarRow, QuoteRow, TradeBarRow, TradeRow};
 
 /// The versions among `ids` that count as of `revision` under `knowledge`, with their
@@ -37,6 +40,38 @@ fn time_on(basis: Basis, report: &TradeEvent) -> UtcNanos {
     }
 }
 
+/// The chain (feed and transaction id) of a report that has one.
+fn chain(report: &TradeEvent) -> Option<(FeedId, TransactionId)> {
+    let fields = report.fields();
+    fields
+        .transaction_id
+        .as_ref()
+        .map(|id| (fields.series.feed().clone(), id.clone()))
+}
+
+/// The reports of `batches` the request finds, and every report of `batches` of their chains,
+/// whatever its series and time: a correction resolves over its whole chain.
+fn reports<S: Source>(
+    source: &mut S,
+    request: &Request,
+    batches: Batches,
+) -> Result<Vec<Recorded<TradeEvent>>, QueryError<S::Error>> {
+    let found = source
+        .reports(&request.series, request.range, request.basis, batches)
+        .map_err(QueryError::Source)?;
+    let chains: BTreeSet<(FeedId, TransactionId)> =
+        found.iter().filter_map(|report| chain(&report.event)).collect();
+    let mut reports: Vec<Recorded<TradeEvent>> = found
+        .into_iter()
+        .filter(|report| chain(&report.event).is_none())
+        .collect();
+    if !chains.is_empty() {
+        let chains: Vec<(FeedId, TransactionId)> = chains.into_iter().collect();
+        reports.extend(source.chains(&chains, batches).map_err(QueryError::Source)?);
+    }
+    Ok(reports)
+}
+
 /// The trade reports of the request as of `revision`: on [`Basis::Effective`] the effective ones by
 /// execution time, on [`Basis::AsPublished`] every report by publication time with its status.
 /// In time order, then the ordering key.
@@ -48,9 +83,7 @@ pub fn trades<S: Source>(
     request: &Request,
     revision: Revision,
 ) -> Result<Vec<TradeRow>, QueryError<S::Error>> {
-    let recorded = source
-        .reports(&request.series, request.range, request.basis, revision.batch)
-        .map_err(QueryError::Source)?;
+    let recorded = reports(source, request, Batches::through(revision.batch))?;
     let versions = recorded
         .iter()
         .map(|report| report.event.fields().source.file_version);
@@ -96,7 +129,7 @@ pub fn quotes<S: Source>(
     revision: Revision,
 ) -> Result<Vec<QuoteRow>, QueryError<S::Error>> {
     let recorded = source
-        .quotes(&request.series, request.range, revision.batch)
+        .quotes(&request.series, request.range, Batches::through(revision.batch))
         .map_err(QueryError::Source)?;
     let versions = recorded
         .iter()

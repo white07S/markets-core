@@ -6,6 +6,22 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `market-query` routes by the release head B. `Store::with_archive(client, archive)` reads
+  the trade reports and quotes of batches up to B from the release B names, and the later
+  batches, the file versions and the reviews from the recent store. The answer is the one the
+  recent store alone gives, for every B, revision and cutoff, including correction chains whose
+  reports lie on both sides of B. A release that does not end at B fails the request; another
+  release is never read in its place. `Answer::released` names the release read. New:
+  `Archive` (one verified release by its last batch), `Rows`, `Batches`, `Routed`,
+  `RouteError`, `NoArchive`. A reader of the DuckLake archive is not included yet.
+- Breaking (Rust): `market_query::RecentStore` is now `Store` (`Store::new(client)` as before),
+  and its errors are `StoreError<A>`, which says whether the archive or the recent store failed.
+  `Source` is split into `Rows` and `Source: Rows`; each read takes a range of batches
+  (`Batches`) instead of a last batch; and trade reports are found in two reads, `reports` (by
+  series and time) and `chains` (every report of given chains), so that a chain is completed
+  across sources. `market_store::recent::Snapshot::reports` and `quotes` take a range of
+  batches `(after, upto)`; `reports` no longer adds the reports of their chains, and the new
+  `chain_reports` returns them. `Heads` gains `released` (B).
 - `market-py`, the Python bindings for research, built with PyO3 and maturin into one `abi3`
   wheel (CPython 3.11 and later; CI keeps it as the artifact `market-py-wheel`): `events`,
   `bars`, `latest`, `snapshot` and `replay` over a `Store` session, answered by `market-query`

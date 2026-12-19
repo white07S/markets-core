@@ -181,9 +181,10 @@ linked to instruments.
 `market_store::recent::Snapshot` reads the recent store for `market-query`, under the
 `markets_read` role, in one read-only REPEATABLE READ transaction, so the heads and every row
 read are of the same committed state. `Snapshot::open(&mut client)?` starts it and
-`close()` ends it. It reads the heads; the feed of each series; trade reports by series and
-time (execution or publication), with every report of their chains; quotes by series and
-distribution time; for each file version and every version linked to it by reviews (refused
+`close()` ends it. It reads the heads (B, the release head, included); the feed of each series;
+and, for a range of batches (after one, up to another, so that a caller can read the batches up
+to B from the archive), trade reports by series and time (execution or publication), every
+report of given chains (feed and transaction id), and quotes by series and distribution time; for each file version and every version linked to it by reviews (refused
 ones included) its availability and method, whether it is the first of its logical file with a
 batch, and the reviews that name it; whether a review counts that the projector has not
 applied; and the served trade minutes. It decides nothing: which versions count at a

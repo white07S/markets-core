@@ -286,6 +286,15 @@ version it replaces is what could be used. A request's version is a revision, a 
 and the number of reviews recorded (a review can count from the batch it was recorded at); the
 answer names it, so pinning it repeats the answer.
 
+**Decided** for routing (`market-query`, [README](../rust/crates/market-query/README.md#routing-by-the-release-head-b)):
+the source is split by batch, not by time. A release holds every row of its batches, late
+corrections to earlier days included, so batches up to B come from the release B names and
+B+1 up to the revision's batch from PostgreSQL. File versions and reviews are always read from
+PostgreSQL. Trade reports are found on both sides, then every report of their chains on both
+sides, before the rules run once over all of them. A release that does not end at B fails the
+request. With an archive, trade bars are computed from events; the serving tables answer route
+A only.
+
 ## 9. The archive: publish, verify, then evict
 
 1. **Publish** nightly: all batches B+1 … U for a fixed U ≤ Q, corrections to archived periods

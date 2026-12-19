@@ -16,8 +16,10 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_pyarrow::{IntoPyArrow, Table, ToPyArrow};
 use market_core::UtcNanos;
-use market_query::{Answer, Basis, QueryError, RecentStore, Request, Resolution, Revision, TimeRange};
-use market_store::recent::ReadError;
+use market_query::{
+    Answer, Basis, NoArchive, QueryError, Request, Resolution, Revision, Store as QueryStore, StoreError,
+    TimeRange,
+};
 use postgres::{Client, NoTls};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
@@ -61,7 +63,7 @@ const HOUR_NS: i64 = 3_600_000_000_000;
 /// Why a call failed, before it becomes a Python exception.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    Query(QueryError<ReadError>),
+    Query(StoreError<NoArchive>),
     Columns(ColumnError),
 }
 
@@ -76,8 +78,8 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-impl From<QueryError<ReadError>> for Failure {
-    fn from(error: QueryError<ReadError>) -> Self {
+impl From<StoreError<NoArchive>> for Failure {
+    fn from(error: StoreError<NoArchive>) -> Self {
         Self::Query(error)
     }
 }
@@ -197,7 +199,7 @@ fn laid_out<T>(
 /// Asks the store through `client`, and lays the answer out. Runs without the interpreter.
 pub(crate) fn ask(client: &Mutex<Client>, request: &Request, ask: Ask) -> Result<Answered, Failure> {
     let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut store = RecentStore::new(&mut client);
+    let mut store = QueryStore::new(&mut client);
     match ask {
         Ask::Trades => laid_out(store.trades(request)?, columns::trades),
         Ask::Quotes => laid_out(store.quotes(request)?, columns::quotes),

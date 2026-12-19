@@ -14,5 +14,8 @@ market-store.workspace = true
 market-engine.workspace = true
 postgres.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

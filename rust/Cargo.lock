@@ -756,6 +756,7 @@ dependencies = [
  "market-engine",
  "market-store",
  "postgres",
+ "proptest",
 ]
 
 [[package]]

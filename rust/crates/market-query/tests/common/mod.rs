@@ -11,6 +11,8 @@ use market_core::{
 };
 use postgres::{Client, Config, NoTls};
 
+pub(crate) mod memory;
+
 pub(crate) type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 /// 2026-01-05T10:00Z, a minute (and hour) boundary.

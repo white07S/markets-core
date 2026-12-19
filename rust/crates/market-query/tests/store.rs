@@ -3,8 +3,12 @@
 //! A cutoff never returns a row whose file was not available by it; a pinned batch gives the
 //! same answer after later batches; the serving tables and the events give the same bars.
 //!
-//! The suite works in a database of its own (`markets_query_test`) and drops it, and the four
-//! roles the migration creates, at the end.
+//! With an archive, the batches up to the release head B are read from the release B names
+//! and the rest from the recent store: for every B the answers are those of the recent store
+//! alone, and a release that does not end at B is refused.
+//!
+//! Each test works in a database of its own and drops it, and the four roles the migration
+//! creates, at the end.
 #![allow(
     clippy::unwrap_used,
     reason = "fixtures outside #[test] functions; a failed unwrap is a failed test"
@@ -20,6 +24,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use common::memory::{Memory, NoRelease, Releases};
 use common::{Result, Scratch, at, feed, price, quote, report, trade};
 use market_core::{
     Availability, AvailableAt, BatchId, EstimateRule, Event, FileName, FileVersion, FileVersionKey,
@@ -27,11 +32,12 @@ use market_core::{
 };
 use market_engine::lifecycle::TradeStatus::{Cancellation, Cancelled, Effective};
 use market_query::{
-    Answer, Basis, Cutoff, Estimates, Knowledge, QueryError, Read, RecentStore, Request, Resolution,
-    Revision, SeriesSet, TimeRange, Version, compute,
+    Answer, Basis, Cutoff, Estimates, Knowledge, NoArchive, QueryError, Read, Request, Resolution, Revision,
+    RouteError, SeriesSet, Store, StoreError, TimeRange, Version, compute,
 };
 use market_store::ledger::{self, Commit, Content, File, Opened, Row};
-use market_store::{projector, recent::Snapshot};
+use market_store::projector;
+use market_store::recent::{ReportClock, Snapshot};
 use postgres::Client;
 
 const DATABASE: &str = "markets_query_test";
@@ -164,7 +170,7 @@ fn bars(
     version: Version,
 ) -> Result<Answer<Vec<market_query::TradeBarRow>>> {
     let request = request(series, (0, 300), Basis::Effective, knowledge, version);
-    Ok(RecentStore::new(reader).trade_bars(&request, Resolution::MINUTE)?)
+    Ok(Store::new(reader).trade_bars(&request, Resolution::MINUTE)?)
 }
 
 /// Effective trade prices over the first five minutes, with the batch answered as of.
@@ -175,7 +181,7 @@ fn prices(
     version: Version,
 ) -> Result<(Option<Revision>, Vec<String>)> {
     let request = request(series, (0, 300), Basis::Effective, knowledge, version);
-    let answer = RecentStore::new(reader).trades(&request)?;
+    let answer = Store::new(reader).trades(&request)?;
     if let Knowledge::Cutoff(cutoff) = knowledge {
         for row in &answer.data {
             assert!(
@@ -243,7 +249,7 @@ fn cutoffs_and_pinned_batches() -> Result {
     assert!(matches!(
         bars(&mut reader, trades, Knowledge::Latest, Version::Pinned(rev(1, 0))),
         Err(error) if matches!(
-            error.downcast_ref::<QueryError<market_store::recent::ReadError>>(),
+            error.downcast_ref::<StoreError<NoArchive>>(),
             Some(QueryError::NotVisible { visible: None, .. })
         )
     ));
@@ -273,7 +279,7 @@ fn cutoffs_and_pinned_batches() -> Result {
     );
     let refused = bars(&mut reader, trades, Knowledge::Latest, Version::Pinned(rev(2, 0)));
     assert!(matches!(
-        refused.as_ref().map_err(|error| error.downcast_ref::<QueryError<market_store::recent::ReadError>>()),
+        refused.as_ref().map_err(|error| error.downcast_ref::<StoreError<NoArchive>>()),
         Err(Some(QueryError::NotVisible { requested, visible: Some(visible) }))
             if *requested == rev(2, 0) && *visible == rev(1, 0)
     ));
@@ -322,7 +328,7 @@ fn cutoffs_and_pinned_batches() -> Result {
             cutoff(seconds, Estimates::Admit),
             Version::Visible,
         );
-        Ok(RecentStore::new(reader)
+        Ok(Store::new(reader)
             .trades(&request)?
             .data
             .iter()
@@ -445,7 +451,7 @@ fn cutoffs_and_pinned_batches() -> Result {
     let book = series_where(&mut reader, "book_id = '42'")?;
     let quote_rows = |reader: &mut Client, knowledge, version| -> Result<usize> {
         let request = request(book, (0, 60), Basis::Effective, knowledge, version);
-        Ok(RecentStore::new(reader).quotes(&request)?.data.len())
+        Ok(Store::new(reader).quotes(&request)?.data.len())
     };
     assert_eq!(
         quote_rows(&mut reader, cutoff(89, Estimates::Admit), Version::Visible)?,
@@ -466,7 +472,7 @@ fn cutoffs_and_pinned_batches() -> Result {
         Knowledge::Latest,
         Version::Visible,
     );
-    let quote_bars = RecentStore::new(&mut reader).quote_bars(&minute)?;
+    let quote_bars = Store::new(&mut reader).quote_bars(&minute)?;
     assert_eq!(quote_bars.data.len(), 1);
     assert_eq!(quote_bars.data[0].bar.updates, 2);
 
@@ -486,13 +492,13 @@ fn cutoffs_and_pinned_batches() -> Result {
         Knowledge::Latest,
         Version::Visible,
     );
-    let rows = RecentStore::new(&mut reader).trades(&before)?.data;
+    let rows = Store::new(&mut reader).trades(&before)?.data;
     assert_eq!(rows.iter().map(price).collect::<Vec<_>>(), ["7"]);
 
     // A series that does not exist is refused.
     let unknown = request_for_unknown();
     assert!(matches!(
-        RecentStore::new(&mut reader).trades(&unknown),
+        Store::new(&mut reader).trades(&unknown),
         Err(QueryError::UnknownSeries(series)) if series.get() == 999_999
     ));
     Ok(())
@@ -566,5 +572,211 @@ fn a_refused_replacement_counts_from_its_availability() -> Result {
         Version::Visible,
     )?;
     assert_eq!((after.read, after.data.len()), (Read::Serving, 0));
+    Ok(())
+}
+
+/// What a release ending at `last` holds: every report and quote of `series` committed up to
+/// it, as the recent store reads them (versions stay in the recent store).
+fn release_of(reader: &mut Client, series: &[SeriesId], last: BatchId) -> Result<Memory> {
+    let mut snapshot = Snapshot::open(reader)?;
+    let everything = (at(-86_400), at(86_400));
+    let reports = snapshot.reports(series, everything, ReportClock::Bar, (None, last))?;
+    let quotes = snapshot.quotes(series, everything, (None, last))?;
+    snapshot.close()?;
+    Ok(Memory {
+        reports,
+        quotes,
+        versions: Vec::new(),
+    })
+}
+
+/// A request of the sweep, and what it asks for.
+#[derive(Debug)]
+enum Asked {
+    /// Trades, and trade bars of one and five minutes on the effective basis.
+    Trades(Request),
+    /// Quotes and quote bars.
+    Quotes(Request),
+}
+
+/// Every request of the sweep: trades on both bases and quotes, at several cutoffs and every
+/// revision.
+fn sweep(trades: SeriesId, book: SeriesId) -> Vec<Asked> {
+    let knowledge = [
+        Knowledge::Latest,
+        cutoff(150, Estimates::Admit),
+        cutoff(250, Estimates::Exclude),
+        cutoff(320, Estimates::Admit),
+    ];
+    let mut versions = vec![Version::Visible];
+    versions.extend((1..=6).map(|batch| Version::Pinned(rev(batch, 0))));
+    versions.extend((1..=6).map(|batch| Version::Pinned(rev(batch, 1))));
+    let mut asked = Vec::new();
+    for knowledge in knowledge {
+        for &version in &versions {
+            for basis in [Basis::Effective, Basis::AsPublished] {
+                asked.push(Asked::Trades(request(
+                    trades,
+                    (-60, 300),
+                    basis,
+                    knowledge,
+                    version,
+                )));
+            }
+            asked.push(Asked::Quotes(request(
+                book,
+                (0, 60),
+                Basis::Effective,
+                knowledge,
+                version,
+            )));
+        }
+    }
+    asked
+}
+
+/// The answers to `asked` from `store`, without saying how they were read.
+fn answers<A: market_query::Archive>(
+    store: &mut Store<'_, A>,
+    asked: &Asked,
+) -> std::result::Result<String, StoreError<A>> {
+    match asked {
+        Asked::Quotes(request) => {
+            let quotes = store.quotes(request)?;
+            let bars = store.quote_bars(request)?;
+            Ok(format!("{:?} {:?} {:?}", quotes.revision, quotes.data, bars.data))
+        }
+        Asked::Trades(request) => {
+            let trades = store.trades(request)?;
+            let mut text = format!("{:?} {:?}", trades.revision, trades.data);
+            if request.basis == Basis::Effective {
+                for minutes in [1, 5] {
+                    let bars = store.trade_bars(request, Resolution::minutes(minutes).unwrap())?;
+                    text.push_str(&format!(" {:?}", bars.data));
+                }
+            }
+            Ok(text)
+        }
+    }
+}
+
+#[test]
+fn released_batches_are_read_from_the_archive() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create("markets_query_archive_test")? else {
+        return Ok(());
+    };
+    let mut admin = scratch.admin()?;
+    let mut writer = scratch.session("markets_ingest")?;
+    let mut reader = scratch.session("markets_read")?;
+
+    // Batch 1, available at 100: T1 at 10, a trade without a transaction id at 20, T2 at 130.
+    let first = version(&mut writer, "trades-1", 0, observed(100))?;
+    let events = trades_of(
+        &first,
+        &[
+            report(1, Some("T1"), Lifecycle::New, (10, 11), "10", "100"),
+            report(2, None, Lifecycle::New, (20, 21), "11", "50"),
+            report(3, Some("T2"), Lifecycle::New, (130, 131), "12", "10"),
+        ],
+    );
+    commit(&mut writer, &first, &events)?;
+    // Batch 2, available at 200: T1 cancelled and amended to 10.5.
+    let second = version(&mut writer, "trades-2", 0, observed(200))?;
+    let events = trades_of(
+        &second,
+        &[
+            report(1, Some("T1"), Lifecycle::Cancel, (10, 150), "10", "100"),
+            report(2, Some("T1"), Lifecycle::Amend, (10, 151), "10.5", "100"),
+        ],
+    );
+    commit(&mut writer, &second, &events)?;
+    // Batch 3, available at 90: two quotes.
+    let quotes = version(&mut writer, "quotes-1", 0, observed(90))?;
+    let events = [
+        Event::Quote(quote(quotes.id, 1, 5, "9.9", "10.1")),
+        Event::Quote(quote(quotes.id, 2, 50, "9.8", "10.2")),
+    ];
+    commit(&mut writer, &quotes, &events)?;
+    // Batch 4, available at 300: T2 cancelled, published after every range asked: as published,
+    // only its chain finds it.
+    let third = version(&mut writer, "trades-3", 0, observed(300))?;
+    let events = trades_of(
+        &third,
+        &[report(1, Some("T2"), Lifecycle::Cancel, (130, 400), "12", "10")],
+    );
+    commit(&mut writer, &third, &events)?;
+    // Batch 5, available at 350: a second version of trades-1, reviewed to replace the first.
+    let replacement = version(&mut writer, "trades-1", 1, observed(350))?;
+    let events = trades_of(
+        &replacement,
+        &[report(1, None, Lifecycle::New, (40, 41), "99", "1")],
+    );
+    commit(&mut writer, &replacement, &events)?;
+    review(&mut writer, &first, &replacement)?;
+    // Batch 6: a report published before the trade stream's seal, kept among the late events.
+    admin.execute(
+        "INSERT INTO ingestion.seals VALUES ('example', 'trade', $1)",
+        &[&at(0).nanos()],
+    )?;
+    let late = version(&mut writer, "trades-late", 0, observed(400))?;
+    let events = trades_of(&late, &[report(1, None, Lifecycle::New, (-30, -29), "7", "1")]);
+    commit(&mut writer, &late, &events)?;
+    projector::project_pending(&mut writer)?;
+
+    let trades = series_where(&mut reader, "instrument = 'QZ4417020139'")?;
+    let book = series_where(&mut reader, "book_id = '42'")?;
+    // The scenario resolves a chain across B: as of batch 4, before the review, T2 is cancelled
+    // and T1 amended.
+    assert_eq!(
+        prices(&mut reader, trades, Knowledge::Latest, Version::Pinned(rev(4, 0)))?.1,
+        ["10.5", "11"]
+    );
+
+    let asked = sweep(trades, book);
+    let expected: Vec<String> = asked
+        .iter()
+        .map(|asked| answers(&mut Store::new(&mut reader), asked).map_err(|error| error.to_string()))
+        .collect::<std::result::Result<_, _>>()?;
+    let visible = request(
+        trades,
+        (-60, 300),
+        Basis::Effective,
+        Knowledge::Latest,
+        Version::Visible,
+    );
+    let mut releases = Releases::default();
+    for last in 1..=6 {
+        admin.execute("UPDATE ingestion.heads SET verified = $1", &[&last])?;
+        releases.0.insert(
+            batch(last),
+            release_of(&mut reader, &[trades, book], batch(last))?,
+        );
+        for (asked, expected) in asked.iter().zip(&expected) {
+            let mut store = Store::with_archive(&mut reader, releases.clone());
+            assert_eq!(
+                answers(&mut store, asked).map_err(|error| error.to_string())?,
+                *expected,
+                "B = {last}: {asked:?}"
+            );
+        }
+        let answer = Store::with_archive(&mut reader, releases.clone()).trades(&visible)?;
+        assert_eq!(answer.released, Some(batch(last)));
+        // Without an archive, B changes nothing: every row comes from the recent store.
+        let recent = Store::new(&mut reader).trade_bars(&visible, Resolution::MINUTE)?;
+        assert_eq!((recent.released, recent.read), (None, Read::Serving));
+
+        // A release that does not end at B is refused, never read in its place.
+        let mut behind = releases.clone();
+        behind.0.remove(&batch(last));
+        let refused = Store::with_archive(&mut reader, behind).trades(&visible);
+        assert!(
+            matches!(
+                refused,
+                Err(QueryError::Source(RouteError::Archive(NoRelease(missing)))) if missing == batch(last)
+            ),
+            "B = {last}: {refused:?}"
+        );
+    }
     Ok(())
 }
