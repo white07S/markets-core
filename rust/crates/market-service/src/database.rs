@@ -500,6 +500,37 @@ mod tests {
         );
     }
 
+    /// With `database.ca_file` and no `sslmode`, a server that declines TLS gets no login in
+    /// plain text: the password would otherwise cross the network unencrypted.
+    #[test]
+    fn with_a_ca_file_a_server_declining_tls_gets_no_plaintext_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../examples/database-ca.pem");
+        std::fs::copy(ca, dir.path().join("ca.pem")).unwrap();
+        let (listener, port) = listener();
+        let text = format!(
+            "[database]\nurl = \"postgresql://markets@localhost:{port}/markets?connect_timeout=3\"\n\
+             password_env = \"P\"\nca_file = \"ca.pem\"\n"
+        );
+        let settings =
+            crate::Settings::parse(&text, dir.path(), None, |_| Some("secret".to_owned())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 8];
+            stream.read_exact(&mut request).unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47], "an SSLRequest first");
+            stream.write_all(b"N").unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut next = [0; 1];
+            matches!(stream.read(&mut next), Ok(1))
+        });
+        let database = Database::new(settings.database, settings.database_ca, None).unwrap();
+        let error = database.connect().err().unwrap();
+        let sent_in_plain_text = server.join().unwrap();
+        assert!(!sent_in_plain_text, "a login was sent without TLS");
+        assert!(error.to_string().contains("TLS"), "{error}");
+    }
+
     #[test]
     fn attempts_beyond_the_bound_fail_at_once() {
         let database = Database::new(config(5432, ""), None, None).unwrap();

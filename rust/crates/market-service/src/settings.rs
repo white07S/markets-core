@@ -82,8 +82,8 @@ impl Settings {
         let collector = market_collector::Settings::parse(text, base, home)?;
         let file = Document::parse(text)?;
         let section = file.required("database")?;
-        let database = database(section, &env)?;
-        let database_ca = database_ca(section, &database, base, home)?;
+        let mut database = database(section, &env)?;
+        let database_ca = database_ca(section, &mut database, base, home)?;
         Ok(Self {
             collector,
             database,
@@ -163,10 +163,12 @@ fn database(
 }
 
 /// The certificate authorities of `database.ca_file`, read and checked at start: a PEM file of
-/// one or more certificates, which TLS needs (not `sslmode=disable`).
+/// one or more certificates. A CA asks for TLS, so `sslmode=prefer` (the default) becomes
+/// `require`: a server that declines TLS must not get the login in plain text. `disable` is
+/// refused.
 fn database_ca(
     section: Section<'_>,
-    config: &postgres::Config,
+    config: &mut postgres::Config,
     base: &Path,
     home: Option<&Path>,
 ) -> Result<Option<rustls::RootCertStore>, SettingsError> {
@@ -180,6 +182,9 @@ fn database_ca(
             "needs TLS, which sslmode=disable in database.url turns off".to_owned(),
         ));
     }
+    config.ssl_mode(SslMode::Require);
+    // The rules of `sslmode=require`, now that it is.
+    check_addresses(config).map_err(|why| refuse(format!("asks for TLS, and then database.url {why}")))?;
     let text = fs::read(&path).map_err(|error| refuse(format!("cannot read {}: {error}", path.display())))?;
     let mut roots = rustls::RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(&text) {
@@ -257,6 +262,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    use postgres::config::SslMode;
+
     use super::Settings;
 
     fn parse_with(text: &str, env: &[(&str, &str)]) -> Result<Settings, String> {
@@ -273,6 +280,32 @@ mod tests {
     }
 
     const DB: &str = "[database]\nurl = \"postgresql://markets@db.example.com:5432/markets\"\n";
+
+    /// `database.ca_file` asks for TLS: `prefer` becomes `require`, and its rules apply.
+    #[test]
+    fn a_ca_file_requires_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../examples/database-ca.pem");
+        std::fs::copy(ca, dir.path().join("ca.pem")).unwrap();
+        let parse = |url: &str| {
+            let text = format!("[database]\nurl = \"{url}\"\nca_file = \"ca.pem\"\n");
+            Settings::parse(&text, dir.path(), None, |_| None).map_err(|error| error.0)
+        };
+        for url in [
+            "postgresql://markets@db.example.com/markets",
+            "postgresql://markets@db.example.com/markets?sslmode=prefer",
+        ] {
+            let settings = parse(url).unwrap();
+            assert_eq!(settings.database.get_ssl_mode(), SslMode::Require, "{url}");
+        }
+        let error = parse("postgresql://markets@/markets?hostaddr=10.0.0.5").unwrap_err();
+        assert!(
+            error.starts_with(
+                "database.ca_file: asks for TLS, and then database.url sslmode=require needs a host name"
+            ),
+            "{error}"
+        );
+    }
 
     #[test]
     fn the_defaults_are_the_schemas() {

@@ -132,8 +132,9 @@ class Database(_Section):
     ca_file: Line | None = Field(
         default=None,
         description="a PEM file of the certificate authorities the server's certificate must chain "
-        "to (for a server whose certificate a private CA signed), checked with its host name; "
-        "unset, `markets-engine` trusts the Mozilla roots. The Python programs give it to libpq as "
+        "to (for a server whose certificate a private CA signed), checked with its host name, and "
+        "TLS is then required (`markets-engine` turns `sslmode=prefer` into `require`); unset, "
+        "`markets-engine` trusts the Mozilla roots. The Python programs give it to libpq as "
         "`sslrootcert` with `sslmode=verify-full`, so `database.url` must not name `sslrootcert` "
         "or `sslmode=disable`",
         examples=["database-ca.pem"],

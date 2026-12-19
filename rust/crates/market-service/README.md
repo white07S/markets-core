@@ -51,7 +51,8 @@ place).
   `sslmode=prefer` (the default) or `require`, the server's certificate is verified against the
   certificates of `database.ca_file` (a PEM file, read at start), or else the Mozilla roots, and
   its host name, as libpq's `verify-full` does: a server whose certificate a private CA signed
-  needs that CA in `database.ca_file`.
+  needs that CA in `database.ca_file`, which also makes TLS required (`sslmode=prefer`, the
+  default, becomes `require`), so a server that declines TLS never gets the login in plain text.
 - Deadlines, the engine's defaults where `database.url` sets none: a connection attempt as a
   whole (TCP, TLS and the login) ends after `connect_timeout` (10 s), also against a server
   that accepts and then says nothing; with several hosts, each is tried in turn with the whole
