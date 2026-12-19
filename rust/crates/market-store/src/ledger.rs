@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! open(key) ─▶ parse with the id ─▶ commit(file)
-//!                                    ├─ series ids, binary COPY into a session staging table
+//!                                    ├─ series ids, committed on their own
+//!                                    ├─ binary COPY into a session staging table
 //!                                    └─ under the heads row lock: claim the version, next batch,
 //!                                       route by the seals, ranges, errors, work item, head I
 //! ```
@@ -21,6 +22,13 @@
 //! the lock on `ingestion.heads`, in the transaction that advances `ingested`. An aborted
 //! transaction advances nothing. A refused (quarantined) file records its version and reason
 //! without a batch.
+//!
+//! **Series.** The series of a file's rows are created in a short transaction of their own,
+//! committed before the one that waits for the heads row. A commit that opens a chunk of an
+//! event table takes a SHARE ROW EXCLUSIVE lock on the tables its keys reference
+//! (`ref.event_series` among them); a writer that had inserted series and then waited for the
+//! heads row would hold a lock that conflicts, while the writer holding the heads row waited for
+//! it. A commit that fails afterwards leaves its new series behind, unused; a retry finds them.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -193,14 +201,23 @@ pub fn commit(client: &mut Client, file: &File<'_>) -> Result<Commit, LedgerErro
     if let Content::Parsed { rows, .. } = file.content {
         check_rows(version, rows)?;
     }
+    // The series first, in a transaction of their own (see the module's **Series**).
+    let series = {
+        let mut tx = client.transaction()?;
+        // Skip the work for a version committed already; the claim below decides.
+        if let Some(id) = committed(&mut tx, &version.key)? {
+            return Ok(Commit::AlreadyCommitted(id));
+        }
+        let series = match file.content {
+            Content::Parsed { rows, .. } => series_ids(&mut tx, rows)?,
+            Content::Refused { .. } => BTreeMap::new(),
+        };
+        tx.commit()?;
+        series
+    };
     let mut tx = client.transaction()?;
     tx.batch_execute("SET LOCAL synchronous_commit = on")?;
-    // Skip the work for a version committed already; the claim below decides.
-    if let Some(id) = committed(&mut tx, &version.key)? {
-        return Ok(Commit::AlreadyCommitted(id));
-    }
     if let Content::Parsed { rows, .. } = file.content {
-        let series = series_ids(&mut tx, rows)?;
         stage(&mut tx, rows, &series)?;
     }
     // The writer lock: one claim, one batch number and one head update at a time.
