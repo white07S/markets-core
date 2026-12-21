@@ -29,8 +29,8 @@
 //! [`Step`] says where they are, so a reader keys what it keeps on the pair, never on Q alone.
 //!
 //! **Work per batch.** Each step is a few set-based statements over all the keys the batch
-//! touches (one read, one delete, one insert), never a statement per key, and nothing reads a
-//! whole day: minute rows are recomputed whole from their events, and day rows change by what
+//! touches (one read, one delete per UTC day changed, one insert), never a statement per key, and
+//! nothing reads a whole day: minute rows are recomputed whole from their events, and day rows change by what
 //! their minute rows lost and gained (see `days`).
 //!
 //! **Determinism.** Each changed minute row is recomputed whole from the events of batches up to
@@ -71,6 +71,19 @@
 //! with Q in one transaction. A crash leaves Q at the last batch fully applied, and the next call
 //! projects the batch after it. A failed batch is an error and Q stays put; the next call tries
 //! the same batch again.
+//!
+//! **Compressed days.** The minute tables move a day's chunk to the columnstore once the day is
+//! over (migration 2), and a batch may still change that day: a late row, a correction, a
+//! review. The statements that delete minute rows therefore run once per UTC day the batch
+//! changes, each naming that day's series and range of minutes as values (`series_id = ANY(..)`,
+//! `minute BETWEEN ..`) beside the per-key join, so that TimescaleDB plans only that day's chunk
+//! and decompresses only those series' segments within that range: a batch of the current day's
+//! minutes touches no compressed chunk, and one that changes two days far apart decompresses
+//! nothing of the days between them. TimescaleDB refuses a statement that decompresses more rows than
+//! `timescaledb.max_tuples_decompressed_per_dml_transaction` (100 000 by default), a guard
+//! against unbounded statements. The projector's statements are bounded by its batch as above,
+//! and that decompression is the work a change to a past day needs, so the projector lifts the
+//! limit for its own transaction instead of stopping at a size it cannot choose.
 //!
 //! **Evicted days.** Eviction (`markets-evict`, migration 9) drops the event rows of a UTC day
 //! that a verified release holds; the serving rows, the lifecycle and the versions stay. A batch
@@ -201,6 +214,7 @@ pub fn project_next(client: &mut Client) -> Result<Step, ProjectError> {
         .start()?;
     tx.batch_execute(
         "SET LOCAL synchronous_commit = on;
+         SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0;
          SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('market-store:project', 0));",
     )?;
     let heads = tx.query_one("SELECT projected, ingested, applied FROM ingestion.heads", &[])?;
@@ -396,6 +410,41 @@ fn stored_time(at: UtcNanos) -> Result<SystemTime, ProjectError> {
         UNIX_EPOCH.checked_sub(span)
     }
     .ok_or_else(|| ProjectError::Stored("time".to_owned()))
+}
+
+/// The minute keys of one UTC day, and the first and last of those minutes as stored times.
+struct DayKeys {
+    series: Vec<i64>,
+    starts: Vec<i64>,
+    first: SystemTime,
+    last: SystemTime,
+}
+
+/// `minutes` by UTC day, for a statement over minute rows that runs once per day with that day's
+/// keys and bounds, so that it reaches only that day's chunk and, in it, the columnstore segments
+/// of those series within that day's range of minutes (see "Compressed days").
+fn by_day(minutes: &BTreeSet<MinuteKey>) -> Result<Vec<DayKeys>, ProjectError> {
+    let mut days: BTreeMap<UtcNanos, (Vec<i64>, Vec<i64>)> = BTreeMap::new();
+    for &(series, minute) in minutes {
+        let (day_series, day_starts) = days.entry(day_of(minute)).or_default();
+        day_series.push(series.get());
+        day_starts.push(minute.nanos());
+    }
+    days.into_values()
+        .map(|(series, starts)| {
+            let bound = |at: Option<&i64>| {
+                at.ok_or_else(|| ProjectError::Stored("empty day of minutes".to_owned()))
+                    .and_then(|&at| stored_time(UtcNanos::from_nanos(at)))
+            };
+            let (first, last) = (bound(starts.iter().min())?, bound(starts.iter().max())?);
+            Ok(DayKeys {
+                series,
+                starts,
+                first,
+                last,
+            })
+        })
+        .collect()
 }
 
 /// [`stored_time`] of each instant in nanoseconds.
@@ -1268,8 +1317,8 @@ impl<'a, 'c> Projection<'a, 'c> {
     }
 
     /// Recomputes the trade bars of every minute in `minutes` from its effective reports, and
-    /// the day breakdowns by the bars replaced and written: one read, one delete and one insert
-    /// for all the minutes.
+    /// the day breakdowns by the bars replaced and written: one read and one insert for all the
+    /// minutes, and one delete per UTC day among them.
     fn trade_minutes(&mut self, minutes: &BTreeSet<MinuteKey>) -> Result<(), ProjectError> {
         if minutes.is_empty() {
             return Ok(());
@@ -1307,28 +1356,34 @@ impl<'a, 'c> Projection<'a, 'c> {
                 });
             }
         }
-        let old = self
-            .tx
-            .query(
+        let mut old = Vec::new();
+        for day in by_day(minutes)? {
+            let deleted = self.tx.query(
                 &format!(
                     "DELETE FROM serving_v2.trade_minute m
                       USING unnest($1::bigint[], $2::bigint[], $3::timestamptz[]) AS k(series, minute, at)
                       WHERE m.series_id = k.series AND m.minute = k.at
+                        AND m.series_id = ANY($1) AND m.minute BETWEEN $4 AND $5
                      RETURNING {TRADE_BAR}, k.minute"
                 ),
-                &[&series, &starts, &stored_times(&starts)?],
-            )?
-            .iter()
-            .map(|row| {
+                &[
+                    &day.series,
+                    &day.starts,
+                    &stored_times(&day.starts)?,
+                    &day.first,
+                    &day.last,
+                ],
+            )?;
+            for row in &deleted {
                 let (series, key, bar) = rows::trade_bar(row)?;
-                Ok(MinuteBar {
+                old.push(MinuteBar {
                     series,
                     minute: UtcNanos::from_nanos(row.try_get(18)?),
                     key,
                     bar,
-                })
-            })
-            .collect::<Result<Vec<_>, ProjectError>>()?;
+                });
+            }
+        }
         let breakdowns = Breakdowns::prepare(self.tx, &old, &new)?;
         self.insert_trade_bars(&new)?;
         breakdowns.apply(self.tx, &self.feed, self.batch.get())?;
@@ -1503,8 +1558,9 @@ impl<'a, 'c> Projection<'a, 'c> {
     }
 
     /// Recomputes the quote bars of every minute in `minutes` from its quotes of batches up to
-    /// this one, without withdrawn versions: one read, one delete and one insert for all. The
-    /// quotes of `version`, every one of them in `known` when it holds any, are not read again.
+    /// this one, without withdrawn versions: one read and one insert for all, and one delete per
+    /// UTC day among them. The quotes of `version`, every one of them in `known` when it holds
+    /// any, are not read again.
     fn quote_minutes(
         &mut self,
         minutes: &BTreeSet<MinuteKey>,
@@ -1587,12 +1643,15 @@ impl<'a, 'c> Projection<'a, 'c> {
                 c.valid.push(bar.valid_ns);
             }
         }
-        self.tx.execute(
-            "DELETE FROM serving_v2.quote_minute m
-              USING unnest($1::bigint[], $2::timestamptz[]) AS k(series, at)
-              WHERE m.series_id = k.series AND m.minute = k.at",
-            &[&series, &stored_times(&starts)?],
-        )?;
+        for day in by_day(minutes)? {
+            self.tx.execute(
+                "DELETE FROM serving_v2.quote_minute m
+                  USING unnest($1::bigint[], $2::timestamptz[]) AS k(series, at)
+                  WHERE m.series_id = k.series AND m.minute = k.at
+                    AND m.series_id = ANY($1) AND m.minute BETWEEN $3 AND $4",
+                &[&day.series, &stored_times(&day.starts)?, &day.first, &day.last],
+            )?;
+        }
         if c.minute.is_empty() {
             return Ok(());
         }

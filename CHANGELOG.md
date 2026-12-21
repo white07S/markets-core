@@ -6,6 +6,16 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- The projector no longer stops once a past day's minute chunk is in the columnstore. It
+  deletes the minute rows it replaces (`serving_v2.quote_minute`, `serving_v2.trade_minute`)
+  once per UTC day the batch changes, naming that day's series and range of minutes, so a batch
+  of the current day reaches no compressed chunk, where before it decompressed every compressed
+  day and, past TimescaleDB's `timescaledb.max_tuples_decompressed_per_dml_transaction`
+  (100 000 rows by default), failed with "tuple decompression limit exceeded" on every retry. A
+  batch that does change a past day (a late row, a correction, a review) decompresses only the
+  segments of the series it changes on that day, within the range of minutes it changes there,
+  and the projector lifts that limit for its own transaction.
+
 ## [0.5.0] - 2026-12-19
 
 - `markets-engine` names instruments, so a deployment no longer needs `markets-collect` for

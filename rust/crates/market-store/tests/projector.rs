@@ -1242,6 +1242,108 @@ fn a_quote_too_wide_to_measure_is_recorded_not_a_stop() -> Result {
     replay_matches(&mut admin, &mut writer, 1)
 }
 
+/// The columnstore status of the quote minute chunk that holds `at` (seconds after T0): 1 when it
+/// is compressed and untouched since, with bit 8 when rows were written or decompressed into it.
+fn quote_chunk_status(admin: &mut Client, at: i64) -> Result<i32> {
+    Ok(admin
+        .query_one(
+            "SELECT c.status FROM _timescaledb_catalog.chunk c
+               JOIN timescaledb_information.chunks i
+                 ON c.relid = format('%I.%I', i.chunk_schema, i.chunk_name)::regclass
+              WHERE i.hypertable_schema = 'serving_v2' AND i.hypertable_name = 'quote_minute'
+                AND to_timestamp($1::double precision) >= i.range_start
+                AND to_timestamp($1::double precision) < i.range_end",
+            &[&((T0 / SECOND + at) as f64)],
+        )?
+        .try_get(0)?)
+}
+
+/// Days whose minute chunks are in the columnstore: a batch of a later day leaves them as they
+/// are; a batch that changes a compressed day and a later one decompresses nothing of the
+/// compressed day between them; and its late row is projected into the compressed day, whatever
+/// TimescaleDB's limit on the rows one statement may decompress (set here to 1 for the writer's
+/// session, below the two minute rows of the series' segment that the late row decompresses).
+#[test]
+fn compressed_days_are_left_alone_and_take_a_late_row() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    const DAY: i64 = 86_400;
+    let first = version(&mut writer, "quotes-day-1")?;
+    commit(
+        &mut writer,
+        &first,
+        &[
+            quote(first.id, 1, 10, "9.9", Some("10.1")),
+            quote(first.id, 2, 70, "9.9", Some("10.1")),
+        ],
+    )?;
+    let second = version(&mut writer, "quotes-day-2")?;
+    commit(
+        &mut writer,
+        &second,
+        &[quote(second.id, 1, DAY + 10, "9.8", Some("10.2"))],
+    )?;
+    assert_eq!(projector::project_pending(&mut writer)?, Some(BatchId::new(2)?));
+    admin.batch_execute(
+        "SELECT public.compress_chunk(c) FROM public.show_chunks('serving_v2.quote_minute') c",
+    )?;
+    assert_eq!(quote_chunk_status(&mut admin, 10)?, 1);
+    assert_eq!(quote_chunk_status(&mut admin, DAY + 10)?, 1);
+    writer.batch_execute("SET timescaledb.max_tuples_decompressed_per_dml_transaction = 1")?;
+
+    let third = version(&mut writer, "quotes-day-3")?;
+    commit(
+        &mut writer,
+        &third,
+        &[quote(third.id, 1, 2 * DAY + 10, "9.6", Some("10.4"))],
+    )?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Projected(revision(3, 0))
+    );
+    for day in [0, DAY] {
+        assert_eq!(
+            quote_chunk_status(&mut admin, day + 10)?,
+            1,
+            "a batch of a later day decompressed a compressed day"
+        );
+    }
+
+    let late = version(&mut writer, "quotes-day-1-and-3")?;
+    commit(
+        &mut writer,
+        &late,
+        &[
+            quote(late.id, 1, 30, "9.7", Some("10.3")),
+            quote(late.id, 2, 2 * DAY + 20, "9.5", Some("10.5")),
+        ],
+    )?;
+    assert_eq!(
+        projector::project_next(&mut writer)?,
+        Step::Projected(revision(4, 0))
+    );
+    assert_eq!(
+        quote_chunk_status(&mut admin, DAY + 10)?,
+        1,
+        "a batch of two days decompressed the day between them"
+    );
+    check(
+        &mut admin,
+        "SELECT count(*) = 4
+                AND bool_and(updates = 2 AND batch_id = 4)
+                    FILTER (WHERE minute IN ('2026-01-05 10:00:00+00', '2026-01-07 10:00:00+00'))
+                AND bool_and(updates = 1 AND batch_id = 1)
+                    FILTER (WHERE minute = '2026-01-05 10:01:00+00')
+                AND bool_and(updates = 1 AND batch_id = 2)
+                    FILTER (WHERE minute = '2026-01-06 10:00:00+00')
+           FROM serving_v2.quote_minute",
+    )?;
+    replay_matches(&mut admin, &mut writer, 4)
+}
+
 /// A report without a price, with a reason and then without one, can be a series' latest trade:
 /// it keeps its currency and notation there as in the events.
 fn unpriced_latest_trades(admin: &mut Client, writer: &mut Client) -> Result {
