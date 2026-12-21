@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
 - The projector no longer stops once a past day's minute chunk is in the columnstore. It
   deletes the minute rows it replaces (`serving_v2.quote_minute`, `serving_v2.trade_minute`)
   once per UTC day the batch changes, naming that day's series and range of minutes, so a batch
