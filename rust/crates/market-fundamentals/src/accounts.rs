@@ -22,6 +22,10 @@ pub struct Row<'a> {
     pub end: Date,
     /// The filing's place in [`Accounts::filings`].
     pub filing: usize,
+    /// The day it was filed.
+    pub filed: Date,
+    /// Whether that filing is an annual report.
+    pub annual: bool,
     /// The number as the source writes it.
     pub value: &'a str,
 }
@@ -131,6 +135,8 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
             start: fact.start,
             end: fact.end,
             filing: rank,
+            filed: fact.filed,
+            annual: sec::is_annual(fact.form),
             value: fact.value,
         };
         rows.push(row);
@@ -161,12 +167,8 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
         }
         by_concept.entry((taxonomy, tag, unit)).or_default().push(row);
     }
-    let span = rows
-        .iter()
-        .map(|row| row.end)
-        .fold(None, |span: Option<(Date, Date)>, end| {
-            Some(span.map_or((end, end), |(first, last)| (first.min(end), last.max(end))))
-        });
+    // From the first to the last day the company's reported periods end on.
+    let span = closings.first().copied().zip(closings.last().copied());
     let mut figures = Vec::new();
     let mut currency = None;
     if let Some((first, last)) = span {
@@ -275,6 +277,8 @@ fn observations(
                     start: row.start,
                     end: row.end,
                     filing: row.filing,
+                    filed: row.filed,
+                    annual: row.annual,
                     value: Decimal::parse(row.value).ok()?,
                 })
             })
@@ -283,12 +287,14 @@ fn observations(
     let Some(beside) = metric.parts_beside else {
         return all;
     };
-    let beside = beside
-        .iter()
-        .flat_map(|tag| rows("us-gaap", tag))
-        .filter_map(|row| Some((row.start?, row.end)))
-        .collect();
-    normalize::totals_only(all, &beside)
+    let mut amounts: BTreeMap<(Date, Date), Decimal> = BTreeMap::new();
+    for row in beside.iter().flat_map(|tag| rows("us-gaap", tag)) {
+        if let (Some(start), Ok(value)) = (row.start, Decimal::parse(row.value)) {
+            let most = amounts.entry((start, row.end)).or_insert(value);
+            *most = value.max(*most);
+        }
+    }
+    normalize::totals_only(all, &amounts)
 }
 
 fn year_end(submissions: &Submissions) -> Option<(i8, i8)> {

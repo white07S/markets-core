@@ -4,18 +4,20 @@
 //! is another period than the fact's own. So nothing here reads that label: a period is known by
 //! its dates and the company's fiscal years.
 //!
-//! - **Fiscal years** are the year-long periods the annual reports close on. Without an annual
-//!   report yet, the year end the source states is used. A year is named for the calendar year it
-//!   ends in, a 52- or 53-week year ending in early January for the one before.
+//! - **Fiscal years** are the year-long periods the annual reports state, one to a label, with
+//!   whole years between them filled in. Without an annual report yet, the year end the source
+//!   states is used. A year is named for the calendar year it ends in, a 52- or 53-week year
+//!   ending in early January for the one before.
 //! - **Which value.** Tags of one tier mean the same; a later tier means something close. As first
-//!   filed, the first filing that states the period decides, whatever the tier, then the tier and
-//!   the order of the tags. As last restated, the first tier that states the period at all, then
-//!   its last filing.
+//!   filed, the first filing that states the period decides, whatever the tier. As last restated,
+//!   the first tier that states the period at all, then its last filing. A whole year is what an
+//!   annual report states, where one does.
 //! - **Quarters** are taken as reported, else by subtracting year-to-date amounts, never for a
-//!   metric that does not add up (per-share figures). The amount subtracted is the one known when
-//!   the longer period was filed; if none was, the first filed later. A longer period restated
-//!   without the shorter one (after a spin-off, say) is not comparable with it: the quarter is then
-//!   taken from the last version of both that is.
+//!   metric that does not add up (per-share figures). As first filed, whichever was known first.
+//! - **What is subtracted from what.** Only amounts of one tier stated in the same round of
+//!   filings: both in the year they were new, or both as comparatives a year later. Between two
+//!   rounds, a company that sold a business restates both; where only one amount changed, the
+//!   round in which they do not match is left out.
 //! - **A quarter's place** is the one its last day is nearest to, counted in quarters from the
 //!   year's first day, and at most 25 days away: quarters of 12 and 16 weeks fit, a quarter of
 //!   another calendar does not.
@@ -42,6 +44,10 @@ pub struct Observation {
     pub end: Date,
     /// The filing that states it.
     pub filing: Rank,
+    /// The day it was filed.
+    pub filed: Date,
+    /// Whether that filing is an annual report.
+    pub annual: bool,
     /// The value as filed.
     pub value: Decimal,
 }
@@ -131,7 +137,8 @@ fn label(end: Date) -> i16 {
 /// day, last day) with the number of facts on each. A period counts where at least a fifth as
 /// many facts use it as the report's commonest: a report states the years it compares, and now
 /// and then a single fact about another (next year's tax rate). Of periods that end within a week
-/// of each other, the one most facts use is the year.
+/// of each other, or go by one label (a change of year end, the company merged into), the one most
+/// facts use is the year.
 #[must_use]
 pub fn stated_years(reports: &[BTreeMap<(Date, Date), usize>]) -> Vec<(Date, Date)> {
     let mut support: BTreeMap<(Date, Date), usize> = BTreeMap::new();
@@ -149,7 +156,10 @@ pub fn stated_years(reports: &[BTreeMap<(Date, Date), usize>]) -> Vec<(Date, Dat
     periods.sort_by_key(|&(period, facts)| (std::cmp::Reverse(facts), period));
     let mut years: Vec<(Date, Date)> = Vec::new();
     for (period, _) in periods {
-        if !years.iter().any(|&(_, end)| near(end, period.1)) {
+        if !years
+            .iter()
+            .any(|&(_, end)| near(end, period.1) || label(end) == label(period.1))
+        {
             years.push(period);
         }
     }
@@ -191,25 +201,42 @@ pub fn years(closed: &[(Date, Date)], year_end: Option<(i8, i8)>, first: Date, l
             })
             .collect();
     }
-    let mut years: Vec<Year> = by_end
-        .into_iter()
-        .map(|(end, start)| Year {
-            start,
-            end,
-            label: label(end),
-        })
-        .collect();
-    if let Some(newest) = years.last().copied()
-        && let Ok(start) = newest.end.tomorrow()
-        && let Ok(end) = start.checked_add(380.days())
-    {
+    let mut years: Vec<Year> = Vec::new();
+    for (end, start) in by_end {
+        // Whole years that no annual report states, between two that one does.
+        while let Some(before) = years.last().copied()
+            && let Some(next) = following(before)
+            && days(next.end, start) >= -7
+        {
+            years.push(next);
+        }
         years.push(Year {
             start,
             end,
-            label: newest.label.saturating_add(1),
+            label: label(end),
         });
     }
+    // The years since the last annual report: as far as there are facts, and the one under way.
+    while let Some(newest) = years.last().copied()
+        && let Some(next) = following(newest)
+    {
+        if next.end >= last {
+            let end = next.start.checked_add(380.days()).unwrap_or(next.end);
+            years.push(Year { end, ..next });
+            break;
+        }
+        years.push(next);
+    }
     years
+}
+
+/// The year after `year`, twelve months long.
+fn following(year: Year) -> Option<Year> {
+    Some(Year {
+        start: year.end.tomorrow().ok()?,
+        end: year.end.checked_add(1.year()).ok()?,
+        label: year.label.saturating_add(1),
+    })
 }
 
 /// The versions of one period's value: what each filing states, under each tag.
@@ -257,35 +284,85 @@ fn choose(
     }
 }
 
-/// The amounts of a longer and a shorter year-to-date period whose difference is the time between.
+/// Whether two amounts differ by more than a hundredth of `whole`.
+fn differ(a: Decimal, b: Decimal, whole: Decimal) -> bool {
+    let size = |value: Decimal| {
+        if value.is_negative() {
+            Decimal::ZERO.checked_sub(value).unwrap_or(value)
+        } else {
+            value
+        }
+    };
+    let hundred = Decimal::from_parts(100, 0).unwrap_or(Decimal::ZERO);
+    a.checked_sub(b)
+        .and_then(|change| size(change).checked_mul(hundred))
+        .map_or(a != b, |change| change > size(whole))
+}
+
+/// The longer and the shorter amount of a round.
+type Pair = (Observation, Observation);
+
+/// Which of two rounds does not match in itself, when between them only one of the amounts was
+/// restated and the time between the two thereby changed: the later round when it is the longer
+/// amount, as the shorter one still has what was sold; the earlier when it is the shorter.
+fn mismatched(earlier: &Pair, later: &Pair) -> (bool, bool) {
+    let between = |pair: &Pair| pair.0.value.checked_sub(pair.1.value).unwrap_or(Decimal::ZERO);
+    let long = differ(earlier.0.value, later.0.value, earlier.0.value);
+    let short = differ(earlier.1.value, later.1.value, earlier.1.value);
+    let moved = differ(between(earlier), between(later), earlier.0.value);
+    (moved && short && !long, moved && long && !short)
+}
+
+/// The round of filings an amount is stated in: 0 in the year after its period, 1 as a comparative
+/// a year later, and so on.
+fn round(o: &Observation) -> i32 {
+    days(o.end, o.filed).max(0).checked_div(365).unwrap_or(0)
+}
+
+/// The amounts of a longer and a shorter year-to-date period to subtract, as the module says.
+/// `served` is the longer period's value as served: a later tier is used only where it states the
+/// same.
 fn comparable(
     longer: &[Observation],
     shorter: &[Observation],
     basis: Basis,
-) -> Option<(Observation, Observation)> {
-    let newest = choose(longer, basis, None, None)?;
-    let tier = Some(newest.tier);
-    let known_at = |filing| choose(shorter, Basis::Latest, tier, Some(filing));
-    let or_later = |filing| known_at(filing).or_else(|| choose(shorter, Basis::First, tier, None));
-    if basis == Basis::First {
-        return Some((newest, or_later(newest.filing)?));
-    }
-    // The longer period's distinct values, each from the filing that first stated it.
-    let mut stages = by_filing(longer, basis, tier, None);
-    stages.dedup_by_key(|o| o.value);
-    while let Some(o) = stages.pop() {
-        let Some(before) = stages.last() else {
-            return Some((o, or_later(o.filing)?));
+    served: Observation,
+) -> Option<Pair> {
+    let tiers: BTreeSet<u8> = longer.iter().map(|o| o.tier).collect();
+    tiers.into_iter().find_map(|tier| {
+        // One value a round, its last; dated from the filing that first stated it.
+        let rounds = |versions: &[Observation]| {
+            let mut found: BTreeMap<i32, Observation> = BTreeMap::new();
+            for o in by_filing(versions, Basis::First, Some(tier), None) {
+                let same = found.values().next_back().filter(|last| last.value == o.value);
+                let dated = same.copied().unwrap_or(o);
+                found.insert(round(&o), dated);
+            }
+            found
         };
-        let Some(prior) = known_at(o.filing) else {
-            continue;
-        };
-        // Restated since the longer period's value before this one, or stated only since.
-        if known_at(before.filing).is_none_or(|old| old.value != prior.value) {
-            return Some((o, prior));
-        }
-    }
-    None
+        let (long, short) = (rounds(longer), rounds(shorter));
+        let pairs: Vec<Pair> = long
+            .iter()
+            .filter_map(|(at, o)| Some((*o, *short.get(at)?)))
+            .collect();
+        let sound: Vec<Pair> = pairs
+            .iter()
+            .enumerate()
+            .filter(|&(at, pair)| {
+                let before = at.checked_sub(1).and_then(|i| pairs.get(i));
+                let after = at.checked_add(1).and_then(|i| pairs.get(i));
+                !before.is_some_and(|before| mismatched(before, pair).1)
+                    && !after.is_some_and(|after| mismatched(pair, after).0)
+            })
+            .map(|(_, pair)| *pair)
+            .collect();
+        let pair = match basis {
+            Basis::First => sound.first(),
+            Basis::Latest => sound.last(),
+        }?;
+        let same = !differ(pair.0.value, served.value, served.value);
+        (tier == served.tier || same).then_some(*pair)
+    })
 }
 
 /// The figures of a metric measured over a period (revenue, a cash flow, earnings per share).
@@ -293,7 +370,7 @@ fn comparable(
 pub fn durations(observations: &[Observation], years: &[Year], basis: Basis, additive: bool) -> Vec<Figure> {
     let mut figures = Vec::new();
     // Last days of the quarters taken so far, by the year they went to: the newest year first.
-    let mut taken: Vec<(Date, i16)> = Vec::new();
+    let mut taken: Vec<(Date, Date)> = Vec::new();
     for year in years.iter().rev() {
         let mut to_date: BTreeMap<Date, Versions> = BTreeMap::new();
         let mut alone: BTreeMap<Date, Versions> = BTreeMap::new();
@@ -316,7 +393,15 @@ pub fn durations(observations: &[Observation], years: &[Year], basis: Basis, add
             let Some((number, off)) = quarter(length(year.start, end)) else {
                 continue;
             };
-            let whole = to_date.get(&end).and_then(|v| choose(v, basis, None, None));
+            // A whole year is what annual reports state; a later note on it may be of a part.
+            let longer = to_date.get(&end).map_or(&[][..], Vec::as_slice);
+            let annual: Vec<Observation> = longer.iter().filter(|o| o.annual).copied().collect();
+            let longer = if number == 4 && !annual.is_empty() {
+                &annual
+            } else {
+                longer
+            };
+            let whole = choose(longer, basis, None, None);
             let figure = |o: Observation, quarter, start, value, subtracted| Figure {
                 year: year.label,
                 quarter,
@@ -333,33 +418,43 @@ pub fn durations(observations: &[Observation], years: &[Year], basis: Basis, add
             {
                 figures.push((off, figure(o, 0, year.start, o.value, None)));
             }
-            if taken.iter().any(|&(at, to)| to != year.label && near(at, end)) {
+            if taken.iter().any(|&(at, to)| to != year.end && near(at, end)) {
                 continue;
             }
-            let reported = alone.get(&end).and_then(|v| choose(v, basis, None, None));
-            let quarter = if let Some(o) = reported {
-                Some(figure(o, number, o.start.unwrap_or(year.start), o.value, None))
-            } else if additive && let Some(longer) = to_date.get(&end) {
-                to_date
-                    .range(..end)
-                    .rev()
+            // A last quarter as large as the year is the year, tagged with the wrong dates.
+            let alone: Vec<Observation> = alone
+                .get(&end)
+                .into_iter()
+                .flatten()
+                .filter(|o| {
+                    number != 4 || o.value.is_zero() || whole.is_none_or(|year| year.value != o.value)
+                })
+                .copied()
+                .collect();
+            let reported = choose(&alone, basis, None, None)
+                .map(|o| figure(o, number, o.start.unwrap_or(year.start), o.value, None));
+            let subtracted = whole.filter(|_| additive).and_then(|served| {
+                let shorter = to_date.range(..end).rev();
+                shorter
                     .filter(|&(&before, _)| is_quarter(days(before, end)))
                     .find_map(|(&before, shorter)| {
-                        let (o, prior) = comparable(longer, shorter, basis)?;
+                        let (o, prior) = comparable(longer, shorter, basis, served)?;
                         let value = o.value.checked_sub(prior.value).ok()?;
-                        Some(figure(
-                            o,
-                            number,
-                            before.tomorrow().ok()?,
-                            value,
-                            Some(prior.filing),
-                        ))
+                        let start = before.tomorrow().ok()?;
+                        Some(figure(o, number, start, value, Some(prior.filing)))
                     })
-            } else {
-                None
+            });
+            let known = |f: &Figure| f.subtracted.map_or(f.filing, |prior| prior.max(f.filing));
+            let quarter = match (reported, subtracted) {
+                (Some(reported), Some(subtracted))
+                    if basis == Basis::First && known(&subtracted) < known(&reported) =>
+                {
+                    Some(subtracted)
+                }
+                (reported, subtracted) => reported.or(subtracted),
             };
             if let Some(quarter) = quarter {
-                taken.push((end, year.label));
+                taken.push((end, year.end));
                 figures.push((off, quarter));
             }
         }
@@ -407,36 +502,54 @@ pub fn balances(
 }
 
 /// Takes out what states only a part of a total, for a metric whose first tier is the total and
-/// whose later tiers may be a part of it. `beside` are the periods for which the company states
-/// that its total is another (a bank's interest income): only the first tier counts there. And
-/// where one filing states less than half as much under the first tier as under a later one, the
-/// first tier is the part, for that period.
+/// whose later tiers may be a part of it:
+/// - a tag of the first tier, for a period for which the company states less than half under it of
+///   what it states under a later tier in the same filing, if it mostly does so where it states
+///   both (once may be a loss taken off the total): its total is the other;
+/// - an amount of a later tier at most five times the company's amount in `beside` for the same
+///   period (a bank's fees, beside its interest income): its total is not stated.
 #[must_use]
-pub fn totals_only(observations: Vec<Observation>, beside: &BTreeSet<(Date, Date)>) -> Vec<Observation> {
-    let period = |o: &Observation| (o.start, o.end);
-    let parts: BTreeSet<(Option<Date>, Date)> = observations
-        .iter()
-        .filter(|o| o.tier == 1)
-        .filter(|first| {
-            observations.iter().any(|o| {
-                o.tier > 1
-                    && o.filing == first.filing
-                    && period(o) == period(first)
-                    && first
-                        .value
-                        .checked_add(first.value)
-                        .is_ok_and(|twice| twice < o.value)
-            })
+pub fn totals_only(
+    observations: Vec<Observation>,
+    beside: &BTreeMap<(Date, Date), Decimal>,
+) -> Vec<Observation> {
+    let times = |value: Decimal, by| {
+        Decimal::from_parts(by, 0)
+            .and_then(|by| value.checked_mul(by))
+            .unwrap_or(value)
+    };
+    let mut later: BTreeMap<(Rank, Option<Date>, Date), Decimal> = BTreeMap::new();
+    for o in observations.iter().filter(|o| o.tier > 1) {
+        let most = later.entry((o.filing, o.start, o.end)).or_insert(o.value);
+        *most = o.value.max(*most);
+    }
+    // For each tag of the first tier: how often it stands beside a later tier, and the periods for
+    // which it states less than half.
+    type Periods = Vec<(Option<Date>, Date)>;
+    let mut beside_later: BTreeMap<u8, (usize, Periods)> = BTreeMap::new();
+    for o in observations.iter().filter(|o| o.tier == 1) {
+        if let Some(&other) = later.get(&(o.filing, o.start, o.end)) {
+            let (all, below) = beside_later.entry(o.priority).or_default();
+            *all = all.saturating_add(1);
+            if times(o.value, 2) < other {
+                below.push((o.start, o.end));
+            }
+        }
+    }
+    let is_part = |o: &Observation| {
+        beside_later.get(&o.priority).is_some_and(|(all, below)| {
+            below.len().saturating_mul(2) > *all && below.contains(&(o.start, o.end))
         })
-        .map(period)
-        .collect();
+    };
     observations
         .into_iter()
         .filter(|o| {
             if o.tier == 1 {
-                !parts.contains(&period(o))
+                !is_part(o)
             } else {
-                o.start.is_none_or(|start| !beside.contains(&(start, o.end)))
+                o.start
+                    .and_then(|start| beside.get(&(start, o.end)))
+                    .is_none_or(|&other| times(other, 5) < o.value)
             }
         })
         .collect()

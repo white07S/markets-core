@@ -1,6 +1,9 @@
 //! The period rules, on made-up companies.
 #![expect(clippy::unwrap_used, reason = "the helpers of these tests may panic")]
 
+use std::collections::BTreeMap;
+
+use jiff::ToSpan;
 use jiff::civil::{Date, date};
 use market_core::Decimal;
 use market_fundamentals::normalize::{
@@ -10,6 +13,7 @@ use market_fundamentals::normalize::{
 fn amount(value: i128) -> Decimal {
     Decimal::from_parts(value, 0).unwrap()
 }
+/// A value stated forty days after its period; a year, in an annual report.
 fn obs(tier: u8, priority: u8, start: Date, end: Date, filing: usize, value: i128) -> Observation {
     Observation {
         tier,
@@ -17,7 +21,17 @@ fn obs(tier: u8, priority: u8, start: Date, end: Date, filing: usize, value: i12
         start: Some(start),
         end,
         filing,
+        filed: end.checked_add(40.days()).unwrap(),
+        annual: start.until(end).unwrap().get_days() > 340,
         value: amount(value),
+    }
+}
+/// The same, stated as a comparative a year later.
+fn again(tier: u8, priority: u8, start: Date, end: Date, filing: usize, value: i128) -> Observation {
+    let new = obs(tier, priority, start, end, filing, value);
+    Observation {
+        filed: new.filed.checked_add(1.year()).unwrap(),
+        ..new
     }
 }
 fn whole(value: Decimal) -> i128 {
@@ -70,23 +84,17 @@ fn a_restated_value_is_the_latest_and_never_the_first() {
 #[test]
 fn nothing_is_subtracted_that_was_not_known_yet() {
     let years = years(&[(JAN, DEC)], None, JAN, DEC);
-    // The first quarter was filed as 11 under a synonym and restated as 14 in filing 5, after the
-    // half year (filing 1).
+    // The first quarter was filed as 11 under a synonym, and restated as 14 a year later.
     let all = [
         obs(1, 1, JAN, MAR, 0, 11),
-        obs(1, 0, JAN, MAR, 5, 14),
+        again(1, 0, JAN, MAR, 5, 14),
         obs(1, 0, JAN, JUN, 1, 23),
     ];
-    assert_eq!(
-        find(&durations(&all, &years, Basis::First, true), 2024, 2),
-        Some((12, Some(0)))
-    );
-    // Known only later: subtracted all the same, and the later filing is named.
-    let late = [obs(1, 0, JAN, MAR, 5, 14), obs(1, 0, JAN, JUN, 1, 23)];
-    assert_eq!(
-        find(&durations(&late, &years, Basis::First, true), 2024, 2),
-        Some((9, Some(5)))
-    );
+    let got = durations(&all, &years, Basis::First, true);
+    assert_eq!(find(&got, 2024, 2), Some((12, Some(0))));
+    // Stated only a year later: of another round than the half year, so no quarter.
+    let late = [again(1, 0, JAN, MAR, 5, 14), obs(1, 0, JAN, JUN, 1, 23)];
+    assert_eq!(find(&durations(&late, &years, Basis::First, true), 2024, 2), None);
 }
 
 #[test]
@@ -232,30 +240,99 @@ fn a_single_fact_about_another_year_makes_no_fiscal_year() {
     // The same year with another first or last day in a few facts is one year: the commonest.
     let odd = [((JAN, DEC), 300), ((JAN, date(2024, 12, 28)), 90)].into();
     assert_eq!(stated_years(&[odd]), [(JAN, DEC)]);
+    // Two years of one label, after a merger say: the one most facts use.
+    let shell = (date(2024, 2, 1), date(2025, 1, 10));
+    let merged = [[((JAN, DEC), 300)].into(), [(shell, 40)].into()];
+    assert_eq!(stated_years(&merged), [(JAN, DEC)]);
 }
 
 #[test]
-fn a_year_restated_without_its_months_keeps_the_quarter_that_adds_up() {
+fn a_restated_amount_is_subtracted_only_from_one_restated_with_it() {
     let years = years(&[(JAN, DEC)], None, JAN, DEC);
-    // Half the company is spun off later: the year is restated to 50, its nine months never are.
-    let spun_off = [
-        obs(1, 0, JAN, SEP, 2, 75),
+    let fourth = |nine: [i128; 2], year: [i128; 2], basis| {
+        let all = [
+            obs(1, 0, JAN, SEP, 2, nine[0]),
+            obs(1, 0, JAN, DEC, 3, year[0]),
+            again(1, 0, JAN, SEP, 6, nine[1]),
+            again(1, 0, JAN, DEC, 7, year[1]),
+        ];
+        find(&durations(&all, &years, basis, true), 2024, 4)
+    };
+    // A business sold after the next year's third quarter: only the year is restated.
+    assert_eq!(fourth([75, 75], [100, 50], Basis::Latest), Some((25, Some(2))));
+    // Sold in the fourth quarter: the year never had it, and the months follow a year later.
+    assert_eq!(fourth([54, 41], [57, 57], Basis::Latest), Some((16, Some(6))));
+    assert_eq!(fourth([54, 41], [57, 57], Basis::First), Some((16, Some(6))));
+    // Restated alike, by about a hundredth each: both rounds match.
+    let (nine, year) = ([47_942, 48_476], [63_598, 64_225]);
+    assert_eq!(fourth(nine, year, Basis::First), Some((15_656, Some(2))));
+    assert_eq!(fourth(nine, year, Basis::Latest), Some((15_749, Some(6))));
+    // Both restated: each basis has its own round.
+    assert_eq!(fourth([75, 39], [100, 50], Basis::Latest), Some((11, Some(6))));
+    assert_eq!(fourth([75, 39], [100, 50], Basis::First), Some((25, Some(2))));
+}
+
+#[test]
+fn as_first_filed_a_quarter_is_the_one_known_first() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    let fourth = date(2024, 10, 1);
+    let all = [
+        obs(1, 0, JAN, SEP, 2, 59),
         obs(1, 0, JAN, DEC, 3, 100),
-        obs(1, 0, JAN, SEP, 6, 75),
-        obs(1, 0, JAN, DEC, 7, 50),
+        again(1, 0, fourth, DEC, 7, 31),
     ];
-    let got = durations(&spun_off, &years, Basis::Latest, true);
-    assert_eq!(find(&got, 2024, 0), Some((50, None)));
-    assert_eq!(find(&got, 2024, 4), Some((25, Some(2))));
-    // Restated both: the newest of both.
-    let both = [
-        obs(1, 0, JAN, SEP, 2, 75),
-        obs(1, 0, JAN, DEC, 3, 100),
-        obs(1, 0, JAN, SEP, 6, 39),
-        obs(1, 0, JAN, DEC, 7, 50),
+    let got = durations(&all, &years, Basis::First, true);
+    assert_eq!(find(&got, 2024, 4), Some((41, Some(2))));
+    let got = durations(&all, &years, Basis::Latest, true);
+    assert_eq!(find(&got, 2024, 4), Some((31, None)));
+}
+
+#[test]
+fn a_note_in_a_quarterly_report_does_not_replace_the_year() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    let note = Observation {
+        annual: false,
+        ..again(1, 0, JAN, DEC, 6, 17)
+    };
+    let all = [obs(1, 0, JAN, DEC, 3, 138), note];
+    let got = durations(&all, &years, Basis::Latest, true);
+    assert_eq!(find(&got, 2024, 0), Some((138, None)));
+}
+
+#[test]
+fn a_last_quarter_as_large_as_the_year_is_the_year() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    let all = [
+        obs(1, 0, JAN, SEP, 2, 30),
+        obs(1, 0, JAN, DEC, 3, 42),
+        obs(1, 0, date(2024, 10, 1), DEC, 3, 42),
     ];
-    let got = durations(&both, &years, Basis::Latest, true);
-    assert_eq!(find(&got, 2024, 4), Some((11, Some(6))));
+    let got = durations(&all, &years, Basis::Latest, true);
+    assert_eq!(find(&got, 2024, 4), Some((12, Some(2))));
+}
+
+#[test]
+fn a_later_tier_gives_the_quarter_where_it_states_the_same_year() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    let with_year = |year| {
+        let all = [
+            obs(2, 0, JAN, SEP, 2, 312),
+            obs(1, 0, JAN, DEC, 3, 405),
+            obs(2, 0, JAN, DEC, 3, year),
+        ];
+        find(&durations(&all, &years, Basis::Latest, true), 2024, 4)
+    };
+    assert_eq!(with_year(405), Some((93, Some(2))));
+    assert_eq!(with_year(380), None);
+}
+
+#[test]
+fn years_between_and_after_annual_reports_are_filled_in() {
+    let day = |year| (date(year, 1, 1), date(year, 12, 31));
+    let years = years(&[day(2019), day(2022)], None, day(2019).0, date(2024, 9, 30));
+    let labels: Vec<_> = years.iter().map(|y| y.label).collect();
+    assert_eq!(labels, [2019, 2020, 2021, 2022, 2023, 2024]);
+    assert_eq!(years.get(2).map(|y| (y.start, y.end)), Some(day(2021)));
 }
 
 #[test]
@@ -274,14 +351,37 @@ fn as_first_filed_is_the_first_filing_whatever_the_tag() {
 
 #[test]
 fn a_part_of_the_revenue_is_not_taken_for_the_total() {
-    // A bank's fees, beside its interest income: no total is stated.
-    let fees = vec![obs(2, 0, JAN, DEC, 3, 6)];
-    assert!(totals_only(fees.clone(), &[(JAN, DEC)].into()).is_empty());
-    assert_eq!(totals_only(fees.clone(), &[].into()), fees);
-    // The tag of the total on a part, beside the whole in the same filing.
-    let part = vec![obs(1, 0, JAN, DEC, 3, 20), obs(2, 0, JAN, DEC, 3, 198)];
-    assert_eq!(totals_only(part, &[].into()), [obs(2, 0, JAN, DEC, 3, 198)]);
-    // A total with its largest part is left alone.
-    let total = vec![obs(1, 0, JAN, DEC, 3, 200), obs(2, 0, JAN, DEC, 3, 198)];
-    assert_eq!(totals_only(total.clone(), &[].into()), total);
+    let none = BTreeMap::new();
+    // A bank's fees beside its interest income: no total is stated. Another company's sales
+    // beside a little interest are its revenue.
+    let sales = vec![obs(2, 0, JAN, DEC, 3, 600)];
+    let interest = |value| BTreeMap::from([((JAN, DEC), amount(value))]);
+    assert!(totals_only(sales.clone(), &interest(9_000)).is_empty());
+    assert_eq!(totals_only(sales.clone(), &interest(5)), sales);
+    assert_eq!(totals_only(sales.clone(), &none), sales);
+    // The tag of the total mostly on a part: the company's total is the other.
+    let pair = |filing, start, end, first, second| {
+        [
+            obs(1, 0, start, end, filing, first),
+            obs(2, 0, start, end, filing, second),
+        ]
+    };
+    let part = [
+        pair(0, JAN, MAR, 5, 50),
+        pair(1, JAN, JUN, 10, 99),
+        pair(3, JAN, DEC, 20, 198),
+    ];
+    let kept = totals_only(part.concat(), &none);
+    assert!(kept.len() == 3 && kept.iter().all(|o| o.tier == 2));
+    // In later years the same tag is on the total.
+    let next = obs(1, 0, date(2025, 1, 1), date(2025, 12, 31), 7, 210);
+    let kept = totals_only([part.concat(), vec![next]].concat(), &none);
+    assert!(kept.len() == 4 && kept.contains(&next));
+    // Once below, as after a loss on hedges: the tag is the total all the same.
+    let hedged = [
+        pair(0, JAN, MAR, 50, 50),
+        pair(1, JAN, JUN, 40, 99),
+        pair(3, JAN, DEC, 200, 198),
+    ];
+    assert_eq!(totals_only(hedged.concat(), &none), hedged.concat());
 }

@@ -41,27 +41,29 @@ old listing ends. A symbol gone for more than a week ends too. Days are recorded
 A source labels a fact with the fiscal period of the filing it is in, which for a comparative
 figure is not the fact's own. These rules read dates instead:
 
-1. **Fiscal years** are the year-long periods the annual reports state, comparatives included; a
-   period that only a few facts of a report use is none (next year's tax rate). Without an annual
-   report yet, the year end the source states is used. A year is named for the calendar year it
-   ends in; one ending in the first two weeks of January, for the year before. A company may name
-   its own years otherwise.
+1. **Fiscal years** are the year-long periods the annual reports state, comparatives included, one to
+   a label, and whole years between them. A period that only a few facts of a report use is none
+   (next year's tax rate). Without an annual report yet, the year end the source states is used. A
+   year is named for the calendar year it ends in; one ending in the first two weeks of January,
+   for the year before. A company may name its own years otherwise.
 2. **A quarter** is the one its last day is nearest to, at most 25 days off, so years of 12, 12, 12
    and 16 weeks fit. After a change of year end, a quarter counts in the newer calendar only.
 3. **Reported or subtracted.** A quarter is taken as reported, else by subtracting year-to-date
-   amounts (most companies report cash flows for the year to date, and no fourth quarter). The
-   amount subtracted is the one known when the longer period was filed; where there was none, the
-   first filed later. Per-share figures and share counts are never subtracted. Where a year was
-   restated and its first nine months were not (after a spin-off, say), the two are not
-   comparable, and the quarter is taken from the last versions that are.
-4. **Two bases.** `first` is the value as first filed; `latest` as last restated, dated from the
-   filing that restated it, not from later ones that repeat it. Every version stays in
+   amounts (most companies report cash flows for the year to date, and no fourth quarter). Per-share
+   figures and share counts are never subtracted. Only amounts of one round of filings are
+   subtracted from each other: both as they were new, or both as comparatives a year later. Where
+   between two rounds only one of them was restated (a business sold, the year restated and its
+   months not yet), the round in which they do not match is left out, and with no other round there
+   is no figure.
+4. **Two bases.** `first` is the value as first known, reported or subtracted; `latest` as last
+   restated, dated from the filing that restated it, not from later ones that repeat it. A whole
+   year is what an annual report states, where one does. Every version stays in
    `fundamentals.fact`.
 5. **Tags in tiers.** Tags of one tier mean the same; a later tier means something close. As first
    filed, the first filing decides, whatever its tag; as last restated, a later tier is used only
    for a period no earlier tier states. A part of the revenue is not taken for the total: a bank's
-   fees are not its revenue, and where one filing states less than half as much under the tag of
-   the total, that tag is on a part.
+   fees beside its interest income are not its revenue; and a tag of the total under which a
+   company states less than half of its other revenue tag is on a part.
 6. **Currency** is chosen for each fiscal year: the one a company reports in, not one it adds for
    convenience. Nothing is subtracted across a change of it.
 
