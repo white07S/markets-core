@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-01
+
 - `markets-fundamentals load --refresh-days` also takes the companies so far only loaded with
   `--offline`; they were never refreshed.
 - `/api/fundamentals` names the loader rightly (`markets-fundamentals migrate`) where its schema is
