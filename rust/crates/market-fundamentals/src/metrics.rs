@@ -115,6 +115,18 @@ pub const METRICS: &[Metric] = &[
         ],
     ),
     flow(
+        "net_interest_income",
+        "income",
+        "Interest income less interest expense, before credit losses: a bank's main line, where it states no total revenue.",
+        &[&["InterestIncomeExpenseNet", "ifrs:InterestRevenueExpense"]],
+    ),
+    flow(
+        "noninterest_income",
+        "income",
+        "A bank's income other than interest: fees, trading, sales of loans.",
+        &[&["NoninterestIncome"]],
+    ),
+    flow(
         "cost_of_revenue",
         "income",
         "Cost of goods and services sold.",

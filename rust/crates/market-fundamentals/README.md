@@ -60,6 +60,8 @@ what was known at a moment.
 - Not adjusted for splits: per-share figures are as filed.
 - Not complete: a company that states no gross profit has none here, and nothing is estimated. The
   four quarters need not add up to the year: companies restate a year without its quarters.
+- Not added up for banks: most state no total revenue, so it is absent, with `net_interest_income`
+  and `noninterest_income` in its place.
 - Not every company: one that files with another regulator than the SEC (some banks) has a
   listing and no accounts; one that reports once a year has annual figures only.
 - In the company's reporting currency, which is not always the one its shares trade in.
