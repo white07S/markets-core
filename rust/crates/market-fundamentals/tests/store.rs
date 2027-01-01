@@ -91,6 +91,10 @@ fn members() -> Vec<Member> {
 }
 
 fn load(client: &mut Client, body: &str) {
+    load_as(client, body, true);
+}
+
+fn load_as(client: &mut Client, body: &str, fetched: bool) {
     let which = Which::Only(vec!["0099990001".to_owned()]);
     let company = store::companies(client, &which, 9).unwrap().remove(0);
     let facts = sec::company_facts(body.as_bytes()).unwrap();
@@ -108,7 +112,7 @@ fn load(client: &mut Client, body: &str) {
             .collect(),
         year_end: Some("1231"),
         digest: "0".repeat(64),
-        fetched: true,
+        fetched,
     };
     let catalog = Catalog::read(client).unwrap();
     store::store(client, &catalog, &company, &reading).unwrap();
@@ -150,7 +154,14 @@ fn a_universe_and_a_company_are_recorded_once_and_restated_in_place() {
         "1"
     );
 
+    // Read from the kept files, the source itself was not looked at: due at the next refresh, and
+    // not before one is asked for.
+    let due = |client: &mut Client, days| store::companies(client, &Which::Due(days), 9).unwrap().len();
+    assert_eq!(due(&mut client, None), 1);
+    load_as(&mut client, &facts(""), false);
+    assert_eq!((due(&mut client, None), due(&mut client, Some(1))), (0, 1));
     load(&mut client, &facts(""));
+    assert_eq!((due(&mut client, None), due(&mut client, Some(1))), (0, 0));
     let first = "first revenue 2024 0 425.5 reported 2025-02-10 21:01:00\nfirst revenue 2024 3 110 reported 2024-11-05 21:01:00\nfirst revenue 2024 4 125.5 subtracted 2025-02-10 21:01:00";
     let all = format!(
         "first assets 2024 4 900 reported 2025-02-10 21:01:00\nlatest assets 2024 4 900 reported 2025-02-10 21:01:00\n{first}\n{}",

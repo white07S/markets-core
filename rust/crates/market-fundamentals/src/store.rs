@@ -280,7 +280,7 @@ pub struct Company {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Which {
     /// Those never loaded, those that failed fewer than five times, and with a number of days
-    /// those last looked at longer ago.
+    /// those last looked at longer ago, or never (rebuilt from the kept files only).
     Due(Option<i32>),
     /// Every one.
     All,
@@ -303,7 +303,7 @@ pub fn companies(client: &mut Client, which: &Which, limit: i64) -> Result<Vec<C
             "SELECT source_key, entity_id FROM fundamentals.reporter
               WHERE source = $1 AND CASE WHEN $5 THEN true WHEN cardinality($2::text[]) > 0 THEN source_key = ANY ($2)
                     ELSE state = 'pending' OR (state = 'failed' AND attempts < 5)
-                         OR checked_at < now() - make_interval(days => $3) END
+                         OR ($3::integer IS NOT NULL AND (checked_at IS NULL OR checked_at < now() - make_interval(days => $3))) END
               ORDER BY checked_at NULLS FIRST, source_key LIMIT $4",
             &[&SEC, &only, &days, &limit, &all],
         )?
