@@ -1,0 +1,70 @@
+# market-fundamentals
+
+What listed companies filed, and quarterly and annual figures that can be compared and traced to
+the filing that states them. The program is `markets-fundamentals`; `markets-api` serves the
+result under `/api/fundamentals`.
+
+## What it holds
+
+- **Readers** (`screener`, `sec`): Nasdaq's stock screener, the SEC's ticker map, a company's
+  submissions and its company facts. Numbers are kept as the source writes them.
+- **Metrics** (`metrics`): the figures served, and the reported tags that state each, in US GAAP
+  and IFRS.
+- **The period rules** (`normalize`, `accounts`): which fiscal quarter or year a value belongs to.
+- **Files** (`fetch`): the SEC's files at a set pace, each kept as received.
+- **The store** (`store`): the schema `fundamentals` beside the reference data (`ref`).
+
+## Commands
+
+```sh
+export MARKETS_DATABASE_URL=postgresql://markets@127.0.0.1/markets   # its schema `ref` applied by `markets-engine migrate`
+markets-fundamentals migrate
+markets-fundamentals universe --day 2026-01-05 --all all.json --tickers company_tickers_exchange.json \
+    --on XNAS=nasdaq.json --on XNYS=nyse.json --on XASE=amex.json
+markets-fundamentals load --files /srv/fundamentals --user-agent "example-loader/1.0"
+```
+
+`load` takes every company not loaded yet; stop it and run it again at any time. `--refresh-days 1`
+also takes those last looked at a day ago or longer. `--offline` reads the kept files only: after a
+change of the metrics or the rules, it rebuilds every figure without a request. The SEC allows ten
+requests a second and asks clients to declare a user agent; the default is six a second. The
+connection to the database is not encrypted: use a local one.
+
+## Which value, for which period
+
+A source labels a fact with the fiscal period of the filing it is in, which for a comparative
+figure is not the fact's own. These rules read dates instead:
+
+1. **Fiscal years** are the year-long periods the annual reports close on. Without an annual
+   report yet, the year end the source states is used. A year is named for the calendar year it
+   ends in; one ending in the first two weeks of January, for the year before. A company may name
+   its own years otherwise.
+2. **A quarter** is the one its last day is nearest to, at most 25 days off, so years of 12, 12, 12
+   and 16 weeks fit. After a change of year end, a quarter counts in the newer calendar only.
+3. **Reported or subtracted.** A quarter is taken as reported, else by subtracting year-to-date
+   amounts (most companies report cash flows for the year to date, and no fourth quarter). The
+   amount subtracted is the one known when the longer period was filed; where there was none, the
+   first filed later. Per-share figures and share counts are never subtracted.
+4. **Two bases.** `first` is the value as first filed; `latest` as last restated. Every version
+   stays in `fundamentals.fact`.
+5. **Tags in tiers.** Tags of one tier mean the same: the filing decides first, then the order of
+   the tags. A later tier means something close, and is used only for a period no earlier tier
+   states.
+
+`known_at` is when the last filing behind a figure was accepted. With the basis `first` it gives
+what was known at a moment.
+
+## What the figures are not
+
+- Not adjusted for splits: per-share figures are as filed.
+- Not complete: a company that states no gross profit has none here, and nothing is estimated. The
+  four quarters need not add up to the year: companies restate a year without its quarters.
+- Not every company: one that files with another regulator than the SEC (some banks) has a
+  listing and no accounts; one that reports once a year has annual figures only.
+- In the company's reporting currency, which is not always the one its shares trade in.
+
+## Another market
+
+Companies, securities, listings and their identifiers are in `ref`, whatever the country. A new
+market is a universe (a row and its members), a source, the source's key for a company as an
+identifier, and its tags in `metrics`. No table changes.

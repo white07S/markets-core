@@ -1,5 +1,5 @@
 # One image for every program: `markets-migrate`, `markets-collect`, `markets-api` (the
-# default), `markets-engine` or `markets-archive`, chosen by the container's command. compose.yaml
+# default), `markets-engine`, `markets-fundamentals` or `markets-archive`, chosen by the container's command. compose.yaml
 # runs all but the archive, which a timer runs (`docker compose run --rm api markets-archive`).
 #
 # The layout inside mirrors a checkout (/app/python, /app/sql, /app/web/dist), so the programs
@@ -14,7 +14,7 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-# 2. The Rust engine (`markets-engine`), from the lock file, with the toolchain
+# 2. The Rust programs (`markets-engine`, `markets-fundamentals`), from the lock file, with the toolchain
 #    rust/rust-toolchain.toml names (RUSTUP_TOOLCHAIN: the image's own, no components to fetch).
 FROM rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f AS rust
 ENV RUSTUP_TOOLCHAIN=1.97.1 CARGO_TERM_COLOR=never
@@ -24,8 +24,8 @@ COPY rust/ ./
 COPY sql/reference_data.sql /app/sql/reference_data.sql
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/rust/target,sharing=locked \
-    cargo build --locked --release -p market-service --bin markets-engine \
-    && install -m 0755 target/release/markets-engine /usr/local/bin/markets-engine
+    cargo build --locked --release -p market-service --bin markets-engine -p market-fundamentals --bin markets-fundamentals \
+    && install -m 0755 target/release/markets-engine target/release/markets-fundamentals /usr/local/bin/
 
 # 3. The Python environment, from the lock file; uv stays in this stage.
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
@@ -54,7 +54,7 @@ RUN groupadd --system --gid 10001 markets \
     && mkdir -p /srv/markets/originals /srv/markets/archive-work \
     && chown markets:markets /srv/markets/originals /srv/markets/archive-work
 COPY --from=python /app/python /app/python
-COPY --from=rust /usr/local/bin/markets-engine /usr/local/bin/markets-engine
+COPY --from=rust /usr/local/bin/markets-engine /usr/local/bin/markets-fundamentals /usr/local/bin/
 COPY sql /app/sql
 COPY --from=web /app/web/dist /app/web/dist
 # The configuration is mounted at /srv/markets/markets.toml; originals.dir's default

@@ -29,6 +29,7 @@ interface. Check the terms of any data source you connect; this project ships no
 | [`market-engine`](rust/crates/market-engine/README.md) | Quote state, trade lifecycles and corrections, incremental bars and summaries, replay. |
 | [`market-query`](rust/crates/market-query/README.md) | One request model (series, range, basis, knowledge cutoff, version) routed across the recent store and the archive. |
 | [`market-originals`](rust/crates/market-originals/README.md) | A second copy of every original: uploads each file version's bytes from the landing area to S3-compatible storage and verifies them there. |
+| [`market-fundamentals`](rust/crates/market-fundamentals/README.md) | The `markets-fundamentals` program: a universe of listed companies, every fact they filed, and normalised quarterly and annual figures. |
 | [`market-archive`](rust/crates/market-archive/README.md) | Reads the archive's verified releases (Parquet on S3) for `market-query`, through the manifest the store records. |
 | [`market-py`](rust/crates/market-py/README.md) | Python bindings: `latest`, `bars`, `events`, `snapshot`, `replay`, returning Arrow. |
 

@@ -6,6 +6,13 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- New program `markets-fundamentals` and crate `market-fundamentals`: a universe of listed
+  companies (Nasdaq's screener, matched to SEC registrants) recorded in the reference data, every
+  fact those companies filed with the SEC in XBRL, and normalised quarterly and annual figures for
+  28 metrics in US GAAP and IFRS, as first filed and as last restated, each with the filing behind
+  it and when it was known. `migrate` creates the schema `fundamentals`; the engine's store is
+  unchanged.
+
 ## [0.5.1] - 2026-12-21
 
 - The projector no longer stops once a past day's minute chunk is in the columnstore. It

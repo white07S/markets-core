@@ -1,0 +1,177 @@
+//! The SEC's files over HTTP, no faster than a set pace, each kept as received (gzip) so that a
+//! change of the rules reads them again without asking the SEC.
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+
+/// Why a file could not be had.
+#[derive(Debug)]
+pub enum FetchError {
+    /// The server refuses this client (403, 429): stop asking, or it refuses for longer.
+    Refused(u16),
+    /// This file failed, after retries.
+    Failed(String),
+    /// The copy kept here could not be read or written.
+    Kept(io::Error),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(status) => write!(f, "the server refuses requests (HTTP {status})"),
+            Self::Failed(why) => f.write_str(why),
+            Self::Kept(error) => write!(f, "the kept copy: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+/// Where files come from and are kept.
+#[derive(Debug)]
+pub struct Files {
+    agent: ureq::Agent,
+    base: String,
+    dir: PathBuf,
+    /// Read the kept copies only, never the network.
+    offline: bool,
+    interval: Duration,
+    next: Mutex<Option<Instant>>,
+}
+
+/// The largest file accepted, compressed or not.
+const MAX_BYTES: u64 = 512 << 20;
+
+impl Files {
+    /// Files under `base`, kept in `dir`, at most `per_second` requests a second by all threads
+    /// together.
+    #[must_use]
+    pub fn new(base: &str, dir: &Path, user_agent: &str, per_second: u32, offline: bool) -> Self {
+        let config = ureq::Agent::config_builder()
+            .user_agent(user_agent)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(90)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: config.into(),
+            base: base.trim_end_matches('/').to_owned(),
+            dir: dir.to_owned(),
+            offline,
+            interval: Duration::from_secs(1)
+                .checked_div(per_second.max(1))
+                .unwrap_or(Duration::from_secs(1)),
+            next: Mutex::new(None),
+        }
+    }
+
+    /// Waits for this request's turn.
+    #[expect(clippy::disallowed_methods, reason = "pacing requests is about real time")]
+    fn turn(&self) {
+        let wait = {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            let at = next.map_or(now, |at| at.max(now));
+            *next = at.checked_add(self.interval);
+            at.saturating_duration_since(now)
+        };
+        thread::sleep(wait);
+    }
+
+    /// The file at `path` below the base, decompressed; `None` when there is none (404).
+    ///
+    /// # Errors
+    /// As [`FetchError`] says; a server error or a broken connection is tried three times.
+    pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, FetchError> {
+        let kept = self.dir.join(format!("{}.gz", path.trim_start_matches('/')));
+        if self.offline {
+            return match fs::read(&kept) {
+                Ok(bytes) => unpack(&bytes).map(Some).map_err(FetchError::Kept),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(FetchError::Kept(error)),
+            };
+        }
+        let mut last = String::new();
+        for pause in [0_u64, 3, 15] {
+            thread::sleep(Duration::from_secs(pause));
+            self.turn();
+            let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+            let answer = self
+                .agent
+                .get(&url)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "gzip")
+                .call();
+            let mut response = match answer {
+                Ok(response) => response,
+                Err(error) => {
+                    last = format!("GET {path}: {error}");
+                    continue;
+                }
+            };
+            match response.status().as_u16() {
+                200 => {}
+                404 => return Ok(None),
+                status @ (403 | 429) => return Err(FetchError::Refused(status)),
+                status => {
+                    last = format!("GET {path}: HTTP {status}");
+                    continue;
+                }
+            }
+            match response
+                .body_mut()
+                .with_config()
+                .limit(MAX_BYTES)
+                .read_to_vec()
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    // Unpacked before it is kept, so a cut-off body is never kept.
+                    unpack(&bytes)
+                        .map(|plain| (bytes, plain))
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok((bytes, plain)) => {
+                    keep(&kept, &bytes).map_err(FetchError::Kept)?;
+                    return Ok(Some(plain));
+                }
+                Err(error) => last = format!("GET {path}: {error}"),
+            }
+        }
+        Err(FetchError::Failed(last))
+    }
+}
+
+fn is_gzip(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
+fn unpack(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    if !is_gzip(bytes) {
+        return Ok(bytes.to_vec());
+    }
+    let mut plain = Vec::new();
+    GzDecoder::new(bytes).take(MAX_BYTES).read_to_end(&mut plain)?;
+    Ok(plain)
+}
+
+/// Writes the file beside its place, then moves it there: a reader never sees half of one.
+fn keep(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let part = path.with_extension("part");
+    if is_gzip(bytes) {
+        fs::write(&part, bytes)?;
+    } else {
+        let mut packed = GzEncoder::new(Vec::new(), Compression::default());
+        packed.write_all(bytes)?;
+        fs::write(&part, packed.finish()?)?;
+    }
+    fs::rename(&part, path)
+}

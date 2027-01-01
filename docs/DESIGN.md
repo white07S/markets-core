@@ -444,6 +444,7 @@ market-archive ─▶ market-query, market-store (implements market-query's Arch
 market-collector ─▶ market-ingest ─▶ market-core
 market-originals ─▶ market-store, market-ingest (uploads each original, verifies it in S3)
 market-service ─▶ market-collector, market-store, market-engine, market-originals
+market-fundamentals ─▶ market-core (a program of its own; the schema `fundamentals` beside `ref`)
 ```
 
 - `market-service` is the composition root of the `markets-engine` program: the one crate that

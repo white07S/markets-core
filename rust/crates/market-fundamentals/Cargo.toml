@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 flate2 = "1"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "0.2", default-features = false, features = ["serde", "std"] }
 market-core.workspace = true
 postgres = { workspace = true, features = ["with-jiff-0_2"] }
 serde = { version = "1", features = ["derive"] }
