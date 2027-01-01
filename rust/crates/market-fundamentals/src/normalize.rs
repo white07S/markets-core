@@ -184,6 +184,10 @@ pub fn years(closed: &[(Date, Date)], year_end: Option<(i8, i8)>, first: Date, l
 type Versions = Vec<Observation>;
 
 /// The version that decides, by tier, then filing, then tag. Only filings up to `upto` count.
+///
+/// The last filing often repeats a value unchanged, as a comparative. The value is then the one
+/// of the filing that first stated it after the last different one: restated by that filing, and
+/// known since.
 fn choose(
     versions: &[Observation],
     basis: Basis,
@@ -192,18 +196,22 @@ fn choose(
 ) -> Option<Observation> {
     let known = |o: &&Observation| tier.is_none_or(|t| o.tier == t) && upto.is_none_or(|u| o.filing <= u);
     let best = versions.iter().filter(known).map(|o| o.tier).min()?;
-    versions
+    let mut by_filing: Vec<Observation> = versions
         .iter()
         .filter(known)
         .filter(|o| o.tier == best)
-        .min_by_key(|o| {
-            let age = match basis {
-                Basis::First => o.filing,
-                Basis::Latest => usize::MAX.saturating_sub(o.filing),
-            };
-            (age, o.priority)
-        })
         .copied()
+        .collect();
+    // One version a filing: the tag that comes first.
+    by_filing.sort_by_key(|o| (o.filing, o.priority));
+    by_filing.dedup_by_key(|o| o.filing);
+    match basis {
+        Basis::First => by_filing.first().copied(),
+        Basis::Latest => {
+            let last = by_filing.last()?.value;
+            by_filing.into_iter().rev().take_while(|o| o.value == last).last()
+        }
+    }
 }
 
 /// The figures of a metric measured over a period (revenue, a cash flow, earnings per share).

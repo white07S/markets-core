@@ -197,3 +197,25 @@ fn a_balance_on_a_day_no_period_ends_is_no_quarters() {
     );
     assert!(balances(&all, &years, &[DEC].into(), Basis::First).is_empty());
 }
+
+#[test]
+fn a_value_repeated_later_dates_from_the_filing_that_first_stated_it() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    let filing = |all: &[Observation]| {
+        durations(all, &years, Basis::Latest, true)
+            .first()
+            .map(|f| (whole(f.value), f.filing))
+    };
+    let repeated = [
+        obs(1, 0, JAN, MAR, 0, 11),
+        obs(1, 0, JAN, MAR, 4, 11),
+        obs(1, 0, JAN, MAR, 8, 11),
+    ];
+    assert_eq!(filing(&repeated), Some((11, 0)));
+    let restated = [
+        obs(1, 0, JAN, MAR, 0, 11),
+        obs(1, 0, JAN, MAR, 4, 13),
+        obs(1, 0, JAN, MAR, 8, 13),
+    ];
+    assert_eq!(filing(&restated), Some((13, 4)));
+}

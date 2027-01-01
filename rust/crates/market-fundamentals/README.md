@@ -45,8 +45,9 @@ figure is not the fact's own. These rules read dates instead:
    amounts (most companies report cash flows for the year to date, and no fourth quarter). The
    amount subtracted is the one known when the longer period was filed; where there was none, the
    first filed later. Per-share figures and share counts are never subtracted.
-4. **Two bases.** `first` is the value as first filed; `latest` as last restated. Every version
-   stays in `fundamentals.fact`.
+4. **Two bases.** `first` is the value as first filed; `latest` as last restated, dated from the
+   filing that restated it, not from later ones that repeat it. Every version stays in
+   `fundamentals.fact`.
 5. **Tags in tiers.** Tags of one tier mean the same: the filing decides first, then the order of
    the tags. A later tier means something close, and is used only for a period no earlier tier
    states.
