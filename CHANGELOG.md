@@ -12,6 +12,8 @@ no stable API: a minor version may change any public item, and the entry says ho
   30 metrics in US GAAP and IFRS, as first filed and as last restated, each with the filing behind
   it and when it was known. `migrate` creates the schema `fundamentals`; the engine's store is
   unchanged.
+- `markets-api` serves company fundamentals, read-only, under `/api/fundamentals`: universes,
+  companies, quarterly and annual statements with ratios, facts as filed, filings and metrics.
 
 ## [0.5.1] - 2026-12-21
 

@@ -4,7 +4,8 @@ It reads only the database: the tables the collector (markets_core.collect) fill
 (markets_core.queries), or with `api.store = "engine"` the store markets-engine fills
 (markets_core.engine_queries), each day before `api.collector_before` still from the collector's.
 An answer read from the engine's store names its revision, in its body (`revision`) when it is
-an object and in the `Markets-Revision` header (`<batch>.<reviews>`). Run with `markets-api`.
+an object and in the `Markets-Revision` header (`<batch>.<reviews>`). Company fundamentals, under
+/api/fundamentals, are markets_core.fundamentals's. Run with `markets-api`.
 """
 
 from contextlib import asynccontextmanager
@@ -15,7 +16,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from markets_core import db, engine_queries, logs, queries
+from markets_core import db, engine_queries, fundamentals, logs, queries
 from markets_core.feeds import FLAGS, MICS, NOTES, Feed
 from markets_core.settings import ApiSettings, Settings, load_or_exit
 
@@ -219,6 +220,7 @@ def create_app(settings: Settings, pool: Any = None) -> FastAPI:
     def glossary() -> dict:
         return {"flags": FLAGS, "mics": MICS, "notes": NOTES}
 
+    app.include_router(fundamentals.router(pool))
     _mount_web(app, settings)
     return app
 

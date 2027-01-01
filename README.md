@@ -213,6 +213,26 @@ use.
   default order, read in one round trip to the database. Refreshes, narrower windows, other
   pages, sorts and searches use the separate endpoints.
 
+- **Serves company fundamentals** under `/api/fundamentals`, read-only, from the schema
+  `fundamentals`, which the loader `market-fundamentals` fills (before its `migrate` has run they
+  answer 503, and the rest of the API works as ever). In a path, `BRK-B`, `BRK.B` and `BRK%2FB` all
+  find `BRK/B`, in any case. Stored numbers are written digit for digit, in the company's
+  reporting currency. `/docs` has every parameter and what each answer means.
+
+  | Endpoint | Answers |
+  |---|---|
+  | `/universes` | each list of companies, its current members and how many are loaded |
+  | `/companies?universe=&q=&sector=&kind=&state=&limit=&offset=` | the current members, filtered; `q` is the start of a symbol or part of a name |
+  | `/companies/{symbol}` | the company: names, identifiers, all its symbols, load state, first and last period held |
+  | `/companies/{symbol}/statements?period=quarter\|annual&basis=latest\|first&from_year=&to_year=&as_of=` | every fiscal period held, oldest first, with margins, free cash flow, growth and trailing four quarters |
+  | `/companies/{symbol}/facts?taxonomy=&tag=&limit=&cursor=` | the facts as filed, restatements included, in pages |
+  | `/companies/{symbol}/filings?form=&limit=&cursor=` | its filings, newest first, in pages |
+  | `/metrics` | the figures served, with the reported tags that state each |
+
+  For what was known at a moment, ask for `basis=first` with `as_of`. With `basis=latest`, `as_of`
+  hides a figure that a later filing restated; it does not bring back the one it replaced. A login of the API's own (`api.url`) needs `USAGE` on the schemas `fundamentals` and
+  `ref` and `SELECT` on every table of `fundamentals` and on `ref.listing`,
+  `ref.instrument_party`, `ref.entity_detail` and `ref.identifier`.
 - **Reports coverage** per feed and UTC day (`/api/feeds/{feed}/coverage?day=YYYY-MM-DD`). No
   feed publishes its schedule, so the minutes expected are its observed session: every minute
   from its first file of the day to its last. Each is *seen* (a file with lines, even if every
