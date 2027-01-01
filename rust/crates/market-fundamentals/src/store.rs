@@ -79,6 +79,55 @@ pub fn migrate(client: &mut Client) -> Result<(), Error> {
     tx.commit()
 }
 
+/// Why a universe was not recorded.
+#[derive(Debug)]
+pub enum UniverseError {
+    /// PostgreSQL refused.
+    Database(Error),
+    /// A later day is recorded already: what a symbol was then cannot be undone.
+    Earlier {
+        /// The day given.
+        observed: Date,
+        /// The newest day recorded.
+        newest: Date,
+    },
+}
+
+impl From<Error> for UniverseError {
+    fn from(error: Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl std::fmt::Display for UniverseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "recording the universe: {error}"),
+            Self::Earlier { observed, newest } => {
+                write!(
+                    f,
+                    "the universe of {newest} is recorded: that of {observed} can no longer be"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for UniverseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Database(error) => Some(error),
+            Self::Earlier { .. } => None,
+        }
+    }
+}
+
+/// Whether `mic` is a market a listing of `us-listed` can be on.
+#[must_use]
+pub fn is_market(mic: &str) -> bool {
+    VENUES.iter().any(|(known, _, _)| *known == mic)
+}
+
 /// One symbol of a universe, its market and company known.
 #[derive(Debug, Clone)]
 pub struct Member {
@@ -104,7 +153,8 @@ fn optional(text: Option<&str>) -> String {
 
 /// Records the universe `us-listed` as observed on a day, in one transaction: its companies,
 /// securities and listings with the decisions behind them. Recording the same day again changes
-/// nothing. `digests` are the SHA-256 of the screener's and the ticker map's bytes.
+/// nothing. A symbol that passed to another company or market gets a new listing and its old one
+/// ends; so does, after a week, the listing of a symbol no longer there. `digests` are the SHA-256 of the screener's and the ticker map's bytes.
 ///
 /// # Errors
 /// PostgreSQL refused; nothing is then recorded.
@@ -113,9 +163,18 @@ pub fn record_universe(
     members: &[Member],
     observed: Date,
     digests: (&str, &str),
-) -> Result<(), Error> {
+) -> Result<(), UniverseError> {
     let mut tx = client.transaction()?;
     tx.batch_execute("SELECT pg_advisory_xact_lock(hashtextextended('market-fundamentals:universe', 0))")?;
+    let newest: Option<Date> = tx
+        .query_one(
+            "SELECT max(last_seen) FROM fundamentals.universe_member WHERE universe = 'us-listed'",
+            &[],
+        )?
+        .try_get(0)?;
+    if let Some(newest) = newest.filter(|newest| *newest > observed) {
+        return Err(UniverseError::Earlier { observed, newest });
+    }
     for (mic, operating, name) in VENUES {
         let kind = if mic == operating { "OPRT" } else { "SGMT" };
         tx.execute(
@@ -197,7 +256,8 @@ pub fn record_universe(
             .replace("$observed$", &format!("'{observed}'"))
             .replace("$universe$", "'us-listed'"),
     )?;
-    tx.commit()
+    tx.commit()?;
+    Ok(())
 }
 
 fn copy_text(client: &mut impl GenericClient, sql: &str, text: &str) -> Result<(), Error> {
@@ -216,25 +276,36 @@ pub struct Company {
     pub entity: i64,
 }
 
-/// The companies to load: those never loaded, or failed fewer than five times, and with
-/// `refresh_days` those last looked at longer ago; or exactly `only`.
+/// Which companies to load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Which {
+    /// Those never loaded, those that failed fewer than five times, and with a number of days
+    /// those last looked at longer ago.
+    Due(Option<i32>),
+    /// Every one.
+    All,
+    /// These, by their ten-digit keys.
+    Only(Vec<String>),
+}
+
+/// The companies to load, those longest not looked at first.
 ///
 /// # Errors
 /// PostgreSQL refused.
-pub fn due(
-    client: &mut Client,
-    only: &[String],
-    refresh_days: Option<i32>,
-    limit: i64,
-) -> Result<Vec<Company>, Error> {
+pub fn companies(client: &mut Client, which: &Which, limit: i64) -> Result<Vec<Company>, Error> {
+    let (all, days, only): (bool, Option<i32>, &[String]) = match which {
+        Which::Due(days) => (false, *days, &[]),
+        Which::All => (true, None, &[]),
+        Which::Only(keys) => (false, None, keys),
+    };
     client
         .query(
             "SELECT source_key, entity_id FROM fundamentals.reporter
-              WHERE source = $1 AND CASE WHEN cardinality($2::text[]) > 0 THEN source_key = ANY ($2)
+              WHERE source = $1 AND CASE WHEN $5 THEN true WHEN cardinality($2::text[]) > 0 THEN source_key = ANY ($2)
                     ELSE state = 'pending' OR (state = 'failed' AND attempts < 5)
                          OR checked_at < now() - make_interval(days => $3) END
               ORDER BY checked_at NULLS FIRST, source_key LIMIT $4",
-            &[&SEC, &only, &refresh_days, &limit],
+            &[&SEC, &only, &days, &limit, &all],
         )?
         .iter()
         .map(|row| {
@@ -248,13 +319,35 @@ pub fn due(
 
 /// The ids of concepts and units, shared by the workers. New ones are committed on their own, so
 /// that two companies' transactions never wait for each other over a tag.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Catalog {
     concepts: Mutex<BTreeMap<(String, String), i32>>,
-    units: Mutex<BTreeMap<String, i16>>,
+    units: Mutex<BTreeMap<String, i32>>,
 }
 
 impl Catalog {
+    /// The ids there are. An insert that meets a row already there uses up an id all the same,
+    /// so only what is missing is ever inserted.
+    ///
+    /// # Errors
+    /// PostgreSQL refused.
+    pub fn read(client: &mut Client) -> Result<Self, Error> {
+        let concepts = client
+            .query("SELECT taxonomy, tag, concept_id FROM fundamentals.concept", &[])?
+            .iter()
+            .map(|row| Ok(((row.try_get(0)?, row.try_get(1)?), row.try_get(2)?)))
+            .collect::<Result<_, Error>>()?;
+        let units = client
+            .query("SELECT unit, unit_id FROM fundamentals.unit", &[])?
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
+            concepts: Mutex::new(concepts),
+            units: Mutex::new(units),
+        })
+    }
+
     fn concept(
         &self,
         client: &mut Client,
@@ -282,7 +375,7 @@ impl Catalog {
         Ok(ids)
     }
 
-    fn unit(&self, client: &mut Client, wanted: &BTreeSet<&str>) -> Result<BTreeMap<String, i16>, Error> {
+    fn unit(&self, client: &mut Client, wanted: &BTreeSet<&str>) -> Result<BTreeMap<String, i32>, Error> {
         let mut known = self.units.lock().unwrap_or_else(PoisonError::into_inner);
         let mut ids = BTreeMap::new();
         for &unit in wanted {
@@ -304,8 +397,24 @@ impl Catalog {
     }
 }
 
+/// What was read of a company, to store.
+#[derive(Debug)]
+pub struct Reading<'a> {
+    /// Its accounts.
+    pub accounts: Accounts<'a>,
+    /// Each concept's label.
+    pub labels: BTreeMap<(&'a str, &'a str), Option<&'a str>>,
+    /// The last day of its fiscal year (`MMDD`), as its source states it.
+    pub year_end: Option<&'a str>,
+    /// The SHA-256 of its facts file.
+    pub digest: String,
+    /// Whether its files were just fetched, rather than read from the kept copies: only then
+    /// has the source been looked at.
+    pub fetched: bool,
+}
+
 /// Stores a company's accounts in one transaction: filings and facts not there yet are added, its
-/// figures are replaced. `digest` is the SHA-256 of its facts file.
+/// figures are replaced.
 ///
 /// # Errors
 /// PostgreSQL refused; the company is then as it was.
@@ -313,17 +422,12 @@ pub fn store(
     client: &mut Client,
     catalog: &Catalog,
     company: &Company,
-    accounts: &Accounts<'_>,
-    labels: &BTreeMap<(&str, &str), Option<&str>>,
-    year_end: Option<&str>,
-    digest: &str,
+    reading: &Reading<'_>,
 ) -> Result<(), Error> {
-    let concepts = catalog.concept(client, labels)?;
+    let accounts = &reading.accounts;
+    let concepts = catalog.concept(client, &reading.labels)?;
     let mut wanted: BTreeSet<&str> = accounts.facts.iter().map(|f| f.unit).collect();
-    let per_share = accounts.currency.as_ref().map(|c| format!("{c}/shares"));
-    wanted.extend(accounts.currency.as_deref());
-    wanted.extend(per_share.as_deref());
-    wanted.insert("shares");
+    wanted.extend(accounts.figures.iter().map(|f| f.unit.as_str()));
     let units = catalog.unit(client, &wanted)?;
     let concept = |taxonomy: &str, tag: &str| concepts.get(&(taxonomy.to_owned(), tag.to_owned())).copied();
 
@@ -356,9 +460,9 @@ pub fn store(
     )?;
     tx.batch_execute(
         "CREATE TEMP TABLE IF NOT EXISTS staged_filing (rank integer, key text) ON COMMIT DELETE ROWS;
-         CREATE TEMP TABLE IF NOT EXISTS staged_fact (concept_id integer, unit_id smallint, period_start date, period_end date, rank integer, value numeric) ON COMMIT DELETE ROWS;
+         CREATE TEMP TABLE IF NOT EXISTS staged_fact (concept_id integer, unit_id integer, period_start date, period_end date, rank integer, value numeric) ON COMMIT DELETE ROWS;
          CREATE TEMP TABLE IF NOT EXISTS staged_figure (basis text, fiscal_year smallint, fiscal_quarter smallint, metric text, period_start date, period_end date,
-             unit_id smallint, value numeric, concept_id integer, rank integer, prior_rank integer) ON COMMIT DELETE ROWS",
+             unit_id integer, value numeric, concept_id integer, rank integer, prior_rank integer) ON COMMIT DELETE ROWS",
     )?;
     let mut text = String::new();
     for (rank, filing) in filings.iter().enumerate() {
@@ -383,14 +487,9 @@ pub fn store(
     text.clear();
     for served in &accounts.figures {
         let (m, f) = (served.metric, &served.figure);
-        let unit = match m.measure {
-            crate::metrics::Measure::Currency => accounts.currency.as_deref(),
-            crate::metrics::Measure::PerShare => per_share.as_deref(),
-            crate::metrics::Measure::Shares => Some("shares"),
-        };
         let tag = m.tags().find(|&(_, _, tier, priority)| (tier, priority) == f.tag);
         if let (Some(unit), Some(concept)) = (
-            unit.and_then(|u| units.get(u)),
+            units.get(served.unit.as_str()),
             tag.and_then(|(taxonomy, tag, _, _)| concept(taxonomy, tag)),
         ) {
             let basis = if served.basis == Basis::First {
@@ -443,11 +542,13 @@ pub fn store(
     } else {
         "loaded"
     };
-    let year_end = year_end.filter(|t| t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit()));
+    let year_end = reading
+        .year_end
+        .filter(|t| t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit()));
     tx.execute(
-        "UPDATE fundamentals.reporter SET state = $3, reporting_currency = $4, fiscal_year_end = $5, content_sha256 = $6, checked_at = now(), loaded_at = now(),
+        "UPDATE fundamentals.reporter SET state = $3, reporting_currency = $4, fiscal_year_end = $5, content_sha256 = $6, checked_at = CASE WHEN $7 THEN now() ELSE checked_at END, loaded_at = now(),
                 attempts = 0, last_error = NULL WHERE source = $1 AND source_key = $2",
-        &[&SEC, &company.cik, &state, &accounts.currency, &year_end, &digest],
+        &[&SEC, &company.cik, &state, &accounts.currency, &year_end, &reading.digest, &reading.fetched],
     )?;
     tx.commit()
 }

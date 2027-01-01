@@ -3,17 +3,23 @@
 #![expect(clippy::unwrap_used, reason = "the helpers of these tests may panic")]
 
 use std::env;
+use std::sync::{Mutex, PoisonError};
 
 use jiff::civil::date;
-use market_fundamentals::store::{self, Catalog, Member};
+use market_fundamentals::store::{self, Catalog, Member, Reading, UniverseError, Which};
 use market_fundamentals::{accounts, screener, sec};
 use postgres::{Client, Config, NoTls};
 
 /// A database of its own with the reference-data schema, dropped with the value.
 struct Scratch(Config, &'static str);
 
+/// The reference-data schema creates a role, which every database of the server shares: two tests
+/// applying it at once would meet on that role.
+static APPLYING: Mutex<()> = Mutex::new(());
+
 impl Scratch {
     fn create(name: &'static str) -> Option<Self> {
+        let _turn = APPLYING.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(url) = env::var("MARKETS_TEST_DATABASE_URL") else {
             eprintln!("skipped: MARKETS_TEST_DATABASE_URL is unset");
             return None;
@@ -85,34 +91,27 @@ fn members() -> Vec<Member> {
 }
 
 fn load(client: &mut Client, body: &str) {
-    let company = store::due(client, &["0099990001".to_owned()], None, 9)
-        .unwrap()
-        .remove(0);
+    let which = Which::Only(vec!["0099990001".to_owned()]);
+    let company = store::companies(client, &which, 9).unwrap().remove(0);
     let facts = sec::company_facts(body.as_bytes()).unwrap();
     let submissions: sec::Submissions = serde_json::from_str(SUBMISSIONS).unwrap();
-    let read = accounts::read(
-        &facts,
-        &submissions,
-        submissions.filings.recent.filings().collect(),
-    );
-    let labels = facts
-        .facts
-        .iter()
-        .flat_map(|(t, c)| {
-            c.iter()
-                .map(move |(tag, x)| ((t.as_str(), tag.as_str()), x.label.as_deref()))
-        })
-        .collect();
-    store::store(
-        client,
-        &Catalog::default(),
-        &company,
-        &read,
-        &labels,
-        Some("1231"),
-        &"0".repeat(64),
-    )
-    .unwrap();
+    let filings = submissions.filings.recent.filings().collect();
+    let reading = Reading {
+        accounts: accounts::read(&facts, &submissions, filings),
+        labels: facts
+            .facts
+            .iter()
+            .flat_map(|(t, c)| {
+                c.iter()
+                    .map(move |(tag, x)| ((t.as_str(), tag.as_str()), x.label.as_deref()))
+            })
+            .collect(),
+        year_end: Some("1231"),
+        digest: "0".repeat(64),
+        fetched: true,
+    };
+    let catalog = Catalog::read(client).unwrap();
+    store::store(client, &catalog, &company, &reading).unwrap();
 }
 
 fn text(client: &mut Client, sql: &str) -> String {
@@ -189,4 +188,58 @@ fn a_universe_and_a_company_are_recorded_once_and_restated_in_place() {
         text(&mut client, "SELECT count(*)::text FROM fundamentals.fact"),
         "5"
     );
+}
+
+#[test]
+fn a_symbol_that_changes_company_or_market_or_leaves_ends_its_listing() {
+    let Some(scratch) = Scratch::create("fundamentals_universe_test") else {
+        return;
+    };
+    let mut client = scratch.client();
+    store::migrate(&mut client).unwrap();
+    let digests = ("1".repeat(64), "2".repeat(64));
+    let digests = (digests.0.as_str(), digests.1.as_str());
+    let first = members();
+    for day in [date(2025, 3, 3), date(2025, 3, 4)] {
+        store::record_universe(&mut client, &first, day, digests).unwrap();
+    }
+    // ZZA passes to another registrant, ZZBK moves to Nasdaq, and the preferred is gone.
+    let later: Vec<Member> = first
+        .iter()
+        .filter(|m| m.row.symbol != "ZZA^B")
+        .cloned()
+        .map(|mut m| {
+            if m.row.symbol == "ZZA" {
+                m.company = Some(("0099990002".to_owned(), "Second Example Corp".to_owned()));
+            } else {
+                m.mic = "XNAS".to_owned();
+            }
+            m
+        })
+        .collect();
+    let lines = "SELECT string_agg(concat_ws(' ', d.value, v.mic, p.valid, p.end_reason), E'\n' ORDER BY d.value, p.valid)
+        FROM ref.listing_period p JOIN ref.listing l USING (listing_id) JOIN ref.venue v USING (venue_id)
+        JOIN ref.identifier d ON d.listing_id = p.listing_id AND d.scheme = 'ticker' AND upper_inf(d.known) AND d.valid = p.valid
+       WHERE upper_inf(p.known)";
+    for _ in 0..2 {
+        store::record_universe(&mut client, &later, date(2025, 3, 20), digests).unwrap();
+        assert_eq!(
+            text(&mut client, lines),
+            "ZZA XNYS [2025-03-03,2025-03-20) other\nZZA XNYS [2025-03-20,)\nZZA^B XNYS [2025-03-03,2025-03-05)\n\
+             ZZBK XNYS [2025-03-03,2025-03-20) moved\nZZBK XNAS [2025-03-20,)"
+        );
+    }
+    // The bank's security is the same one on its new market; the new registrant's is another.
+    let count =
+        "SELECT concat_ws(' ', (SELECT count(*) FROM ref.instrument), (SELECT count(*) FROM ref.listing))";
+    assert_eq!(text(&mut client, count), "4 5");
+    let issuer = "SELECT string_agg(c.value, ',') FROM fundamentals.universe_member m JOIN ref.listing l USING (listing_id)
+        JOIN ref.instrument_party i USING (instrument_id) JOIN ref.identifier c ON c.entity_id = i.entity_id AND c.scheme = 'cik'
+       WHERE m.symbol = 'ZZA' AND m.last_seen = '2025-03-20'";
+    assert_eq!(text(&mut client, issuer), "0099990002");
+    let earlier = store::record_universe(&mut client, &first, date(2025, 3, 5), digests);
+    assert!(matches!(earlier, Err(UniverseError::Earlier { .. })));
+    // Back after its gap: the same security on a new line.
+    store::record_universe(&mut client, &first[1..2], date(2025, 3, 21), digests).unwrap();
+    assert_eq!(text(&mut client, count), "4 6");
 }

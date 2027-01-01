@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use market_fundamentals::fetch::{FetchError, Files};
-use market_fundamentals::store::{self, Catalog, Company, Member};
+use market_fundamentals::store::{self, Catalog, Company, Member, Reading, Which};
 use market_fundamentals::{accounts, screener, sec};
 use postgres::{Client, NoTls};
 use sha2::{Digest, Sha256};
@@ -23,8 +23,9 @@ MARKETS_DATABASE_URL names the database, which holds the reference-data schema a
   universe  records the screener's download (--all, and one per market as --on XNAS=FILE) and the
             SEC's company_tickers_exchange.json as the universe us-listed
   load      fetches each due company's facts and submissions from the SEC, keeps them in DIR, and
-            stores its filings, facts and figures; it can be stopped and run again at any time
-            (--offline reads the kept files only)";
+            stores its filings, facts and figures; it can be stopped and run again at any time.
+            --offline instead rebuilds every company from the kept files, after a change of the
+            metrics or the rules. It exits 1 when a company failed";
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
@@ -139,6 +140,9 @@ fn universe(options: &Options) -> Outcome<()> {
     let mut mics: BTreeMap<String, String> = BTreeMap::new();
     for pair in options.0.get("on").into_iter().flatten() {
         let (mic, file) = pair.split_once('=').ok_or("--on takes MIC=FILE")?;
+        if !store::is_market(mic) {
+            return Err(format!("--on: {mic:?} is not a market of this universe").into());
+        }
         for row in screener::parse(&fs::read(file)?)? {
             mics.insert(row.symbol, mic.to_owned());
         }
@@ -203,24 +207,38 @@ fn load(options: &Options) -> Outcome<()> {
         options.number("per-second")?.unwrap_or(6),
         options.get("offline").is_some(),
     );
-    let only: Vec<String> = options
-        .get("only")
-        .map(|list| {
+    let which = match options.get("only") {
+        Some(list) => Which::Only(
             list.split(',')
-                .filter_map(|c| c.trim().parse().ok().map(sec::cik))
-                .collect()
-        })
-        .unwrap_or_default();
-    let due = store::due(
-        &mut connect()?,
-        &only,
-        options.number("refresh-days")?,
-        options.number("limit")?.unwrap_or(i64::MAX),
-    )?;
+                .map(|c| {
+                    c.trim()
+                        .parse()
+                        .map(sec::cik)
+                        .map_err(|_| format!("--only: {c:?} is not a CIK"))
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        None if files.offline() => Which::All,
+        None => Which::Due(options.number("refresh-days")?),
+    };
+    let mut client = connect()?;
+    let due = store::companies(&mut client, &which, options.number("limit")?.unwrap_or(i64::MAX))?;
+    if let Which::Only(keys) = &which
+        && let Some(missing) = keys
+            .iter()
+            .find(|key| !due.iter().any(|company| company.cik == **key))
+    {
+        return Err(format!("--only: no company of the universe has the CIK {missing}").into());
+    }
     let total = due.len();
     println!("{total} companies to load");
     let queue = Mutex::new(VecDeque::from(due));
-    let (catalog, tally, refused) = (Catalog::default(), Tally::default(), AtomicBool::new(false));
+    let (catalog, tally, refused) = (
+        Catalog::read(&mut client)?,
+        Tally::default(),
+        AtomicBool::new(false),
+    );
+    drop(client);
     std::thread::scope(|scope| -> Outcome<()> {
         let workers: Vec<_> = (0..options.number::<usize>("workers")?.unwrap_or(4).clamp(1, 16))
             .map(|_| {
@@ -248,7 +266,10 @@ fn load(options: &Options) -> Outcome<()> {
             "the SEC refused further requests; the rest stays due: run the command again later".into(),
         );
     }
-    Ok(())
+    match read(&tally.failed) {
+        0 => Ok(()),
+        failed => Err(format!("{failed} companies failed, for the reasons above").into()),
+    }
 }
 
 fn work(
@@ -275,7 +296,10 @@ fn work(
                 add(&tally.failed, 1);
                 let why = chain(error.as_ref());
                 eprintln!("CIK {}: {why}", company.cik);
-                store::failed(&mut client, &company, &why)?;
+                // Offline says nothing of the source: the company stays as it was.
+                if !files.offline() {
+                    store::failed(&mut client, &company, &why)?;
+                }
             }
         }
         let done = [&tally.loaded, &tally.empty, &tally.failed]
@@ -308,6 +332,9 @@ fn one(
     for page in &submissions.filings.files {
         // Structured facts start in 2009: older pages have no filing that states one.
         if page.to.year() >= 2009 {
+            if !page.is_of(&company.cik) {
+                return Err(format!("unexpected name of an older page: {:?}", page.name).into());
+            }
             let older = files
                 .get(&format!("submissions/{}", page.name))?
                 .ok_or("an older page of submissions is missing")?;
@@ -320,7 +347,6 @@ fn one(
         .map(sec::company_facts)
         .transpose()?
         .unwrap_or_default();
-    let read = accounts::read(&facts, &submissions, filings);
     let labels = facts
         .facts
         .iter()
@@ -330,16 +356,16 @@ fn one(
                 .map(move |(tag, c)| ((taxonomy.as_str(), tag.as_str()), c.label.as_deref()))
         })
         .collect();
-    store::store(
-        client,
-        catalog,
-        company,
-        &read,
-        &labels,
-        submissions.fiscal_year_end.as_deref(),
-        &digest(bytes.as_deref().unwrap_or_default()),
-    )?;
-    add(&tally.facts, read.facts.len());
-    add(&tally.unread, read.unread);
-    Ok(read.facts.len())
+    let reading = Reading {
+        accounts: accounts::read(&facts, &submissions, filings),
+        labels,
+        year_end: submissions.fiscal_year_end.as_deref(),
+        digest: digest(bytes.as_deref().unwrap_or_default()),
+        fetched: !files.offline(),
+    };
+    store::store(client, catalog, company, &reading)?;
+    let count = reading.accounts.facts.len();
+    add(&tally.facts, count);
+    add(&tally.unread, reading.accounts.unread);
+    Ok(count)
 }

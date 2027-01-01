@@ -3,7 +3,9 @@
 
 use jiff::civil::{Date, date};
 use market_core::Decimal;
-use market_fundamentals::normalize::{Basis, Figure, Observation, balances, durations, years};
+use market_fundamentals::normalize::{
+    Basis, Figure, Observation, balances, durations, stated_years, totals_only, years,
+};
 
 fn amount(value: i128) -> Decimal {
     Decimal::from_parts(value, 0).unwrap()
@@ -218,4 +220,68 @@ fn a_value_repeated_later_dates_from_the_filing_that_first_stated_it() {
         obs(1, 0, JAN, MAR, 8, 13),
     ];
     assert_eq!(filing(&restated), Some((13, 4)));
+}
+
+#[test]
+fn a_single_fact_about_another_year_makes_no_fiscal_year() {
+    let next = (date(2025, 1, 1), date(2025, 12, 31));
+    let before = (date(2023, 1, 1), date(2023, 12, 31));
+    // The year reported on, the one it is compared with, and next year's tax rate.
+    let report = [((JAN, DEC), 300), (before, 250), (next, 1)].into();
+    assert_eq!(stated_years(&[report]), [(JAN, DEC), before]);
+    // The same year with another first or last day in a few facts is one year: the commonest.
+    let odd = [((JAN, DEC), 300), ((JAN, date(2024, 12, 28)), 90)].into();
+    assert_eq!(stated_years(&[odd]), [(JAN, DEC)]);
+}
+
+#[test]
+fn a_year_restated_without_its_months_keeps_the_quarter_that_adds_up() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    // Half the company is spun off later: the year is restated to 50, its nine months never are.
+    let spun_off = [
+        obs(1, 0, JAN, SEP, 2, 75),
+        obs(1, 0, JAN, DEC, 3, 100),
+        obs(1, 0, JAN, SEP, 6, 75),
+        obs(1, 0, JAN, DEC, 7, 50),
+    ];
+    let got = durations(&spun_off, &years, Basis::Latest, true);
+    assert_eq!(find(&got, 2024, 0), Some((50, None)));
+    assert_eq!(find(&got, 2024, 4), Some((25, Some(2))));
+    // Restated both: the newest of both.
+    let both = [
+        obs(1, 0, JAN, SEP, 2, 75),
+        obs(1, 0, JAN, DEC, 3, 100),
+        obs(1, 0, JAN, SEP, 6, 39),
+        obs(1, 0, JAN, DEC, 7, 50),
+    ];
+    let got = durations(&both, &years, Basis::Latest, true);
+    assert_eq!(find(&got, 2024, 4), Some((11, Some(6))));
+}
+
+#[test]
+fn as_first_filed_is_the_first_filing_whatever_the_tag() {
+    let years = years(&[(JAN, DEC)], None, JAN, DEC);
+    let all = [obs(2, 0, JAN, DEC, 3, 84), obs(1, 0, JAN, DEC, 7, 29)];
+    assert_eq!(
+        find(&durations(&all, &years, Basis::First, true), 2024, 0),
+        Some((84, None))
+    );
+    assert_eq!(
+        find(&durations(&all, &years, Basis::Latest, true), 2024, 0),
+        Some((29, None))
+    );
+}
+
+#[test]
+fn a_part_of_the_revenue_is_not_taken_for_the_total() {
+    // A bank's fees, beside its interest income: no total is stated.
+    let fees = vec![obs(2, 0, JAN, DEC, 3, 6)];
+    assert!(totals_only(fees.clone(), &[(JAN, DEC)].into()).is_empty());
+    assert_eq!(totals_only(fees.clone(), &[].into()), fees);
+    // The tag of the total on a part, beside the whole in the same filing.
+    let part = vec![obs(1, 0, JAN, DEC, 3, 20), obs(2, 0, JAN, DEC, 3, 198)];
+    assert_eq!(totals_only(part, &[].into()), [obs(2, 0, JAN, DEC, 3, 198)]);
+    // A total with its largest part is left alone.
+    let total = vec![obs(1, 0, JAN, DEC, 3, 200), obs(2, 0, JAN, DEC, 3, 198)];
+    assert_eq!(totals_only(total.clone(), &[].into()), total);
 }

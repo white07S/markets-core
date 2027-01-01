@@ -15,7 +15,9 @@ CREATE TABLE fundamentals.universe (
     description text NOT NULL
 );
 
--- Membership as observed. The source's own classification is kept as it words it.
+-- Membership as observed: a symbol and the listing it then was. A symbol that passes to another
+-- company, or moves to another market, is another listing and another row. The source's own
+-- classification is kept as it words it.
 CREATE TABLE fundamentals.universe_member (
     universe     text   NOT NULL REFERENCES fundamentals.universe,
     symbol       text   NOT NULL CHECK (symbol ~ '^[!-~]+$'),
@@ -28,7 +30,7 @@ CREATE TABLE fundamentals.universe_member (
     ipo_year     smallint,
     first_seen   date   NOT NULL,
     last_seen    date   NOT NULL,
-    PRIMARY KEY (universe, symbol, first_seen),
+    PRIMARY KEY (universe, symbol, listing_id),
     CHECK (first_seen <= last_seen)
 );
 CREATE INDEX universe_member_listing ON fundamentals.universe_member (listing_id);
@@ -40,6 +42,7 @@ CREATE TABLE fundamentals.reporter (
     source_key         text   NOT NULL,
     entity_id          bigint NOT NULL REFERENCES ref.legal_entity,
     fiscal_year_end    text   CHECK (fiscal_year_end ~ '^[0-1][0-9][0-3][0-9]$'),
+    -- In the newest fiscal year with figures; an earlier year's figures may be in another.
     reporting_currency text   CHECK (reporting_currency ~ '^[A-Z]{3}$'),
     state              text   NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'loaded', 'no_data', 'failed')),
     content_sha256     text   CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
@@ -78,7 +81,7 @@ CREATE TABLE fundamentals.concept (
 );
 
 CREATE TABLE fundamentals.unit (
-    unit_id smallint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    unit_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     unit    text NOT NULL UNIQUE
 );
 
@@ -87,7 +90,7 @@ CREATE TABLE fundamentals.unit (
 CREATE TABLE fundamentals.fact (
     entity_id    bigint   NOT NULL,
     concept_id   integer  NOT NULL REFERENCES fundamentals.concept,
-    unit_id      smallint NOT NULL REFERENCES fundamentals.unit,
+    unit_id      integer  NOT NULL REFERENCES fundamentals.unit,
     period_start date,
     period_end   date     NOT NULL,
     filing_id    bigint   NOT NULL REFERENCES fundamentals.filing,
@@ -131,7 +134,7 @@ CREATE TABLE fundamentals.period_value (
     metric         text     NOT NULL REFERENCES fundamentals.metric,
     period_start   date,
     period_end     date     NOT NULL,
-    unit_id        smallint NOT NULL REFERENCES fundamentals.unit,
+    unit_id        integer  NOT NULL REFERENCES fundamentals.unit,
     value          numeric  NOT NULL,
     derivation     text     NOT NULL CHECK (derivation IN ('reported', 'subtracted')),
     concept_id     integer  NOT NULL REFERENCES fundamentals.concept,

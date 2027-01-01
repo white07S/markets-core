@@ -85,6 +85,20 @@ pub struct Page {
     pub to: Date,
 }
 
+impl Page {
+    /// Whether the page is named as the company's own pages are. The name comes from the server
+    /// and becomes part of a path here, so no other is asked for.
+    #[must_use]
+    pub fn is_of(&self, cik: &str) -> bool {
+        self.name
+            .strip_prefix("CIK")
+            .and_then(|rest| rest.strip_prefix(cik))
+            .and_then(|rest| rest.strip_prefix("-submissions-"))
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
 /// Filings as columns: equal positions belong to one filing.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

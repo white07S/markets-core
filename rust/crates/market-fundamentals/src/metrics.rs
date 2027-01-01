@@ -29,6 +29,9 @@ pub struct Metric {
     /// Tags by tier, as [`crate::normalize`] uses them. A tag without a prefix is `us-gaap`'s;
     /// `ifrs:` and `dei:` name the others.
     pub tiers: &'static [&'static [&'static str]],
+    /// Set where the first tier is a total and later tiers may state only a part of it: the
+    /// `us-gaap` tags beside which a later tier is never the total.
+    pub parts_beside: Option<&'static [&'static str]>,
 }
 
 impl Metric {
@@ -61,6 +64,7 @@ const fn flow(
         measure: Measure::Currency,
         description,
         tiers,
+        parts_beside: None,
     }
 }
 
@@ -77,6 +81,7 @@ const fn balance(
         measure: Measure::Currency,
         description,
         tiers,
+        parts_beside: None,
     }
 }
 
@@ -95,25 +100,30 @@ const fn average(
         measure,
         description,
         tiers,
+        parts_beside: None,
     }
 }
 
 /// Every metric, in the order served.
 pub const METRICS: &[Metric] = &[
-    flow(
-        "revenue",
-        "income",
-        "Total revenue; for a bank, net of interest expense.",
-        &[
-            &["Revenues", "RevenuesNetOfInterestExpense", "ifrs:Revenue"],
+    Metric {
+        // A bank's contract revenue is its fees; its total is not stated under one tag.
+        parts_beside: Some(&["InterestAndDividendIncomeOperating"]),
+        ..flow(
+            "revenue",
+            "income",
+            "Total revenue; for a bank, net of interest expense.",
             &[
-                "RevenueFromContractWithCustomerExcludingAssessedTax",
-                "RevenueFromContractWithCustomerIncludingAssessedTax",
-                "SalesRevenueNet",
-                "ifrs:RevenueFromContractsWithCustomers",
+                &["Revenues", "RevenuesNetOfInterestExpense", "ifrs:Revenue"],
+                &[
+                    "RevenueFromContractWithCustomerExcludingAssessedTax",
+                    "RevenueFromContractWithCustomerIncludingAssessedTax",
+                    "SalesRevenueNet",
+                    "ifrs:RevenueFromContractsWithCustomers",
+                ],
             ],
-        ],
-    ),
+        )
+    },
     flow(
         "net_interest_income",
         "income",

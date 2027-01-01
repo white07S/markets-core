@@ -25,17 +25,24 @@ markets-fundamentals load --files /srv/fundamentals --user-agent "example-loader
 ```
 
 `load` takes every company not loaded yet; stop it and run it again at any time. `--refresh-days 1`
-also takes those last looked at a day ago or longer. `--offline` reads the kept files only: after a
-change of the metrics or the rules, it rebuilds every figure without a request. The SEC allows ten
-requests a second and asks clients to declare a user agent; the default is six a second. The
-connection to the database is not encrypted: use a local one.
+also takes those last looked at a day ago or longer. `--offline` takes every company and reads the
+kept files only: after a change of the metrics or the rules, it rebuilds every figure without a
+request. A company whose files were never fetched fails there and stays as it was. `load` exits 1
+when a company failed. The SEC allows ten requests a second and asks clients to declare a user
+agent; the default is six a second. The connection to the database is not encrypted: use a local
+one.
+
+Recording the universe again keeps what still holds. A symbol the SEC gives to another registrant
+becomes another security, a symbol on another market another listing of the same security, and the
+old listing ends. A symbol gone for more than a week ends too. Days are recorded in order.
 
 ## Which value, for which period
 
 A source labels a fact with the fiscal period of the filing it is in, which for a comparative
 figure is not the fact's own. These rules read dates instead:
 
-1. **Fiscal years** are the year-long periods the annual reports close on. Without an annual
+1. **Fiscal years** are the year-long periods the annual reports state, comparatives included; a
+   period that only a few facts of a report use is none (next year's tax rate). Without an annual
    report yet, the year end the source states is used. A year is named for the calendar year it
    ends in; one ending in the first two weeks of January, for the year before. A company may name
    its own years otherwise.
@@ -44,13 +51,19 @@ figure is not the fact's own. These rules read dates instead:
 3. **Reported or subtracted.** A quarter is taken as reported, else by subtracting year-to-date
    amounts (most companies report cash flows for the year to date, and no fourth quarter). The
    amount subtracted is the one known when the longer period was filed; where there was none, the
-   first filed later. Per-share figures and share counts are never subtracted.
+   first filed later. Per-share figures and share counts are never subtracted. Where a year was
+   restated and its first nine months were not (after a spin-off, say), the two are not
+   comparable, and the quarter is taken from the last versions that are.
 4. **Two bases.** `first` is the value as first filed; `latest` as last restated, dated from the
    filing that restated it, not from later ones that repeat it. Every version stays in
    `fundamentals.fact`.
-5. **Tags in tiers.** Tags of one tier mean the same: the filing decides first, then the order of
-   the tags. A later tier means something close, and is used only for a period no earlier tier
-   states.
+5. **Tags in tiers.** Tags of one tier mean the same; a later tier means something close. As first
+   filed, the first filing decides, whatever its tag; as last restated, a later tier is used only
+   for a period no earlier tier states. A part of the revenue is not taken for the total: a bank's
+   fees are not its revenue, and where one filing states less than half as much under the tag of
+   the total, that tag is on a part.
+6. **Currency** is chosen for each fiscal year: the one a company reports in, not one it adds for
+   convenience. Nothing is subtracted across a change of it.
 
 `known_at` is when the last filing behind a figure was accepted. With the basis `first` it gives
 what was known at a moment.

@@ -17,6 +17,8 @@ pub enum FetchError {
     Refused(u16),
     /// This file failed, after retries.
     Failed(String),
+    /// Offline, and no answer for this file was ever kept.
+    NotKept(String),
     /// The copy kept here could not be read or written.
     Kept(io::Error),
 }
@@ -26,6 +28,7 @@ impl std::fmt::Display for FetchError {
         match self {
             Self::Refused(status) => write!(f, "the server refuses requests (HTTP {status})"),
             Self::Failed(why) => f.write_str(why),
+            Self::NotKept(path) => write!(f, "{path} was never fetched: load without --offline"),
             Self::Kept(error) => write!(f, "the kept copy: {error}"),
         }
     }
@@ -71,6 +74,12 @@ impl Files {
         }
     }
 
+    /// Whether only the kept copies are read.
+    #[must_use]
+    pub fn offline(&self) -> bool {
+        self.offline
+    }
+
     /// Waits for this request's turn.
     #[expect(clippy::disallowed_methods, reason = "pacing requests is about real time")]
     fn turn(&self) {
@@ -90,11 +99,15 @@ impl Files {
     /// As [`FetchError`] says; a server error or a broken connection is tried three times.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, FetchError> {
         let kept = self.dir.join(format!("{}.gz", path.trim_start_matches('/')));
+        // That the server has no such file is kept too, as an empty file: without it, offline, "no
+        // file" and "never asked" would look the same.
+        let none = self.dir.join(format!("{}.404", path.trim_start_matches('/')));
         if self.offline {
             return match fs::read(&kept) {
                 Ok(bytes) => unpack(&bytes).map(Some).map_err(FetchError::Kept),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(FetchError::Kept(error)),
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(FetchError::Kept(error)),
+                Err(_) if none.exists() => Ok(None),
+                Err(_) => Err(FetchError::NotKept(path.to_owned())),
             };
         }
         let mut last = String::new();
@@ -117,7 +130,13 @@ impl Files {
             };
             match response.status().as_u16() {
                 200 => {}
-                404 => return Ok(None),
+                404 => {
+                    if let Some(dir) = none.parent() {
+                        fs::create_dir_all(dir).map_err(FetchError::Kept)?;
+                    }
+                    fs::write(&none, []).map_err(FetchError::Kept)?;
+                    return Ok(None);
+                }
                 status @ (403 | 429) => return Err(FetchError::Refused(status)),
                 status => {
                     last = format!("GET {path}: HTTP {status}");

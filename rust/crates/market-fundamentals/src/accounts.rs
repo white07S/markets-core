@@ -6,7 +6,7 @@ use jiff::civil::Date;
 use market_core::Decimal;
 
 use crate::metrics::{METRICS, Measure, Metric};
-use crate::normalize::{self, Basis, Figure, Observation};
+use crate::normalize::{self, Basis, Figure, Observation, Year};
 use crate::sec::{self, CompanyFacts, Filing, Submissions};
 
 /// A fact, its filing by rank.
@@ -27,7 +27,7 @@ pub struct Row<'a> {
 }
 
 /// A figure of a metric, on a basis.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Served {
     /// The metric.
     pub metric: &'static Metric,
@@ -35,6 +35,8 @@ pub struct Served {
     pub basis: Basis,
     /// The figure.
     pub figure: Figure,
+    /// The unit it is in: a currency, a currency per share, or shares.
+    pub unit: String,
 }
 
 /// A company's accounts.
@@ -44,7 +46,7 @@ pub struct Accounts<'a> {
     pub filings: Vec<Filing>,
     /// Every fact as filed.
     pub facts: Vec<Row<'a>>,
-    /// The currency most of its periodic facts are in.
+    /// The currency it reports in, in the newest fiscal year with figures.
     pub currency: Option<String>,
     /// The normalised figures.
     pub figures: Vec<Served>,
@@ -114,7 +116,7 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
         .collect();
 
     let mut rows = Vec::new();
-    let mut currencies: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut amounts: Vec<(&str, Date)> = Vec::new();
     let mut unread = 0_usize;
     let mut closings: BTreeSet<Date> = BTreeSet::new();
     let mut closing: BTreeMap<usize, BTreeMap<(Date, Date), usize>> = BTreeMap::new();
@@ -139,8 +141,7 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
             unread = unread.saturating_add(1);
         }
         if is_currency(unit) {
-            let count = currencies.entry(unit).or_default();
-            *count = count.saturating_add(1);
+            amounts.push((unit, fact.end));
         }
         if let Some(start) = fact.start
             && sec::is_annual(fact.form)
@@ -149,7 +150,7 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
             let count = closing
                 .entry(rank)
                 .or_default()
-                .entry((fact.end, start))
+                .entry((start, fact.end))
                 .or_default();
             *count = count.saturating_add(1);
         }
@@ -160,22 +161,6 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
         }
         by_concept.entry((taxonomy, tag, unit)).or_default().push(row);
     }
-    let currency = currencies
-        .into_iter()
-        .max_by_key(|&(unit, count)| (count, unit))
-        .map(|(unit, _)| unit.to_owned());
-    // The year an annual report closes on: the last in it, with the first day most of it uses.
-    let closed: Vec<(Date, Date)> = closing
-        .values()
-        .filter_map(|years| {
-            let (&(last, _), _) = years.last_key_value()?;
-            let (&(end, start), _) = years
-                .iter()
-                .filter(|((end, _), _)| *end == last)
-                .max_by_key(|(_, count)| **count)?;
-            Some((start, end))
-        })
-        .collect();
     let span = rows
         .iter()
         .map(|row| row.end)
@@ -183,46 +168,51 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
             Some(span.map_or((end, end), |(first, last)| (first.min(end), last.max(end))))
         });
     let mut figures = Vec::new();
-    if let (Some(currency), Some((first, last))) = (currency.as_deref(), span) {
-        let years = normalize::years(&closed, year_end(submissions), first, last);
+    let mut currency = None;
+    if let Some((first, last)) = span {
+        let reports: Vec<_> = closing.into_values().collect();
+        let stated = normalize::stated_years(&reports);
+        let years = normalize::years(&stated, year_end(submissions), first, last);
+        let by_year = currencies(&amounts, &years);
         for metric in METRICS {
-            let unit = match metric.measure {
-                Measure::Currency => currency.to_owned(),
-                Measure::PerShare => format!("{currency}/shares"),
-                Measure::Shares => "shares".to_owned(),
+            let units: BTreeSet<String> = match metric.measure {
+                Measure::Currency => by_year.values().map(|c| (*c).to_owned()).collect(),
+                Measure::PerShare => by_year.values().map(|c| per_share(c)).collect(),
+                Measure::Shares => BTreeSet::from(["shares".to_owned()]),
             };
-            let observations: Vec<Observation> = metric
-                .tags()
-                .flat_map(|(taxonomy, tag, tier, priority)| {
-                    by_concept
-                        .get(&(taxonomy, tag, unit.as_str()))
-                        .into_iter()
-                        .flatten()
-                        .filter_map(move |row| {
-                            Some(Observation {
-                                tier,
-                                priority,
-                                start: row.start,
-                                end: row.end,
-                                filing: row.filing,
-                                value: Decimal::parse(row.value).ok()?,
-                            })
-                        })
-                })
-                .collect();
-            for basis in [Basis::First, Basis::Latest] {
-                let found = if metric.instant {
-                    normalize::balances(&observations, &years, &closings, basis)
-                } else {
-                    normalize::durations(&observations, &years, basis, metric.additive)
+            for unit in units {
+                let observations = observations(metric, &unit, &by_concept);
+                // A year's figures are in the currency of that year, and nothing is subtracted
+                // across a change of it.
+                let in_unit = |year: i16| match metric.measure {
+                    Measure::Currency => by_year.get(&year).is_some_and(|c| *c == unit),
+                    Measure::PerShare => by_year.get(&year).is_some_and(|c| per_share(c) == unit),
+                    Measure::Shares => true,
                 };
-                figures.extend(found.into_iter().map(|figure| Served {
-                    metric,
-                    basis,
-                    figure,
-                }));
+                for basis in [Basis::First, Basis::Latest] {
+                    let found = if metric.instant {
+                        normalize::balances(&observations, &years, &closings, basis)
+                    } else {
+                        normalize::durations(&observations, &years, basis, metric.additive)
+                    };
+                    figures.extend(
+                        found
+                            .into_iter()
+                            .filter(|f| in_unit(f.year))
+                            .map(|figure| Served {
+                                metric,
+                                basis,
+                                figure,
+                                unit: unit.clone(),
+                            }),
+                    );
+                }
             }
         }
+        let newest = figures.iter().map(|served| served.figure.year).max();
+        currency = newest
+            .and_then(|year| by_year.get(&year))
+            .map(|c| (*c).to_owned());
     }
     Accounts {
         filings,
@@ -231,6 +221,74 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
         figures,
         unread,
     }
+}
+
+fn per_share(currency: &str) -> String {
+    format!("{currency}/shares")
+}
+
+/// The currency of each fiscal year, by its label. A company reports in one, and may give some
+/// amounts in another for convenience: the one most amounts are in overall, unless another has
+/// more than twice as many that year. Then the company has changed its currency.
+fn currencies<'a>(amounts: &[(&'a str, Date)], years: &[Year]) -> BTreeMap<i16, &'a str> {
+    fn most<'a>(counts: &BTreeMap<&'a str, usize>) -> Option<(&'a str, usize)> {
+        counts
+            .iter()
+            .map(|(&unit, &count)| (unit, count))
+            .max_by_key(|&(unit, count)| (count, unit))
+    }
+    let mut overall: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut yearly: BTreeMap<i16, BTreeMap<&str, usize>> = BTreeMap::new();
+    for &(unit, end) in amounts {
+        let all = overall.entry(unit).or_default();
+        *all = all.saturating_add(1);
+        for year in years.iter().filter(|year| year.start < end && end <= year.end) {
+            let count = yearly.entry(year.label).or_default().entry(unit).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+    let usual = most(&overall).map(|(unit, _)| unit);
+    yearly
+        .into_iter()
+        .filter_map(|(year, counts)| {
+            let (top, count) = most(&counts)?;
+            let usual = usual.filter(|unit| counts.get(unit).is_some_and(|n| n.saturating_mul(2) >= count));
+            Some((year, usual.unwrap_or(top)))
+        })
+        .collect()
+}
+
+/// What a company states of a metric in a unit.
+fn observations(
+    metric: &Metric,
+    unit: &str,
+    by_concept: &BTreeMap<(&str, &str, &str), Vec<Row<'_>>>,
+) -> Vec<Observation> {
+    let rows = |taxonomy, tag| by_concept.get(&(taxonomy, tag, unit)).into_iter().flatten();
+    let all = metric
+        .tags()
+        .flat_map(|(taxonomy, tag, tier, priority)| {
+            rows(taxonomy, tag).filter_map(move |row| {
+                Some(Observation {
+                    tier,
+                    priority,
+                    start: row.start,
+                    end: row.end,
+                    filing: row.filing,
+                    value: Decimal::parse(row.value).ok()?,
+                })
+            })
+        })
+        .collect();
+    let Some(beside) = metric.parts_beside else {
+        return all;
+    };
+    let beside = beside
+        .iter()
+        .flat_map(|tag| rows("us-gaap", tag))
+        .filter_map(|row| Some((row.start?, row.end)))
+        .collect();
+    normalize::totals_only(all, &beside)
 }
 
 fn year_end(submissions: &Submissions) -> Option<(i8, i8)> {

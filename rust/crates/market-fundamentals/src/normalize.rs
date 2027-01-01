@@ -7,12 +7,15 @@
 //! - **Fiscal years** are the year-long periods the annual reports close on. Without an annual
 //!   report yet, the year end the source states is used. A year is named for the calendar year it
 //!   ends in, a 52- or 53-week year ending in early January for the one before.
-//! - **Which value.** Tags of one tier mean the same: the first (or last) filing stating the period
-//!   under any of them decides, and the order of the tags chooses within that filing. A later tier
-//!   is used only for a period no earlier tier states.
+//! - **Which value.** Tags of one tier mean the same; a later tier means something close. As first
+//!   filed, the first filing that states the period decides, whatever the tier, then the tier and
+//!   the order of the tags. As last restated, the first tier that states the period at all, then
+//!   its last filing.
 //! - **Quarters** are taken as reported, else by subtracting year-to-date amounts, never for a
 //!   metric that does not add up (per-share figures). The amount subtracted is the one known when
-//!   the longer period was filed; if none was, the first filed later.
+//!   the longer period was filed; if none was, the first filed later. A longer period restated
+//!   without the shorter one (after a spin-off, say) is not comparable with it: the quarter is then
+//!   taken from the last version of both that is.
 //! - **A quarter's place** is the one its last day is nearest to, counted in quarters from the
 //!   year's first day, and at most 25 days away: quarters of 12 and 16 weeks fit, a quarter of
 //!   another calendar does not.
@@ -124,6 +127,35 @@ fn label(end: Date) -> i16 {
     end.checked_sub(15.days()).unwrap_or(end).year()
 }
 
+/// The fiscal years that annual reports state, each report given as its year-long periods (first
+/// day, last day) with the number of facts on each. A period counts where at least a fifth as
+/// many facts use it as the report's commonest: a report states the years it compares, and now
+/// and then a single fact about another (next year's tax rate). Of periods that end within a week
+/// of each other, the one most facts use is the year.
+#[must_use]
+pub fn stated_years(reports: &[BTreeMap<(Date, Date), usize>]) -> Vec<(Date, Date)> {
+    let mut support: BTreeMap<(Date, Date), usize> = BTreeMap::new();
+    for report in reports {
+        let most = report.values().copied().max().unwrap_or(0);
+        for (&period, &facts) in report
+            .iter()
+            .filter(|&(_, &facts)| facts.saturating_mul(5) >= most)
+        {
+            let all = support.entry(period).or_default();
+            *all = all.saturating_add(facts);
+        }
+    }
+    let mut periods: Vec<((Date, Date), usize)> = support.into_iter().collect();
+    periods.sort_by_key(|&(period, facts)| (std::cmp::Reverse(facts), period));
+    let mut years: Vec<(Date, Date)> = Vec::new();
+    for (period, _) in periods {
+        if !years.iter().any(|&(_, end)| near(end, period.1)) {
+            years.push(period);
+        }
+    }
+    years
+}
+
 /// The fiscal years, oldest first, the one under way last. `closed` are the year-long periods the
 /// annual reports close on; without any, years ending on `year_end` (month, day) that cover
 /// `first` to `last`, the dates the company's facts span.
@@ -183,7 +215,28 @@ pub fn years(closed: &[(Date, Date)], year_end: Option<(i8, i8)>, first: Date, l
 /// The versions of one period's value: what each filing states, under each tag.
 type Versions = Vec<Observation>;
 
-/// The version that decides, by tier, then filing, then tag. Only filings up to `upto` count.
+/// The versions that count, oldest filing first and one a filing: of `tier`, or for
+/// [`Basis::Latest`] of the first tier there is; only filings up to `upto`.
+fn by_filing(
+    versions: &[Observation],
+    basis: Basis,
+    tier: Option<u8>,
+    upto: Option<Rank>,
+) -> Vec<Observation> {
+    let known = |o: &&Observation| tier.is_none_or(|t| o.tier == t) && upto.is_none_or(|u| o.filing <= u);
+    let best = versions.iter().filter(known).map(|o| o.tier).min();
+    let mut found: Vec<Observation> = versions
+        .iter()
+        .filter(known)
+        .filter(|o| basis == Basis::First || Some(o.tier) == best)
+        .copied()
+        .collect();
+    found.sort_by_key(|o| (o.filing, o.tier, o.priority));
+    found.dedup_by_key(|o| o.filing);
+    found
+}
+
+/// The version that decides.
 ///
 /// The last filing often repeats a value unchanged, as a comparative. The value is then the one
 /// of the filing that first stated it after the last different one: restated by that filing, and
@@ -194,24 +247,45 @@ fn choose(
     tier: Option<u8>,
     upto: Option<Rank>,
 ) -> Option<Observation> {
-    let known = |o: &&Observation| tier.is_none_or(|t| o.tier == t) && upto.is_none_or(|u| o.filing <= u);
-    let best = versions.iter().filter(known).map(|o| o.tier).min()?;
-    let mut by_filing: Vec<Observation> = versions
-        .iter()
-        .filter(known)
-        .filter(|o| o.tier == best)
-        .copied()
-        .collect();
-    // One version a filing: the tag that comes first.
-    by_filing.sort_by_key(|o| (o.filing, o.priority));
-    by_filing.dedup_by_key(|o| o.filing);
+    let found = by_filing(versions, basis, tier, upto);
     match basis {
-        Basis::First => by_filing.first().copied(),
+        Basis::First => found.first().copied(),
         Basis::Latest => {
-            let last = by_filing.last()?.value;
-            by_filing.into_iter().rev().take_while(|o| o.value == last).last()
+            let last = found.last()?.value;
+            found.into_iter().rev().take_while(|o| o.value == last).last()
         }
     }
+}
+
+/// The amounts of a longer and a shorter year-to-date period whose difference is the time between.
+fn comparable(
+    longer: &[Observation],
+    shorter: &[Observation],
+    basis: Basis,
+) -> Option<(Observation, Observation)> {
+    let newest = choose(longer, basis, None, None)?;
+    let tier = Some(newest.tier);
+    let known_at = |filing| choose(shorter, Basis::Latest, tier, Some(filing));
+    let or_later = |filing| known_at(filing).or_else(|| choose(shorter, Basis::First, tier, None));
+    if basis == Basis::First {
+        return Some((newest, or_later(newest.filing)?));
+    }
+    // The longer period's distinct values, each from the filing that first stated it.
+    let mut stages = by_filing(longer, basis, tier, None);
+    stages.dedup_by_key(|o| o.value);
+    while let Some(o) = stages.pop() {
+        let Some(before) = stages.last() else {
+            return Some((o, or_later(o.filing)?));
+        };
+        let Some(prior) = known_at(o.filing) else {
+            continue;
+        };
+        // Restated since the longer period's value before this one, or stated only since.
+        if known_at(before.filing).is_none_or(|old| old.value != prior.value) {
+            return Some((o, prior));
+        }
+    }
+    None
 }
 
 /// The figures of a metric measured over a period (revenue, a cash flow, earnings per share).
@@ -265,14 +339,13 @@ pub fn durations(observations: &[Observation], years: &[Year], basis: Basis, add
             let reported = alone.get(&end).and_then(|v| choose(v, basis, None, None));
             let quarter = if let Some(o) = reported {
                 Some(figure(o, number, o.start.unwrap_or(year.start), o.value, None))
-            } else if additive && let Some(o) = whole {
+            } else if additive && let Some(longer) = to_date.get(&end) {
                 to_date
                     .range(..end)
                     .rev()
                     .filter(|&(&before, _)| is_quarter(days(before, end)))
-                    .find_map(|(&before, versions)| {
-                        let prior = choose(versions, Basis::Latest, Some(o.tier), Some(o.filing))
-                            .or_else(|| choose(versions, Basis::First, Some(o.tier), None))?;
+                    .find_map(|(&before, shorter)| {
+                        let (o, prior) = comparable(longer, shorter, basis)?;
                         let value = o.value.checked_sub(prior.value).ok()?;
                         Some(figure(
                             o,
@@ -331,6 +404,42 @@ pub fn balances(
         Some((off, figure))
     });
     one_each(figures.collect())
+}
+
+/// Takes out what states only a part of a total, for a metric whose first tier is the total and
+/// whose later tiers may be a part of it. `beside` are the periods for which the company states
+/// that its total is another (a bank's interest income): only the first tier counts there. And
+/// where one filing states less than half as much under the first tier as under a later one, the
+/// first tier is the part, for that period.
+#[must_use]
+pub fn totals_only(observations: Vec<Observation>, beside: &BTreeSet<(Date, Date)>) -> Vec<Observation> {
+    let period = |o: &Observation| (o.start, o.end);
+    let parts: BTreeSet<(Option<Date>, Date)> = observations
+        .iter()
+        .filter(|o| o.tier == 1)
+        .filter(|first| {
+            observations.iter().any(|o| {
+                o.tier > 1
+                    && o.filing == first.filing
+                    && period(o) == period(first)
+                    && first
+                        .value
+                        .checked_add(first.value)
+                        .is_ok_and(|twice| twice < o.value)
+            })
+        })
+        .map(period)
+        .collect();
+    observations
+        .into_iter()
+        .filter(|o| {
+            if o.tier == 1 {
+                !parts.contains(&period(o))
+            } else {
+                o.start.is_none_or(|start| !beside.contains(&(start, o.end)))
+            }
+        })
+        .collect()
 }
 
 /// Whether a period's last day closes one of the company's reporting periods: a quarter, or a
