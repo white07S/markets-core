@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 - New program `markets-fundamentals` and crate `market-fundamentals`: a universe of listed
   companies (Nasdaq's screener, matched to SEC registrants) recorded in the reference data, every
   fact those companies filed with the SEC in XBRL, and normalised quarterly and annual figures for
