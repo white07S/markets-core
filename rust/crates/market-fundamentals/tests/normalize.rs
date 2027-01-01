@@ -262,7 +262,8 @@ fn a_restated_amount_is_subtracted_only_from_one_restated_with_it() {
     assert_eq!(fourth([75, 75], [100, 50], Basis::Latest), Some((25, Some(2))));
     // Sold in the fourth quarter: the year never had it, and the months follow a year later.
     assert_eq!(fourth([54, 41], [57, 57], Basis::Latest), Some((16, Some(6))));
-    assert_eq!(fourth([54, 41], [57, 57], Basis::First), Some((16, Some(6))));
+    // As first filed it is what the filings of the time gave.
+    assert_eq!(fourth([54, 41], [57, 57], Basis::First), Some((3, Some(2))));
     // Restated alike, by about a hundredth each: both rounds match.
     let (nine, year) = ([47_942, 48_476], [63_598, 64_225]);
     assert_eq!(fourth(nine, year, Basis::First), Some((15_656, Some(2))));

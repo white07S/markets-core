@@ -53,12 +53,14 @@ figure is not the fact's own. These rules read dates instead:
    figures and share counts are never subtracted. Only amounts of one round of filings are
    subtracted from each other: both as they were new, or both as comparatives a year later. Where
    between two rounds only one of them was restated (a business sold, the year restated and its
-   months not yet), the round in which they do not match is left out, and with no other round there
-   is no figure.
+   months not yet), `latest` leaves out the round in which they do not match, and with no other
+   round there is no figure. `first` takes the first round as it was: a fourth quarter then shows
+   the business leave the accounts.
 4. **Two bases.** `first` is the value as first known, reported or subtracted; `latest` as last
    restated, dated from the filing that restated it, not from later ones that repeat it. A whole
    year is what an annual report states, where one does. Every version stays in
-   `fundamentals.fact`.
+   `fundamentals.fact`. A value for a period that ends after its filing is a mistaken date, and in
+   no figure.
 5. **Tags in tiers.** Tags of one tier mean the same; a later tier means something close. As first
    filed, the first filing decides, whatever its tag; as last restated, a later tier is used only
    for a period no earlier tier states. A part of the revenue is not taken for the total: a bank's

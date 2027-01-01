@@ -17,7 +17,8 @@
 //! - **What is subtracted from what.** Only amounts of one tier stated in the same round of
 //!   filings: both in the year they were new, or both as comparatives a year later. Between two
 //!   rounds, a company that sold a business restates both; where only one amount changed, the
-//!   round in which they do not match is left out.
+//!   round in which they do not match is left out as last restated. As first filed, the first round
+//!   counts whatever came later.
 //! - **A quarter's place** is the one its last day is nearest to, counted in quarters from the
 //!   year's first day, and at most 25 days away: quarters of 12 and 16 weeks fit, a quarter of
 //!   another calendar does not.
@@ -356,8 +357,9 @@ fn comparable(
             })
             .map(|(_, pair)| *pair)
             .collect();
+        // As first filed is what could be had then: no later round has a say in it.
         let pair = match basis {
-            Basis::First => sound.first(),
+            Basis::First => pairs.first(),
             Basis::Latest => sound.last(),
         }?;
         let same = !differ(pair.0.value, served.value, served.value);

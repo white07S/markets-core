@@ -67,7 +67,7 @@ fn facts(restated: &str) -> String {
         {{"start":"2024-01-01","end":"2024-09-30","val":300,"accn":"0099990001-24-000002","fy":2024,"fp":"Q3","form":"10-Q","filed":"2024-11-05"}},
         {{"start":"2024-07-01","end":"2024-09-30","val":110,"accn":"0099990001-24-000002","fy":2024,"fp":"Q3","form":"10-Q","filed":"2024-11-05"}},
         {{"start":"2024-01-01","end":"2024-12-31","val":425.5,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"}}{restated}
-        ]}}}},"Assets":{{"label":null,"units":{{"USD":[{{"end":"2024-12-31","val":900,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"}}]}}}}}}}}}}"#
+        ]}}}},"Assets":{{"label":null,"units":{{"USD":[{{"end":"2025-03-31","val":901,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"}},{{"end":"2024-12-31","val":900,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"}}]}}}}}}}}}}"#
     )
 }
 
@@ -164,7 +164,7 @@ fn a_universe_and_a_company_are_recorded_once_and_restated_in_place() {
             &mut client,
             "SELECT concat_ws(' ', (SELECT count(*) FROM fundamentals.fact), (SELECT count(*) FROM fundamentals.filing))"
         ),
-        "4 2"
+        "5 2"
     );
 
     // A later filing restates the third quarter: both values stay, each on its basis. Its
@@ -186,7 +186,7 @@ fn a_universe_and_a_company_are_recorded_once_and_restated_in_place() {
     );
     assert_eq!(
         text(&mut client, "SELECT count(*)::text FROM fundamentals.fact"),
-        "5"
+        "6"
     );
 }
 

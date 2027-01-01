@@ -143,6 +143,10 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
         if !matches!(taxonomy, "us-gaap" | "ifrs-full") || !sec::is_periodic(fact.form) {
             continue;
         }
+        // A filing cannot report on a period that has not ended: its dates are mistaken.
+        if fact.end > fact.filed {
+            continue;
+        }
         if Decimal::parse(fact.value).is_err() {
             unread = unread.saturating_add(1);
         }
