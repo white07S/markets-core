@@ -70,7 +70,7 @@ def router(pool: Any) -> APIRouter:
             raise HTTPException(409, str(e)) from None
         except psycopg.errors.UndefinedTable:
             raise HTTPException(
-                503, "no fundamentals here: `market-fundamentals migrate` has not run on this database"
+                503, "no fundamentals here: `markets-fundamentals migrate` has not run on this database"
             ) from None
         except psycopg.errors.InsufficientPrivilege:
             raise HTTPException(

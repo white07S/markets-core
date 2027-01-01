@@ -6,6 +6,9 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- `/api/fundamentals` names the loader rightly (`markets-fundamentals migrate`) where its schema is
+  missing.
+
 ## [0.6.0] - 2027-01-01
 
 - New program `markets-fundamentals` and crate `market-fundamentals`: a universe of listed
