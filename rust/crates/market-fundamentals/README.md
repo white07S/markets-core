@@ -11,6 +11,7 @@ result under `/api/fundamentals`.
 - **Metrics** (`metrics`): the figures served, and the reported tags that state each, in US GAAP
   and IFRS.
 - **The period rules** (`normalize`, `accounts`): which fiscal quarter or year a value belongs to.
+- **Share splits** (`splits`): what makes share counts and per-share figures comparable over time.
 - **Files** (`fetch`): the SEC's files at a set pace, each kept as received.
 - **The store** (`store`): the schema `fundamentals` beside the reference data (`ref`).
 
@@ -69,12 +70,21 @@ figure is not the fact's own. These rules read dates instead:
 6. **Currency** is chosen for each fiscal year: the one a company reports in, not one it adds for
    convenience. Nothing is subtracted across a change of it.
 
+7. **Share splits.** A filing's share counts and per-share figures are all on one share basis: after
+   a split a company restates those of every earlier period it repeats. Two filings are compared by
+   the periods both state; where the count changed and the earnings per share changed inversely, a
+   split (a reverse split, a stock dividend, an exchange of shares) lies between them. A figure on
+   shares carries `share_factor`: multiply a count by it, divide a per-share figure by it, and it is
+   on the basis of the company's newest filing. The module `splits` has the evidence it asks for.
+
 `known_at` is when the last filing behind a figure was accepted. With the basis `first` it gives
 what was known at a moment.
 
 ## What the figures are not
 
-- Not adjusted for splits: per-share figures are as filed.
+- Not adjusted for splits in `value`: that is as filed, and `share_factor` adjusts it. A split since
+  the newest report is in neither, until a report restates for it. A few small companies' filings
+  contradict themselves about a split; theirs may be wrong.
 - Not complete: a company that states no gross profit has none here, and nothing is estimated. The
   four quarters need not add up to the year: companies restate a year without its quarters.
 - Not added up for banks: most state no total revenue, so it is absent, with `net_interest_income`

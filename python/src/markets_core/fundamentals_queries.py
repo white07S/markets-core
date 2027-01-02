@@ -206,7 +206,10 @@ def statements(
 ) -> dict:
     """Every fiscal period held in the years asked for, oldest first. The year before the first is
     read too: growth and the trailing quarters of the first year rest on it."""
-    metrics = [r["metric"] for r in cur.execute("SELECT metric FROM fundamentals.metric ORDER BY ordinal")]
+    metrics = {
+        r["metric"]: r["statement"]
+        for r in cur.execute("SELECT metric, statement FROM fundamentals.metric ORDER BY ordinal")
+    }
     # Balances are kept at quarters only, so a year's are those of its fourth.
     which = (
         "(v.fiscal_quarter = 0 OR v.fiscal_quarter = 4 AND d.period = 'instant')"
@@ -215,7 +218,7 @@ def statements(
     )
     rows = cur.execute(
         f"""SELECT v.fiscal_year, v.fiscal_quarter, v.metric, v.period_start, v.period_end, v.value, v.derivation,
-                   v.known_at, u.unit, f.source_key, f.form, f.document_url
+                   v.known_at, v.share_factor, u.unit, f.source_key, f.form, f.document_url
               FROM fundamentals.period_value v
               JOIN fundamentals.metric d USING (metric)
               JOIN fundamentals.unit u USING (unit_id)
@@ -241,9 +244,11 @@ def statements(
     }
 
 
-def periods(rows: Iterable[dict], metrics: list[str], annual: bool) -> list[dict]:
-    """One company's figures, in order of time, as one entry per fiscal period. `known_at` and
-    `filing` are those of the last filing any of the period's figures rests on."""
+def periods(rows: Iterable[dict], metrics: dict[str, str], annual: bool) -> list[dict]:
+    """One company's figures, in order of time, as one entry per fiscal period; `metrics` names
+    the statement each metric is in. `known_at` and `filing` are those of the last filing any of
+    the period's figures rests on."""
+    on_shares = [metric for metric, statement in metrics.items() if statement in ("per_share", "shares")]
     out = []
     for (year, quarter), group in groupby(
         rows, key=lambda r: (r["fiscal_year"], 0 if annual else r["fiscal_quarter"])
@@ -259,6 +264,8 @@ def periods(rows: Iterable[dict], metrics: list[str], annual: bool) -> list[dict
                 "end": max(r["period_end"] for r in figures),
                 "currency": currencies.pop() if len(currencies) == 1 else None,
                 "metrics": dict.fromkeys(metrics) | {r["metric"]: r["value"] for r in figures},
+                "split_adjusted": dict.fromkeys(on_shares)
+                | {r["metric"]: _split_adjusted(r) for r in figures if r["metric"] in on_shares},
                 "subtracted": [r["metric"] for r in figures if r["derivation"] == "subtracted"],
                 "known_at": last["known_at"],
                 "filing": {"key": last["source_key"], "form": last["form"], "url": last["document_url"]},
@@ -268,6 +275,15 @@ def periods(rows: Iterable[dict], metrics: list[str], annual: bool) -> list[dict
     for p in out:
         p["computed"] = _computed(p, by_period)
     return out
+
+
+def _split_adjusted(r: dict) -> Decimal | None:
+    """A share count or a per-share figure on the share basis of the company's newest filing. One
+    that no split has touched is as filed; another is rounded, to whole shares or four decimals."""
+    value, factor = r["value"], r["share_factor"]
+    if factor is None or factor == 1:
+        return None if factor is None else value
+    return round(value * factor) if r["unit"] == "shares" else round(value / factor, 4)
 
 
 def _computed(p: dict, by_period: dict[tuple[int, int], dict]) -> dict:

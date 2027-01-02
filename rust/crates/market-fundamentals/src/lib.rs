@@ -6,7 +6,7 @@
 //! company facts + submissions ─▶ facts as filed ─▶ normalize ─▶ figures
 //! ```
 //!
-//! The readers ([`screener`], [`sec`]) and the rules ([`metrics`], [`normalize`]) are pure: bytes
+//! The readers ([`screener`], [`sec`]) and the rules ([`metrics`], [`normalize`], [`splits`]) are pure: bytes
 //! or rows in, values out; [`fetch`] and [`store`] reach the network and PostgreSQL. A source for
 //! another market adds a reader and its tags.
 
@@ -16,4 +16,5 @@ pub mod metrics;
 pub mod normalize;
 pub mod screener;
 pub mod sec;
+pub mod splits;
 pub mod store;

@@ -6,6 +6,14 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
+- Share counts and per-share figures can be compared across share splits. `markets-fundamentals`
+  finds every split, reverse split and stock dividend from what later filings restate, and keeps
+  with each such figure the `share_factor` that puts it on the newest filing's share basis;
+  `/api/fundamentals/companies/{symbol}/statements` serves the adjusted figures as
+  `split_adjusted`, beside those as filed. Run `markets-fundamentals migrate` (a new column,
+  `fundamentals.period_value.share_factor`) before the new API, then `load --offline` to fill it.
 - The projector's check whether a series has other trade minutes on a day, for the day's venue and
   currency breakdowns, names that day: it searched every day of `serving_v2.trade_minute` for each
   series of a batch, about 7 s a file with 66 days kept.

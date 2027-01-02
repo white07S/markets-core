@@ -68,9 +68,10 @@ def router(pool: Any) -> APIRouter:
             raise HTTPException(404, str(e)) from None
         except queries.AmbiguousSymbol as e:
             raise HTTPException(409, str(e)) from None
-        except psycopg.errors.UndefinedTable:
+        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
             raise HTTPException(
-                503, "no fundamentals here: `markets-fundamentals migrate` has not run on this database"
+                503,
+                "no fundamentals here: this release's `markets-fundamentals migrate` has not run on this database",
             ) from None
         except psycopg.errors.InsufficientPrivilege:
             raise HTTPException(
@@ -128,7 +129,10 @@ def router(pool: Any) -> APIRouter:
 
         Each period has every metric of /metrics, null when the company states none; `subtracted`
         names those had by subtracting year-to-date amounts; `known_at` and `filing` are of the
-        last filing any of its figures rests on. `computed` has the margins; `free_cash_flow`
+        last filing any of its figures rests on. `split_adjusted` has the share counts and the
+        figures per share on the share basis of the company's newest filing, so that they compare
+        over time: every split, reverse split and stock dividend since is applied, also with
+        `as_of`. One since the newest filing is not in it yet. `computed` has the margins; `free_cash_flow`
         (operating cash flow less capex); `revenue_growth` on the same period a year earlier; and
         `trailing_revenue` and `trailing_net_income`, over the four quarters the period ends (of a
         year, its own), null unless all four are held and follow on. A missing input or a zero

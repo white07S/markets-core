@@ -254,3 +254,39 @@ fn a_symbol_that_changes_company_or_market_or_leaves_ends_its_listing() {
     store::record_universe(&mut client, &first[1..2], date(2025, 3, 21), digests).unwrap();
     assert_eq!(text(&mut client, count), "4 6");
 }
+
+const SPLIT: &str = r#"{"cik":99990001,"entityName":"Zephyr Example Inc.","facts":{"us-gaap":{
+  "EarningsPerShareDiluted":{"label":null,"units":{"USD/shares":[
+    {"start":"2024-07-01","end":"2024-09-30","val":3.00,"accn":"0099990001-24-000002","fy":2024,"fp":"Q3","form":"10-Q","filed":"2024-11-05"},
+    {"start":"2024-07-01","end":"2024-09-30","val":1.00,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"},
+    {"start":"2024-01-01","end":"2024-12-31","val":4.10,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"}]}},
+  "WeightedAverageNumberOfDilutedSharesOutstanding":{"label":null,"units":{"shares":[
+    {"start":"2024-07-01","end":"2024-09-30","val":50,"accn":"0099990001-24-000002","fy":2024,"fp":"Q3","form":"10-Q","filed":"2024-11-05"},
+    {"start":"2024-07-01","end":"2024-09-30","val":150,"accn":"0099990001-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-10"}]}},
+  "NetIncomeLoss":{"label":null,"units":{"USD":[
+    {"start":"2024-07-01","end":"2024-09-30","val":150,"accn":"0099990001-24-000002","fy":2024,"fp":"Q3","form":"10-Q","filed":"2024-11-05"}]}}}}}"#;
+
+#[test]
+fn figures_per_share_carry_the_factor_of_later_splits() {
+    let Some(scratch) = Scratch::create("fundamentals_split_test") else {
+        return;
+    };
+    let mut client = scratch.client();
+    store::migrate(&mut client).unwrap();
+    let digests = ("1".repeat(64), "2".repeat(64));
+    store::record_universe(
+        &mut client,
+        &members(),
+        date(2025, 3, 3),
+        (&digests.0, &digests.1),
+    )
+    .unwrap();
+    load(&mut client, SPLIT);
+    let figures = "SELECT string_agg(concat_ws(' ', metric, basis, value, coalesce(share_factor::text, '-')), ', ' ORDER BY metric, basis)
+                     FROM fundamentals.period_value WHERE fiscal_quarter = 3";
+    assert_eq!(
+        text(&mut client, figures),
+        "eps_diluted first 3.00 3, eps_diluted latest 1.00 1, net_income first 150 -, net_income latest 150 -, \
+         shares_diluted first 50 3, shares_diluted latest 150 1"
+    );
+}

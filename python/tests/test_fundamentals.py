@@ -22,7 +22,7 @@ from markets_core.api import create_app
 from markets_core.settings import ROOT, load
 
 URL = os.environ.get("MARKETS_TEST_DATABASE_URL")
-MIGRATION = ROOT / "rust/crates/market-fundamentals/migrations/001_fundamentals.sql"
+MIGRATIONS = sorted((ROOT / "rust/crates/market-fundamentals/migrations").glob("*.sql"))
 BASE = load(ROOT / "examples" / "minimal.toml", {})
 API = "/api/fundamentals"
 
@@ -50,7 +50,11 @@ def failing(error: Exception) -> MagicMock:
 
 @pytest.mark.parametrize(
     "error, says",
-    [(psycopg.errors.UndefinedTable, "migrate"), (psycopg.errors.InsufficientPrivilege, "login")],
+    [
+        (psycopg.errors.UndefinedTable, "migrate"),
+        (psycopg.errors.UndefinedColumn, "migrate"),
+        (psycopg.errors.InsufficientPrivilege, "login"),
+    ],
 )
 def test_without_the_schema_or_the_right_to_read_it_only_these_endpoints_are_unavailable(error, says):
     c = client(failing(error()))
@@ -118,6 +122,7 @@ def figure(year: int, quarter: int, start: str, end: str, revenue: str | int, un
         "value": Decimal(revenue),
         "derivation": "reported",
         "known_at": datetime(2026, 1, 5, tzinfo=UTC),
+        "share_factor": None,
         "unit": unit,
         "source_key": "F-1",
         "form": "10-Q",
@@ -136,7 +141,31 @@ QUARTERS = [
 
 def computed(rows: list[dict]) -> dict:
     """What is computed for the last of the periods."""
-    return fundamentals_queries.periods(rows, ["revenue", "net_income"], annual=False)[-1]["computed"]
+    metrics = {"revenue": "income", "net_income": "income"}
+    return fundamentals_queries.periods(rows, metrics, annual=False)[-1]["computed"]
+
+
+@pytest.mark.parametrize(
+    "metric, unit, value, factor, adjusted",
+    [
+        ("eps_diluted", "USD/shares", "39.75", "28", "1.4196"),
+        ("eps_diluted", "USD/shares", "-0.31", "0.05", "-6.2000"),
+        ("eps_diluted", "USD/shares", "2.980", "1", "2.980"),
+        ("shares_diluted", "shares", "931662000", "28", "26086536000"),
+        ("shares_diluted", "shares", "1000010", "0.3333333333", "333337"),
+        ("shares_diluted", "shares", "1000010", None, None),
+    ],
+)
+def test_figures_on_shares_are_put_on_the_newest_share_basis(metric, unit, value, factor, adjusted):
+    row = figure(2024, 1, "2024-01-01", "2024-03-31", value, unit) | {
+        "metric": metric,
+        "share_factor": factor and Decimal(factor),
+    }
+    metrics = {"revenue": "income", "eps_diluted": "per_share", "shares_diluted": "shares"}
+    (period,) = fundamentals_queries.periods([row], metrics, annual=False)
+    other = "shares_diluted" if metric == "eps_diluted" else "eps_diluted"
+    assert period["metrics"][metric] == Decimal(value)
+    assert period["split_adjusted"] == {metric: adjusted and Decimal(adjusted), other: None}
 
 
 def test_growth_and_trailing_quarters_need_periods_that_follow_on():
@@ -157,7 +186,7 @@ def test_amounts_in_different_currencies_are_never_put_together():
 
 def test_a_zero_denominator_gives_no_ratio():
     zero = [figure(2023, 1, "2023-01-01", "2023-03-31", 0), QUARTERS[4]]
-    (first, last) = fundamentals_queries.periods(zero, ["revenue"], annual=False)
+    (first, last) = fundamentals_queries.periods(zero, {"revenue": "income"}, annual=False)
     assert last["computed"]["revenue_growth"] is None
     assert first["computed"]["net_margin"] is None and first["metrics"] == {"revenue": 0}
 
@@ -265,7 +294,8 @@ def insert_figures(conn) -> None:
                               CASE WHEN %(metric)s <> 'assets' THEN %(start)s::date END, %(end)s, unit_id, %(value)s,
                               CASE WHEN %(prior)s::bigint IS NULL THEN 'reported' ELSE 'subtracted' END, 1,
                               %(filing)s, %(prior)s,
-                              (SELECT accepted_at FROM fundamentals.filing WHERE filing_id = %(filing)s)
+                              (SELECT accepted_at FROM fundamentals.filing WHERE filing_id = %(filing)s),
+                              CASE WHEN %(metric)s = 'eps_diluted' THEN 4 END
                          FROM fundamentals.unit WHERE unit = %(unit)s""",
                     {
                         "company": company,
@@ -330,7 +360,8 @@ def conn():
         drop = "DROP SCHEMA IF EXISTS fundamentals, ref CASCADE"
         c.execute(drop)
         c.execute((migrate.SQL / "reference_data.sql").read_text(encoding="utf-8"))
-        c.execute(MIGRATION.read_text(encoding="utf-8"))
+        for migration in MIGRATIONS:
+            c.execute(migration.read_text(encoding="utf-8"))
         with c.transaction():
             c.execute(REFERENCE)
             c.execute(UNIVERSE)
@@ -530,6 +561,7 @@ def test_statements_are_every_quarter_held_with_what_follows_from_them(get):
             "capex": 5,
             "assets": 1000,
         },
+        "split_adjusted": {"eps_diluted": Decimal("0.025")},
         "subtracted": [],
         "known_at": "2023-05-02T20:00:00+00:00",
         "filing": {"key": "T-23Q1", "form": "10-Q", "url": "https://filings.example.com/T-23Q1"},

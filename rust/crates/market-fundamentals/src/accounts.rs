@@ -8,6 +8,7 @@ use market_core::Decimal;
 use crate::metrics::{METRICS, Measure, Metric};
 use crate::normalize::{self, Basis, Figure, Observation, Year};
 use crate::sec::{self, CompanyFacts, Filing, Submissions};
+use crate::splits::{self, Stated, Statements};
 
 /// A fact, its filing by rank.
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +42,9 @@ pub struct Served {
     pub figure: Figure,
     /// The unit it is in: a currency, a currency per share, or shares.
     pub unit: String,
+    /// For shares, what the count is multiplied by to be on the share basis of the newest filing;
+    /// a figure per share is divided by it.
+    pub share_factor: Option<f64>,
 }
 
 /// A company's accounts.
@@ -180,6 +184,7 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
         let stated = normalize::stated_years(&reports);
         let years = normalize::years(&stated, year_end(submissions), first, last);
         let by_year = currencies(&amounts, &years);
+        let factors = share_factors(&by_concept);
         for metric in METRICS {
             let units: BTreeSet<String> = match metric.measure {
                 Measure::Currency => by_year.values().map(|c| (*c).to_owned()).collect(),
@@ -210,6 +215,12 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
                                 basis,
                                 figure,
                                 unit: unit.clone(),
+                                share_factor: match metric.measure {
+                                    Measure::Currency => None,
+                                    Measure::PerShare | Measure::Shares => {
+                                        factors.get(&figure.filing).copied()
+                                    }
+                                },
                             }),
                     );
                 }
@@ -262,6 +273,41 @@ fn currencies<'a>(amounts: &[(&'a str, Date)], years: &[Year]) -> BTreeMap<i16, 
             Some((year, usual.unwrap_or(top)))
         })
         .collect()
+}
+
+/// What makes the share counts of each periodic report comparable to the newest one's.
+fn share_factors(by_concept: &BTreeMap<(&str, &str, &str), Vec<Row<'_>>>) -> BTreeMap<usize, f64> {
+    let rows = |wanted: (&'static str, &'static str)| {
+        by_concept
+            .iter()
+            .filter(move |((taxonomy, tag, _), _)| (*taxonomy, *tag) == wanted)
+            .flat_map(|(_, rows)| rows)
+            .filter_map(|row| Some((row, row.value.parse::<f64>().ok()?)))
+    };
+    let mut statements = Statements::new();
+    for (taxonomy, tag, average) in splits::COUNTS {
+        for (row, value) in rows((taxonomy, tag)).filter(|&(_, value)| value > 0.0) {
+            if let Some(start) = row.start {
+                let period = statements.entry((average, start, row.end)).or_default();
+                period.entry(row.filing).or_default().shares = Some(value);
+            }
+        }
+    }
+    for (taxonomy, tag, average) in splits::EARNINGS {
+        for (row, value) in rows((taxonomy, tag)) {
+            if let Some(start) = row.start {
+                let period = statements.entry((average, start, row.end)).or_default();
+                let stated: &mut Stated = period.entry(row.filing).or_default();
+                stated.earnings = stated.earnings.or(Some(value));
+            }
+        }
+    }
+    let ratios: Vec<(usize, f64)> = splits::RATIOS
+        .into_iter()
+        .flat_map(rows)
+        .map(|(row, value)| (row.filing, value))
+        .collect();
+    splits::factors(&statements, &ratios)
 }
 
 /// What a company states of a metric in a unit.

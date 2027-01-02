@@ -16,6 +16,8 @@ use crate::normalize::Basis;
 pub const SEC: &str = "sec-edgar";
 
 const SCHEMA: &str = include_str!("../migrations/001_fundamentals.sql");
+/// Changes of the schema since, each without effect where it is made already.
+const CHANGES: &str = include_str!("../migrations/002_share_factor.sql");
 const UNIVERSE: &str = include_str!("universe.sql");
 
 const SOURCES: &str = "INSERT INTO ref.source (source, kind, name, url) VALUES
@@ -48,6 +50,7 @@ pub fn migrate(client: &mut Client) -> Result<(), Error> {
         tx.batch_execute(SOURCES)?;
         tx.batch_execute(SCHEMA)?;
     }
+    tx.batch_execute(CHANGES)?;
     for (ordinal, m) in (1_i16..).zip(METRICS) {
         let period = if m.instant { "instant" } else { "duration" };
         tx.execute(
@@ -462,7 +465,7 @@ pub fn store(
         "CREATE TEMP TABLE IF NOT EXISTS staged_filing (rank integer, key text) ON COMMIT DELETE ROWS;
          CREATE TEMP TABLE IF NOT EXISTS staged_fact (concept_id integer, unit_id integer, period_start date, period_end date, rank integer, value numeric) ON COMMIT DELETE ROWS;
          CREATE TEMP TABLE IF NOT EXISTS staged_figure (basis text, fiscal_year smallint, fiscal_quarter smallint, metric text, period_start date, period_end date,
-             unit_id integer, value numeric, concept_id integer, rank integer, prior_rank integer) ON COMMIT DELETE ROWS",
+             unit_id integer, value numeric, concept_id integer, rank integer, prior_rank integer, share_factor numeric) ON COMMIT DELETE ROWS",
     )?;
     let mut text = String::new();
     for (rank, filing) in filings.iter().enumerate() {
@@ -500,9 +503,12 @@ pub fn store(
             let prior = f
                 .subtracted
                 .map_or_else(|| "\\N".to_owned(), |rank| rank.to_string());
+            let factor = served
+                .share_factor
+                .map_or_else(|| "\\N".to_owned(), |factor| factor.to_string());
             let _ = writeln!(
                 text,
-                "{basis}\t{}\t{}\t{}\t{}\t{}\t{unit}\t{}\t{concept}\t{}\t{prior}",
+                "{basis}\t{}\t{}\t{}\t{}\t{}\t{unit}\t{}\t{concept}\t{}\t{prior}\t{factor}",
                 f.year,
                 f.quarter,
                 m.name,
@@ -531,9 +537,9 @@ pub fn store(
         "WITH filed AS (SELECT k.rank, f.filing_id, coalesce(f.accepted_at, (f.filed_on + 1)::timestamp AT TIME ZONE 'UTC') AS known_at
                           FROM staged_filing k JOIN fundamentals.filing f ON f.source = $2 AND f.source_key = k.key AND f.entity_id = $1)
          INSERT INTO fundamentals.period_value (entity_id, basis, fiscal_year, fiscal_quarter, metric, period_start, period_end, unit_id, value,
-                                                derivation, concept_id, filing_id, prior_filing_id, known_at)
+                                                derivation, concept_id, filing_id, prior_filing_id, known_at, share_factor)
          SELECT $1, s.basis, s.fiscal_year, s.fiscal_quarter, s.metric, s.period_start, s.period_end, s.unit_id, s.value,
-                CASE WHEN p.filing_id IS NULL THEN 'reported' ELSE 'subtracted' END, s.concept_id, f.filing_id, p.filing_id, greatest(f.known_at, p.known_at)
+                CASE WHEN p.filing_id IS NULL THEN 'reported' ELSE 'subtracted' END, s.concept_id, f.filing_id, p.filing_id, greatest(f.known_at, p.known_at), s.share_factor
            FROM staged_figure s JOIN filed f USING (rank) LEFT JOIN filed p ON p.rank = s.prior_rank",
         &[&company.entity, &SEC],
     )?;
