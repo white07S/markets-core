@@ -128,8 +128,10 @@ def router(pool: Any) -> APIRouter:
         A company that reports once a year has only balances in its (fourth) quarters.
 
         Each period has every metric of /metrics, null when the company states none; `subtracted`
-        names those had by subtracting year-to-date amounts; `known_at` and `filing` are of the
-        last filing any of its figures rests on. `split_adjusted` has the share counts and the
+        names those had by subtracting year-to-date amounts, `released` the fourth quarters'
+        earnings per share read from the earnings release, and `estimated` those worked out from
+        the year and its other quarters, which nobody stated and which may be a few cents off.
+        `known_at` and `filing` are of the last filing any of its figures rests on. `split_adjusted` has the share counts and the
         figures per share on the share basis of the company's newest filing, so that they compare
         over time: every split, reverse split and stock dividend since is applied, also with
         `as_of`. One since the newest filing is not in it yet. `computed` has the margins; `free_cash_flow`

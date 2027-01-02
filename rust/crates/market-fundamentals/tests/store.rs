@@ -289,4 +289,11 @@ fn figures_per_share_carry_the_factor_of_later_splits() {
         "eps_diluted first 3.00 3, eps_diluted latest 1.00 1, net_income first 150 -, net_income latest 150 -, \
          shares_diluted first 50 3, shares_diluted latest 150 1"
     );
+    // How a figure was had is one of four ways.
+    let mut derive = |how: &str| {
+        let sql = format!("UPDATE fundamentals.period_value SET derivation = '{how}' WHERE metric = 'eps_diluted'");
+        client.execute(&sql, &[]).is_ok()
+    };
+    assert!(derive("released") && derive("estimated"));
+    assert!(!derive("guessed"));
 }

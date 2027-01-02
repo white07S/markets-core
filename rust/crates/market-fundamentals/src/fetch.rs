@@ -41,6 +41,7 @@ impl std::error::Error for FetchError {}
 pub struct Files {
     agent: ureq::Agent,
     base: String,
+    archive: String,
     dir: PathBuf,
     /// Read the kept copies only, never the network.
     offline: bool,
@@ -52,10 +53,17 @@ pub struct Files {
 const MAX_BYTES: u64 = 512 << 20;
 
 impl Files {
-    /// Files under `base`, kept in `dir`, at most `per_second` requests a second by all threads
-    /// together.
+    /// Files under `base`, and those below `Archives/` under `archive`, kept in `dir`, at most
+    /// `per_second` requests a second by all threads together.
     #[must_use]
-    pub fn new(base: &str, dir: &Path, user_agent: &str, per_second: u32, offline: bool) -> Self {
+    pub fn new(
+        base: &str,
+        archive: &str,
+        dir: &Path,
+        user_agent: &str,
+        per_second: u32,
+        offline: bool,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .user_agent(user_agent)
             .timeout_connect(Some(Duration::from_secs(10)))
@@ -65,6 +73,7 @@ impl Files {
         Self {
             agent: config.into(),
             base: base.trim_end_matches('/').to_owned(),
+            archive: archive.trim_end_matches('/').to_owned(),
             dir: dir.to_owned(),
             offline,
             interval: Duration::from_secs(1)
@@ -93,33 +102,64 @@ impl Files {
         thread::sleep(wait);
     }
 
-    /// The file at `path` below the base, decompressed; `None` when there is none (404).
+    /// Where the file at `path` is kept, and where it is noted that the server has no such file:
+    /// without the note, offline, "no file" and "never asked" would look the same.
+    fn places(&self, path: &str) -> (PathBuf, PathBuf) {
+        let path = path.trim_start_matches('/');
+        (
+            self.dir.join(format!("{path}.gz")),
+            self.dir.join(format!("{path}.404")),
+        )
+    }
+
+    fn kept(&self, path: &str) -> Result<Option<Vec<u8>>, FetchError> {
+        let (kept, none) = self.places(path);
+        match fs::read(&kept) {
+            Ok(bytes) => unpack(&bytes).map(Some).map_err(FetchError::Kept),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(FetchError::Kept(error)),
+            Err(_) if none.exists() => Ok(None),
+            Err(_) => Err(FetchError::NotKept(path.to_owned())),
+        }
+    }
+
+    /// As [`Files::get`], for a file that never changes: the kept copy, where there is one.
+    ///
+    /// # Errors
+    /// As [`Files::get`].
+    pub fn once(&self, path: &str) -> Result<Option<Vec<u8>>, FetchError> {
+        match self.kept(path) {
+            Err(FetchError::NotKept(_)) => self.get(path),
+            kept => kept,
+        }
+    }
+
+    /// The file at `path`, decompressed; `None` when there is none (404).
     ///
     /// # Errors
     /// As [`FetchError`] says; a server error or a broken connection is tried three times.
     pub fn get(&self, path: &str) -> Result<Option<Vec<u8>>, FetchError> {
-        let kept = self.dir.join(format!("{}.gz", path.trim_start_matches('/')));
-        // That the server has no such file is kept too, as an empty file: without it, offline, "no
-        // file" and "never asked" would look the same.
-        let none = self.dir.join(format!("{}.404", path.trim_start_matches('/')));
         if self.offline {
-            return match fs::read(&kept) {
-                Ok(bytes) => unpack(&bytes).map(Some).map_err(FetchError::Kept),
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(FetchError::Kept(error)),
-                Err(_) if none.exists() => Ok(None),
-                Err(_) => Err(FetchError::NotKept(path.to_owned())),
-            };
+            return self.kept(path);
         }
+        let (kept, none) = self.places(path);
+        let path = path.trim_start_matches('/');
+        let base = if path.starts_with("Archives/") {
+            &self.archive
+        } else {
+            &self.base
+        };
         let mut last = String::new();
         for pause in [0_u64, 3, 15] {
             thread::sleep(Duration::from_secs(pause));
             self.turn();
-            let url = format!("{}/{}", self.base, path.trim_start_matches('/'));
+            let url = format!("{base}/{path}");
             let answer = self
                 .agent
                 .get(&url)
                 .header("Accept", "*/*")
                 .header("Accept-Encoding", "gzip")
+                // Without a language, www.sec.gov refuses (403).
+                .header("Accept-Language", "en-US")
                 .call();
             let mut response = match answer {
                 Ok(response) => response,

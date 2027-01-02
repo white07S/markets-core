@@ -12,6 +12,8 @@ result under `/api/fundamentals`.
   and IFRS.
 - **The period rules** (`normalize`, `accounts`): which fiscal quarter or year a value belongs to.
 - **Share splits** (`splits`): what makes share counts and per-share figures comparable over time.
+- **Earnings releases** (`documents`, `releases`): the rows of a release's tables, and the fourth
+  quarter's earnings per share in them.
 - **Files** (`fetch`): the SEC's files at a set pace, each kept as received.
 - **The store** (`store`): the schema `fundamentals` beside the reference data (`ref`).
 
@@ -30,7 +32,8 @@ also takes those last looked at a day ago or longer. `--offline` takes every com
 kept files only: after a change of the metrics or the rules, it rebuilds every figure without a
 request. A company whose files were never fetched fails there and stays as it was. `load` exits 1
 when a company failed. The SEC allows ten requests a second and asks clients to declare a user
-agent; the default is six a second. The connection to the database is not encrypted: use a local
+agent; the default is six a second. The first load also fetches the earnings releases it needs, two
+or three files each, from www.sec.gov; they never change, so they are fetched once. The connection to the database is not encrypted: use a local
 one.
 
 Recording the universe again keeps what still holds. A symbol the SEC gives to another registrant
@@ -77,6 +80,16 @@ figure is not the fact's own. These rules read dates instead:
    shares carries `share_factor`: multiply a count by it, divide a per-share figure by it, and it is
    on the basis of the company's newest filing. The module `splits` has the evidence it asks for.
 
+8. **Fourth quarters' earnings per share.** No report has to state them, and the year less three
+   quarters is not the fourth: each is on its own average of shares. `load` reads them from the
+   earnings release (the 8-K with item 2.02 and its exhibits 99). A release is laid out freely, so it
+   is read by what is known: the row with the year's figure, or with the three quarters', to the
+   cent, and beside it a number that the year's arithmetic leaves room for. Such a figure is
+   `released`, dated from the release. Where none can be read, and the year less its quarters agrees
+   with the quarter's income over its shares, that is kept as `estimated`. A filed figure that
+   neither sum comes near while the two agree (one filed in cents, or for another quarter) is
+   replaced from the release, and only from it. The module `releases` has the rules.
+
 `known_at` is when the last filing behind a figure was accepted. With the basis `first` it gives
 what was known at a moment.
 
@@ -85,6 +98,8 @@ what was known at a moment.
 - Not adjusted for splits in `value`: that is as filed, and `share_factor` adjusts it. A split since
   the newest report is in neither, until a report restates for it. A few small companies' filings
   contradict themselves about a split; theirs may be wrong.
+- Not all stated: a fourth quarter's earnings per share marked `estimated` are worked out, and may be
+  a few cents off.
 - Not complete: a company that states no gross profit has none here, and nothing is estimated. The
   four quarters need not add up to the year: companies restate a year without its quarters.
 - Not added up for banks: most state no total revenue, so it is absent, with `net_interest_income`

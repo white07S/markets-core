@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 
 use market_fundamentals::fetch::{FetchError, Files};
 use market_fundamentals::store::{self, Catalog, Company, Member, Reading, Which};
-use market_fundamentals::{accounts, screener, sec};
+use market_fundamentals::{accounts, documents, releases, screener, sec};
 use postgres::{Client, NoTls};
 use sha2::{Digest, Sha256};
 
@@ -202,6 +202,7 @@ fn add(counter: &AtomicUsize, n: usize) -> usize {
 fn load(options: &Options) -> Outcome<()> {
     let files = Files::new(
         "https://data.sec.gov",
+        "https://www.sec.gov",
         &PathBuf::from(options.required("files")?),
         options.get("user-agent").unwrap_or("fundamentals-loader/0.1"),
         options.number("per-second")?.unwrap_or(6),
@@ -356,8 +357,16 @@ fn one(
                 .map(move |(tag, c)| ((taxonomy.as_str(), tag.as_str()), c.label.as_deref()))
         })
         .collect();
+    let mut accounts = accounts::read(&facts, &submissions, filings);
+    let mut documents = BTreeMap::new();
+    for rank in releases::wanted(&accounts) {
+        if let Some(filing) = accounts.filings.get(rank) {
+            documents.insert(rank, release(files, company, filing)?);
+        }
+    }
+    releases::fill(&mut accounts, &documents);
     let reading = Reading {
-        accounts: accounts::read(&facts, &submissions, filings),
+        accounts,
         labels,
         year_end: submissions.fiscal_year_end.as_deref(),
         digest: digest(bytes.as_deref().unwrap_or_default()),
@@ -368,4 +377,43 @@ fn one(
     add(&tally.facts, count);
     add(&tally.unread, reading.accounts.unread);
     Ok(count)
+}
+
+/// The rows of a release's documents: its press releases and their like (exhibits 99), or its main
+/// document where it has none. One that cannot be had now is left out, and had another night.
+fn release(files: &Files, company: &Company, filing: &sec::Filing) -> Outcome<Vec<Vec<documents::Row>>> {
+    const MOST: usize = 4;
+    let folder = format!(
+        "Archives/edgar/data/{}/{}",
+        company.cik.trim_start_matches('0'),
+        filing.accession.replace('-', "")
+    );
+    let fetch = |name: &str| match files.once(&format!("{folder}/{name}")) {
+        Ok(bytes) => Ok(bytes.unwrap_or_default()),
+        Err(FetchError::Failed(why)) => {
+            eprintln!("CIK {}: a release: {why}", company.cik);
+            Ok(Vec::new())
+        }
+        Err(FetchError::NotKept(_)) => Ok(Vec::new()),
+        Err(error @ (FetchError::Refused(_) | FetchError::Kept(_))) => Err(error),
+    };
+    let index = fetch(&format!("{}-index.htm", filing.accession))?;
+    let listed = documents::listed(&String::from_utf8_lossy(&index));
+    let of = |kind: &str| -> Vec<&str> {
+        listed
+            .iter()
+            .filter(|(k, name)| {
+                let name = name.to_lowercase();
+                k.starts_with(kind) && [".htm", ".html", ".txt"].iter().any(|end| name.ends_with(end))
+            })
+            .map(|(_, name)| name.as_str())
+            .take(MOST)
+            .collect()
+    };
+    let exhibits = of("EX-99");
+    let names = if exhibits.is_empty() { of("8-K") } else { exhibits };
+    names
+        .into_iter()
+        .map(|name| Ok(documents::rows(&fetch(name)?)))
+        .collect()
 }

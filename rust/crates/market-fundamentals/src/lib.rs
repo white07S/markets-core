@@ -11,9 +11,11 @@
 //! another market adds a reader and its tags.
 
 pub mod accounts;
+pub mod documents;
 pub mod fetch;
 pub mod metrics;
 pub mod normalize;
+pub mod releases;
 pub mod screener;
 pub mod sec;
 pub mod splits;

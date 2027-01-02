@@ -145,6 +145,17 @@ def computed(rows: list[dict]) -> dict:
     return fundamentals_queries.periods(rows, metrics, annual=False)[-1]["computed"]
 
 
+def test_a_figure_no_report_states_says_how_it_was_had():
+    rows = [
+        figure(2024, 4, "2024-10-01", "2024-12-31", "1") | {"metric": metric, "derivation": how}
+        for metric, how in [("revenue", "subtracted"), ("eps_basic", "estimated"), ("eps_diluted", "released")]
+    ]
+    metrics = {"revenue": "income", "eps_basic": "per_share", "eps_diluted": "per_share"}
+    (period,) = fundamentals_queries.periods(rows, metrics, annual=False)
+    assert period["subtracted"] == ["revenue"]
+    assert (period["released"], period["estimated"]) == (["eps_diluted"], ["eps_basic"])
+
+
 @pytest.mark.parametrize(
     "metric, unit, value, factor, adjusted",
     [
@@ -563,6 +574,8 @@ def test_statements_are_every_quarter_held_with_what_follows_from_them(get):
         },
         "split_adjusted": {"eps_diluted": Decimal("0.025")},
         "subtracted": [],
+        "released": [],
+        "estimated": [],
         "known_at": "2023-05-02T20:00:00+00:00",
         "filing": {"key": "T-23Q1", "form": "10-Q", "url": "https://filings.example.com/T-23Q1"},
         "computed": {

@@ -11,11 +11,11 @@ fn offline_tells_no_such_file_from_never_asked() {
     fs::create_dir_all(dir.join("facts")).unwrap();
     fs::write(dir.join("facts/a.json.gz"), b"{}").unwrap();
     fs::write(dir.join("facts/b.json.404"), b"").unwrap();
-    let files = Files::new("http://127.0.0.1:1", &dir, "test", 1, true);
+    let files = Files::new("http://127.0.0.1:1", "http://127.0.0.1:2", &dir, "test", 1, true);
     let (a, b, c) = (
         files.get("facts/a.json"),
-        files.get("facts/b.json"),
-        files.get("facts/c.json"),
+        files.once("facts/b.json"),
+        files.once("facts/c.json"),
     );
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(a.unwrap(), Some(b"{}".to_vec()));

@@ -31,6 +31,19 @@ pub struct Row<'a> {
     pub value: &'a str,
 }
 
+/// How a figure was had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Derivation {
+    /// A report states it for its period.
+    Reported,
+    /// The difference of two amounts of the year to date.
+    Subtracted,
+    /// Read from an earnings release: [`crate::releases`].
+    Released,
+    /// Worked out from the year and its other quarters, and stated nowhere: [`crate::releases`].
+    Estimated,
+}
+
 /// A figure of a metric, on a basis.
 #[derive(Debug, Clone)]
 pub struct Served {
@@ -45,6 +58,8 @@ pub struct Served {
     /// For shares, what the count is multiplied by to be on the share basis of the newest filing;
     /// a figure per share is divided by it.
     pub share_factor: Option<f64>,
+    /// How it was had.
+    pub derivation: Derivation,
 }
 
 /// A company's accounts.
@@ -63,14 +78,9 @@ pub struct Accounts<'a> {
 }
 
 /// Whether a filing is kept without a fact citing it: the periodic reports, and the 8-K that
-/// announces results (item 2.02).
+/// announces results.
 fn is_kept(filing: &Filing) -> bool {
-    sec::is_periodic(&filing.form)
-        || (filing.form.starts_with("8-K")
-            && filing
-                .items
-                .as_deref()
-                .is_some_and(|items| items.split(',').any(|item| item.trim() == "2.02")))
+    sec::is_periodic(&filing.form) || (filing.form.starts_with("8-K") && filing.announces_results())
 }
 
 fn is_currency(unit: &str) -> bool {
@@ -215,6 +225,10 @@ pub fn read<'a>(facts: &'a CompanyFacts<'a>, submissions: &Submissions, listed: 
                                 basis,
                                 figure,
                                 unit: unit.clone(),
+                                derivation: match figure.subtracted {
+                                    None => Derivation::Reported,
+                                    Some(_) => Derivation::Subtracted,
+                                },
                                 share_factor: match metric.measure {
                                     Measure::Currency => None,
                                     Measure::PerShare | Measure::Shares => {

@@ -132,6 +132,16 @@ pub struct Filing {
     pub document: Option<String>,
 }
 
+impl Filing {
+    /// Whether it announces results: item 2.02 of an 8-K.
+    #[must_use]
+    pub fn announces_results(&self) -> bool {
+        self.items
+            .as_deref()
+            .is_some_and(|items| items.split(',').any(|item| item.trim() == "2.02"))
+    }
+}
+
 impl Columns {
     /// The filings. Columns of unequal length end at the shortest.
     pub fn filings(&self) -> impl Iterator<Item = Filing> + '_ {

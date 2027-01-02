@@ -244,6 +244,10 @@ def statements(
     }
 
 
+# How a figure was had that no report states for its period, as a period's entry lists them.
+DERIVED = ("subtracted", "released", "estimated")
+
+
 def periods(rows: Iterable[dict], metrics: dict[str, str], annual: bool) -> list[dict]:
     """One company's figures, in order of time, as one entry per fiscal period; `metrics` names
     the statement each metric is in. `known_at` and `filing` are those of the last filing any of
@@ -266,7 +270,7 @@ def periods(rows: Iterable[dict], metrics: dict[str, str], annual: bool) -> list
                 "metrics": dict.fromkeys(metrics) | {r["metric"]: r["value"] for r in figures},
                 "split_adjusted": dict.fromkeys(on_shares)
                 | {r["metric"]: _split_adjusted(r) for r in figures if r["metric"] in on_shares},
-                "subtracted": [r["metric"] for r in figures if r["derivation"] == "subtracted"],
+                **{how: [r["metric"] for r in figures if r["derivation"] == how] for how in DERIVED},
                 "known_at": last["known_at"],
                 "filing": {"key": last["source_key"], "form": last["form"], "url": last["document_url"]},
             }

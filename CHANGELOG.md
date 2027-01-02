@@ -6,6 +6,14 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- Fourth quarters have earnings per share. `markets-fundamentals load` reads them from the earnings
+  release where no report states them, and estimates them from the year where no release can be
+  read and the arithmetic agrees; `fundamentals.period_value.derivation` says which (`released`,
+  `estimated`), and the statements endpoint lists them under those names beside `subtracted`. A
+  filed figure that cannot be right (in the wrong unit, or another quarter's) gives way to the
+  release's. Run `markets-fundamentals migrate` first. The next `load` fetches the releases, once,
+  from www.sec.gov: allow two hours for a whole market.
+
 ## [0.7.0] - 2027-01-02
 
 - Share counts and per-share figures can be compared across share splits. `markets-fundamentals`
