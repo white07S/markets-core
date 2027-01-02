@@ -1344,24 +1344,26 @@ fn compressed_days_are_left_alone_and_take_a_late_row() -> Result {
     replay_matches(&mut admin, &mut writer, 4)
 }
 
-/// Locks the trade report chunk that holds `at` (seconds after T0) against every reader, until
-/// `tx` ends.
-fn lock_trade_chunk(tx: &mut postgres::Transaction<'_>, at: i64) -> Result {
-    let chunk: String = tx
-        .query_one(
-            "SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks
-              WHERE hypertable_schema = 'market' AND hypertable_name = 'trade_reports'
-                AND to_timestamp($1::double precision) >= range_start
-                AND to_timestamp($1::double precision) < range_end",
-            &[&((T0 / SECOND + at) as f64)],
-        )?
-        .try_get(0)?;
-    tx.batch_execute(&format!("LOCK TABLE {chunk} IN ACCESS EXCLUSIVE MODE"))?;
+/// Locks the chunks of the trade reports and the trade minutes that hold `at` (seconds after T0)
+/// against every reader, until `tx` ends.
+fn lock_trade_chunks(tx: &mut postgres::Transaction<'_>, at: i64) -> Result {
+    let chunks = tx.query(
+        "SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks
+          WHERE hypertable_name IN ('trade_reports', 'trade_minute')
+            AND to_timestamp($1::double precision) >= range_start
+            AND to_timestamp($1::double precision) < range_end",
+        &[&((T0 / SECOND + at) as f64)],
+    )?;
+    assert_eq!(chunks.len(), 2, "a chunk of each table holds the day");
+    for chunk in &chunks {
+        let name: String = chunk.try_get(0)?;
+        tx.batch_execute(&format!("LOCK TABLE {name} IN ACCESS EXCLUSIVE MODE"))?;
+    }
     Ok(())
 }
 
-/// A batch reads the trade reports of the days its own reports, their chains and its series'
-/// latest trades are on, and of no other day kept: with the other days' chunks locked, it is
+/// A batch reads the trade reports and trade minutes of the days its own reports, their chains and
+/// its series' latest trades are on, and of no other day kept: with the other days' chunks locked, it is
 /// applied without waiting. Otherwise each batch would read every day kept, and take longer each
 /// day until it ran into the statement timeout.
 #[test]
@@ -1399,7 +1401,7 @@ fn a_batch_reads_only_the_days_of_its_reports() -> Result {
     for (batch, locked) in [(3, &[0, DAY][..]), (4, &[DAY])] {
         let mut tx = admin.transaction()?;
         for &day in locked {
-            lock_trade_chunk(&mut tx, day + 5)?;
+            lock_trade_chunks(&mut tx, day + 5)?;
         }
         assert_eq!(
             projector::project_next(&mut writer)?,

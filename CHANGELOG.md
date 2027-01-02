@@ -6,6 +6,10 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- The projector's check whether a series has other trade minutes on a day, for the day's venue and
+  currency breakdowns, names that day: it searched every day of `serving_v2.trade_minute` for each
+  series of a batch, about 7 s a file with 66 days kept.
+
 ## [0.6.2] - 2027-01-02
 
 - The projector's work for a batch no longer grows with the days kept. It read the trade reports

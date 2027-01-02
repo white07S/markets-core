@@ -212,41 +212,57 @@ fn stored_error(what: &str) -> ProjectError {
     ProjectError::Stored(what.to_owned())
 }
 
-/// For each probe, whether the series has another bar of that day in the group.
+/// For each probe, whether the series has another bar of that day in the group. One statement per
+/// UTC day, with the day and its series as values, so that TimescaleDB plans only that day's
+/// chunk: a day joined from the probes would open every day kept for each of them.
 fn probe(
     tx: &mut Transaction<'_>,
     probes: &[((UtcNanos, SeriesId), &Group, bool)],
 ) -> Result<Vec<bool>, ProjectError> {
-    if probes.is_empty() {
-        return Ok(Vec::new());
+    #[derive(Default)]
+    struct Columns<'g> {
+        number: Vec<i64>,
+        series: Vec<i64>,
+        unit: Vec<&'g str>,
+        notation: Vec<Option<&'static str>>,
+        mic: Vec<Option<&'g str>>,
     }
-    let mut series = Vec::new();
-    let mut from = Vec::new();
-    let mut to = Vec::new();
-    let mut units = Vec::new();
-    let mut notations = Vec::new();
-    let mut mics = Vec::new();
-    for ((day, id), group, _) in probes {
+    let mut days: BTreeMap<UtcNanos, Columns<'_>> = BTreeMap::new();
+    for (number, ((day, id), group, _)) in (1_i64..).zip(probes) {
         let (unit, notation, mic) = group.probe();
-        series.push(id.get());
-        from.push(stored_time(*day)?);
-        to.push(stored_time(UtcNanos::from_nanos(plus(*day, DAY_NS)?))?);
-        units.push(unit);
-        notations.push(notation);
-        mics.push(mic);
+        let c = days.entry(*day).or_default();
+        c.number.push(number);
+        c.series.push(id.get());
+        c.unit.push(unit);
+        c.notation.push(notation);
+        c.mic.push(mic);
     }
-    let found = tx.query(
-        "SELECT k.n FROM unnest($1::bigint[], $2::timestamptz[], $3::timestamptz[], $4::text[], $5::text[],
-                                    $6::text[])
-                 WITH ORDINALITY AS k(series, from_at, to_at, unit, notation, mic, n)
+    let mut found: BTreeSet<i64> = BTreeSet::new();
+    for (day, c) in days {
+        let end = UtcNanos::from_nanos(plus(day, DAY_NS)?);
+        let rows = tx.query(
+            "SELECT k.n FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[], $5::text[])
+                     AS k(n, series, unit, notation, mic)
               WHERE EXISTS (
                   SELECT 1 FROM serving_v2.trade_minute m
-                   WHERE m.series_id = k.series AND m.minute >= k.from_at AND m.minute < k.to_at
+                   WHERE m.series_id = k.series AND m.series_id = ANY($2)
+                     AND m.minute >= $6 AND m.minute < $7
                      AND m.unit = k.unit AND m.notation IS NOT DISTINCT FROM k.notation::market.notation
                      AND (k.mic IS NULL OR m.execution_mic = k.mic))",
-        &[&series, &from, &to, &units, &notations, &mics],
-    )?;
-    let found: BTreeSet<i64> = found.iter().map(|row| row.try_get(0)).collect::<Result<_, _>>()?;
+            &[
+                &c.number,
+                &c.series,
+                &c.unit,
+                &c.notation,
+                &c.mic,
+                &stored_time(day)?,
+                &stored_time(end)?,
+            ],
+        )?;
+        for row in &rows {
+            found.insert(row.try_get(0)?);
+        }
+    }
     Ok((1_i64..).take(probes.len()).map(|n| found.contains(&n)).collect())
 }
 
