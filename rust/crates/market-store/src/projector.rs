@@ -31,7 +31,9 @@
 //! **Work per batch.** Each step is a few set-based statements over all the keys the batch
 //! touches (one read, one delete per UTC day changed, one insert), never a statement per key, and
 //! nothing reads a whole day: minute rows are recomputed whole from their events, and day rows change by what
-//! their minute rows lost and gained (see `days`).
+//! their minute rows lost and gained (see `days`). Reports projected before are read by their
+//! lifecycle rows, one statement per UTC day they are kept on with that day's times, series and
+//! file versions as values, so the work does not grow with the days kept.
 //!
 //! **Determinism.** Each changed minute row is recomputed whole from the events of batches up to
 //! the one projected (never `batch_id > Q + 1`, even when the writer has committed more), and
@@ -410,6 +412,81 @@ fn stored_time(at: UtcNanos) -> Result<SystemTime, ProjectError> {
         UNIX_EPOCH.checked_sub(span)
     }
     .ok_or_else(|| ProjectError::Stored("time".to_owned()))
+}
+
+/// Where the event row of a trade report is kept: the UTC day of its chunk, and whether among
+/// the late events or the trade reports.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Kept {
+    day: UtcNanos,
+    late: bool,
+}
+
+impl Kept {
+    /// The event rows `t` of the keys `k` that [`EventRows::query`] passes as `$1` to `$10`. The
+    /// times, series and file versions are also given as values beside the join, so that
+    /// TimescaleDB plans only that day's chunk and decompresses only the segments they can be in:
+    /// a join alone reads every event of every day kept.
+    fn event_rows(self) -> String {
+        let (table, stream) = if self.late {
+            ("market.late_events", "AND t.stream = 'trade'")
+        } else {
+            ("market.trade_reports", "")
+        };
+        format!(
+            "unnest($1::text[], $2::timestamptz[], $3::bigint[], $4::bigint[], $5::text[])
+                 AS k(feed_id, chunk_time, file_version_id, line, status)
+               JOIN {table} t ON t.feed_id = k.feed_id AND t.chunk_time = k.chunk_time
+                AND t.file_version_id = k.file_version_id AND t.line = k.line {stream}
+                AND t.chunk_time BETWEEN $6 AND $7 AND t.series_id = ANY($8::bigint[])
+                AND t.file_version_id BETWEEN $9 AND $10"
+        )
+    }
+}
+
+/// The keys and statuses of reports kept in one place.
+#[derive(Default)]
+struct EventRows {
+    feed: Vec<String>,
+    at: Vec<SystemTime>,
+    version: Vec<i64>,
+    line: Vec<i64>,
+    status: Vec<String>,
+    series: BTreeSet<i64>,
+}
+
+impl EventRows {
+    /// Runs `sql` over [`Kept::event_rows`] of these keys; `more` are its parameters from `$11`.
+    fn query(
+        &self,
+        tx: &mut Transaction<'_>,
+        sql: &str,
+        more: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, ProjectError> {
+        let (Some(first), Some(last), Some(lowest), Some(highest)) = (
+            self.at.iter().min(),
+            self.at.iter().max(),
+            self.version.iter().min(),
+            self.version.iter().max(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let series: Vec<i64> = self.series.iter().copied().collect();
+        let keys: [&(dyn ToSql + Sync); 10] = [
+            &self.feed,
+            &self.at,
+            &self.version,
+            &self.line,
+            &self.status,
+            first,
+            last,
+            &series,
+            lowest,
+            highest,
+        ];
+        let params: Vec<&(dyn ToSql + Sync)> = keys.iter().chain(more).copied().collect();
+        Ok(tx.query(sql, &params)?)
+    }
 }
 
 /// The minute keys of one UTC day, and the first and last of those minutes as stored times.
@@ -887,6 +964,39 @@ impl<'a, 'c> Projection<'a, 'c> {
         self.decode_trades(&rows)
     }
 
+    /// The lifecycle rows `l` that `from` joins and `filter` keeps, by where their event rows are.
+    fn event_rows(
+        &mut self,
+        from: &str,
+        filter: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<BTreeMap<Kept, EventRows>, ProjectError> {
+        let rows = self.tx.query(
+            &format!(
+                "SELECT floor(extract(epoch FROM l.chunk_time) / 86400)::bigint * {DAY_NS}, l.late,
+                        l.feed_id::text, l.chunk_time, l.file_version_id, l.line::bigint, l.status::text,
+                        l.series_id
+                   FROM {from} WHERE {filter}"
+            ),
+            params,
+        )?;
+        let mut kept: BTreeMap<Kept, EventRows> = BTreeMap::new();
+        for row in &rows {
+            let place = Kept {
+                day: UtcNanos::from_nanos(row.try_get(0)?),
+                late: row.try_get(1)?,
+            };
+            let keys = kept.entry(place).or_default();
+            keys.feed.push(row.try_get(2)?);
+            keys.at.push(row.try_get(3)?);
+            keys.version.push(row.try_get(4)?);
+            keys.line.push(row.try_get(5)?);
+            keys.status.push(row.try_get(6)?);
+            keys.series.insert(row.try_get(7)?);
+        }
+        Ok(kept)
+    }
+
     /// Projected reports of the lifecycle rows `l` that `from` joins and `filter` keeps, with
     /// their status.
     fn projected_trades(
@@ -895,39 +1005,27 @@ impl<'a, 'c> Projection<'a, 'c> {
         filter: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<StoredTrade>, ProjectError> {
-        let join = "t.feed_id = l.feed_id AND t.chunk_time = l.chunk_time
-                    AND t.file_version_id = l.file_version_id AND t.line = l.line";
-        let sql = format!(
-            "SELECT {TRADE}, l.late, f.available_ns, l.status::text, {HEADER} FROM {from}
-               JOIN market.trade_reports t ON NOT l.late AND {join}
-               JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
-              WHERE {filter}
-             UNION ALL
-             SELECT {TRADE}, l.late, f.available_ns, l.status::text, {HEADER} FROM {from}
-               JOIN market.late_events t ON l.late AND t.stream = 'trade' AND {join}
-               JOIN ingestion.file_versions f ON f.file_version_id = l.file_version_id
-              WHERE {filter}"
-        );
-        let rows = self.tx.query(&sql, params)?;
-        if !self.evicted.is_empty() {
-            // A lifecycle row whose event row is gone: its day was evicted.
-            let gone = self.tx.query_one(
+        let mut trades = Vec::new();
+        for (place, keys) in self.event_rows(from, filter, params)? {
+            let found = keys.query(
+                self.tx,
                 &format!(
-                    "SELECT floor(extract(epoch FROM min(l.chunk_time)) / 86400)::bigint * {DAY_NS}
-                       FROM market.trade_lifecycle l
-                      WHERE ({filter})
-                        AND NOT EXISTS (SELECT 1 FROM market.trade_reports t WHERE NOT l.late AND {join})
-                        AND NOT EXISTS (SELECT 1 FROM market.late_events t
-                                         WHERE l.late AND t.stream = 'trade' AND {join})"
+                    "SELECT {TRADE}, {late}, f.available_ns, k.status, {HEADER} FROM {rows}
+                       JOIN ingestion.file_versions f ON f.file_version_id = k.file_version_id",
+                    late = place.late,
+                    rows = place.event_rows(),
                 ),
-                params,
+                &[],
             )?;
-            if let Some(day) = gone.try_get::<_, Option<i64>>(0)? {
-                return Err(ProjectError::Evicted(UtcNanos::from_nanos(day)));
+            // A lifecycle row whose event row is gone: its day was evicted.
+            if found.len() < keys.line.len() && !self.evicted.is_empty() {
+                return Err(ProjectError::Evicted(place.day));
             }
+            trades.extend(self.decode_trades(&found)?);
         }
-        self.decode_trades(&rows)
+        Ok(trades)
     }
+
     /// The batch's quotes, kept on time or late.
     fn batch_quotes(&mut self, first: i64, last: i64) -> Result<Vec<(SeriesId, QuoteEvent)>, ProjectError> {
         let (batch, received) = (self.batch.get(), self.received);
@@ -1468,7 +1566,8 @@ impl<'a, 'c> Projection<'a, 'c> {
     }
 
     /// The latest effective report of each series, by publication order, copied from its stored
-    /// row; a series without one has none. One statement each for all the series.
+    /// row; a series without one has none. One statement for all the series whose reports are
+    /// kept in one place.
     fn latest_trades(&mut self, series: BTreeSet<SeriesId>) -> Result<(), ProjectError> {
         if series.is_empty() {
             return Ok(());
@@ -1480,40 +1579,37 @@ impl<'a, 'c> Projection<'a, 'c> {
             "t.published_ns, t.executed_ns, t.execution_mic, t.lifecycle, t.transaction_id, t.flags,
                         t.price, t.price_unit, t.notation, t.missing_price, t.quantity, t.notional,
                         t.notional_currency";
-        let join = "t.feed_id = x.feed_id AND t.chunk_time = x.chunk_time
-                    AND t.file_version_id = x.file_version_id AND t.line = x.line";
-        self.tx.execute(
-            &format!(
-                "WITH latest AS (
-                     SELECT x.* FROM unnest($2::bigint[]) AS k(series)
-                      CROSS JOIN LATERAL (
-                          SELECT l.series_id, l.feed_id, l.chunk_time, l.file_version_id, l.line, l.late
-                            FROM market.trade_lifecycle l
-                           WHERE l.series_id = k.series AND l.status = 'effective'
-                           ORDER BY l.at_ns DESC, l.source_sequence DESC NULLS LAST, l.file_version_id DESC,
-                                    l.line DESC
-                           LIMIT 1) x),
-                 report AS (
-                     SELECT x.series_id, x.file_version_id, x.line, {reported}
-                       FROM latest x JOIN market.trade_reports t ON NOT x.late AND {join}
-                     UNION ALL
-                     SELECT x.series_id, x.file_version_id, x.line, {reported}
-                       FROM latest x JOIN market.late_events t ON x.late AND t.stream = 'trade' AND {join})
-                 INSERT INTO serving_v2.latest_trade
-                     (series_id, batch_id, file_version_id, line, status, {columns})
-                 SELECT series_id, $1::bigint, file_version_id, line, $3::text, {columns} FROM report
-                 ON CONFLICT (series_id) DO UPDATE SET
-                     (batch_id, file_version_id, line, status, {columns}) =
-                     (EXCLUDED.batch_id, EXCLUDED.file_version_id, EXCLUDED.line, EXCLUDED.status,
-                      EXCLUDED.published_ns, EXCLUDED.executed_ns, EXCLUDED.execution_mic, EXCLUDED.lifecycle,
-                      EXCLUDED.transaction_id, EXCLUDED.flags, EXCLUDED.price, EXCLUDED.price_unit,
-                      EXCLUDED.notation, EXCLUDED.missing_price, EXCLUDED.quantity, EXCLUDED.notional,
-                      EXCLUDED.notional_currency)
-                 WHERE (latest_trade.file_version_id, latest_trade.line)
-                       IS DISTINCT FROM (EXCLUDED.file_version_id, EXCLUDED.line)"
-            ),
-            &[&self.batch.get(), &ids, &TradeStatus::Effective.code()],
+        let latest = self.event_rows(
+            "unnest($1::bigint[]) AS k(series) CROSS JOIN LATERAL (
+                 SELECT * FROM market.trade_lifecycle
+                  WHERE series_id = k.series AND status = 'effective'
+                  ORDER BY at_ns DESC, source_sequence DESC NULLS LAST, file_version_id DESC, line DESC
+                  LIMIT 1) l",
+            "true",
+            &[&ids],
         )?;
+        for (place, keys) in latest {
+            keys.query(
+                self.tx,
+                &format!(
+                    "INSERT INTO serving_v2.latest_trade
+                         (series_id, batch_id, file_version_id, line, status, {columns})
+                     SELECT t.series_id, $11::bigint, t.file_version_id, t.line, k.status, {reported}
+                       FROM {}
+                     ON CONFLICT (series_id) DO UPDATE SET
+                         (batch_id, file_version_id, line, status, {columns}) =
+                         (EXCLUDED.batch_id, EXCLUDED.file_version_id, EXCLUDED.line, EXCLUDED.status,
+                          EXCLUDED.published_ns, EXCLUDED.executed_ns, EXCLUDED.execution_mic,
+                          EXCLUDED.lifecycle, EXCLUDED.transaction_id, EXCLUDED.flags, EXCLUDED.price,
+                          EXCLUDED.price_unit, EXCLUDED.notation, EXCLUDED.missing_price, EXCLUDED.quantity,
+                          EXCLUDED.notional, EXCLUDED.notional_currency)
+                     WHERE (latest_trade.file_version_id, latest_trade.line)
+                           IS DISTINCT FROM (EXCLUDED.file_version_id, EXCLUDED.line)",
+                    place.event_rows()
+                ),
+                &[&self.batch.get()],
+            )?;
+        }
         self.tx.execute(
             "DELETE FROM serving_v2.latest_trade d
               WHERE d.series_id = ANY($1::bigint[])

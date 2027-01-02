@@ -1344,6 +1344,83 @@ fn compressed_days_are_left_alone_and_take_a_late_row() -> Result {
     replay_matches(&mut admin, &mut writer, 4)
 }
 
+/// Locks the trade report chunk that holds `at` (seconds after T0) against every reader, until
+/// `tx` ends.
+fn lock_trade_chunk(tx: &mut postgres::Transaction<'_>, at: i64) -> Result {
+    let chunk: String = tx
+        .query_one(
+            "SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks
+              WHERE hypertable_schema = 'market' AND hypertable_name = 'trade_reports'
+                AND to_timestamp($1::double precision) >= range_start
+                AND to_timestamp($1::double precision) < range_end",
+            &[&((T0 / SECOND + at) as f64)],
+        )?
+        .try_get(0)?;
+    tx.batch_execute(&format!("LOCK TABLE {chunk} IN ACCESS EXCLUSIVE MODE"))?;
+    Ok(())
+}
+
+/// A batch reads the trade reports of the days its own reports, their chains and its series'
+/// latest trades are on, and of no other day kept: with the other days' chunks locked, it is
+/// applied without waiting. Otherwise each batch would read every day kept, and take longer each
+/// day until it ran into the statement timeout.
+#[test]
+fn a_batch_reads_only_the_days_of_its_reports() -> Result {
+    let _serial = serial();
+    let Some(scratch) = Scratch::create(DATABASE)? else {
+        return Ok(());
+    };
+    let (mut admin, mut writer) = (scratch.admin()?, scratch.writer()?);
+    const DAY: i64 = 86_400;
+    let new = |line, id, at| report(line, Some(id), Lifecycle::New, (at, at + 1), "10", "100");
+    let batches = [
+        ("day-1", vec![new(1, "T1", 5), new(2, "T2", 90)]),
+        ("day-2", vec![new(1, "T3", DAY + 5)]),
+        ("day-3", vec![new(1, "T4", 2 * DAY + 5)]),
+        (
+            "day-3-cancels-day-1",
+            vec![
+                report(1, Some("T1"), Lifecycle::Cancel, (5, 2 * DAY + 60), "10", "100"),
+                new(2, "T5", 2 * DAY + 61),
+            ],
+        ),
+    ];
+    let mut versions = Vec::new();
+    for (name, reports) in &batches {
+        let version = version(&mut writer, name)?;
+        let events: Vec<_> = reports.iter().map(|r| trade(version.id, r)).collect();
+        commit(&mut writer, &version, &events)?;
+        versions.push(version);
+    }
+    for _ in 0..2 {
+        projector::project_next(&mut writer)?;
+    }
+    writer.batch_execute("SET lock_timeout = '2s'")?;
+    for (batch, locked) in [(3, &[0, DAY][..]), (4, &[DAY])] {
+        let mut tx = admin.transaction()?;
+        for &day in locked {
+            lock_trade_chunk(&mut tx, day + 5)?;
+        }
+        assert_eq!(
+            projector::project_next(&mut writer)?,
+            Step::Projected(revision(batch, 0))
+        );
+        tx.rollback()?;
+    }
+    let (first, last) = (versions.first().unwrap(), versions.last().unwrap());
+    assert_eq!(statuses(&mut admin, first)?, ["cancelled", "effective"]);
+    assert_eq!(statuses(&mut admin, last)?, ["cancellation", "effective"]);
+    check(
+        &mut admin,
+        &format!(
+            "SELECT count(*) = 1 AND bool_and(transaction_id = 'T5' AND batch_id = 4 AND file_version_id = {})
+               FROM serving_v2.latest_trade",
+            last.id.get()
+        ),
+    )?;
+    replay_matches(&mut admin, &mut writer, 4)
+}
+
 /// A report without a price, with a reason and then without one, can be a series' latest trade:
 /// it keeps its currency and notation there as in the events.
 fn unpriced_latest_trades(admin: &mut Client, writer: &mut Client) -> Result {

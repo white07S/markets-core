@@ -6,6 +6,12 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+- The projector's work for a batch no longer grows with the days kept. It read the trade reports
+  projected before, and each series' latest trade, by a join that reached every day of
+  `market.trade_reports`; with ten days kept, one file of 40,000 reports ran into the statement
+  timeout on every retry, and the projector stopped there. It now reads the lifecycle rows first,
+  then their reports one UTC day at a time, naming that day's times, series and file versions.
+
 ## [0.6.1] - 2027-01-01
 
 - `markets-fundamentals load --refresh-days` also takes the companies so far only loaded with
