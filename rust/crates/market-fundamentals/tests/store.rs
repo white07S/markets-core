@@ -291,7 +291,8 @@ fn figures_per_share_carry_the_factor_of_later_splits() {
     );
     // How a figure was had is one of four ways.
     let mut derive = |how: &str| {
-        let sql = format!("UPDATE fundamentals.period_value SET derivation = '{how}' WHERE metric = 'eps_diluted'");
+        let sql =
+            format!("UPDATE fundamentals.period_value SET derivation = '{how}' WHERE metric = 'eps_diluted'");
         client.execute(&sql, &[]).is_ok()
     };
     assert!(derive("released") && derive("estimated"));

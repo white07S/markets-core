@@ -6,6 +6,8 @@ no stable API: a minor version may change any public item, and the entry says ho
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
 - Fourth quarters have earnings per share. `markets-fundamentals load` reads them from the earnings
   release where no report states them, and estimates them from the year where no release can be
   read and the arithmetic agrees; `fundamentals.period_value.derivation` says which (`released`,
@@ -13,6 +15,8 @@ no stable API: a minor version may change any public item, and the entry says ho
   filed figure that cannot be right (in the wrong unit, or another quarter's) gives way to the
   release's. Run `markets-fundamentals migrate` first. The next `load` fetches the releases, once,
   from www.sec.gov: allow two hours for a whole market.
+- A single annual average restated by a few per cent no longer puts a company's annual reports on
+  another share basis than its quarterly ones (`share_factor`, of about 90 in 5,400 companies).
 
 ## [0.7.0] - 2027-01-02
 

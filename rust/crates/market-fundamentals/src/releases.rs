@@ -546,10 +546,13 @@ pub fn fill(accounts: &mut Accounts<'_>, documents: &BTreeMap<Rank, Vec<Vec<Row>
                     continue;
                 }
                 let stated = reading.and_then(|(rank, number)| {
-                    // The release is on the share basis of the annual report after it.
+                    // The release is on the share basis of the annual report after it. It stands for
+                    // the year as last restated, too, unless a restatement changed the year and
+                    // leaves no room for it.
                     let factor = first.get(&(earnings, year, 0))?.share_factor?;
-                    let on_basis = number.value * whole.share_factor? / factor;
-                    now.fits(on_basis).then_some(())?;
+                    let times = whole.share_factor? / factor;
+                    let unchanged = (then.year.value * times - now.year.value).abs() <= 0.0051;
+                    (unchanged || now.fits(number.value * times)).then_some(())?;
                     let value = decimal(number.value, number.decimals)?;
                     Some((value, rank, Some(factor), Derivation::Released))
                 });

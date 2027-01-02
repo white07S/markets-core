@@ -12,7 +12,7 @@
 //!   states as a split, or two counts that changed by one simple ratio.
 //! - **Lanes.** A first quarter is repeated by the next year's first quarter only, so filings
 //!   link up in lanes, and nothing says how the lanes compare. They are joined where that leaves the
-//!   fewest changes of basis from one filing to the next.
+//!   fewest changes of basis from one filing to the next, and a link that only adds to them is none.
 #![expect(
     clippy::float_arithmetic,
     reason = "ratios of rounded share counts are estimates, read as the split they are near to"
@@ -107,25 +107,28 @@ pub fn factors(statements: &Statements, ratios: &[(Rank, f64)]) -> BTreeMap<Rank
             link.earlier,
         )
     });
-    let mut lanes = Lanes(
-        filings
-            .into_iter()
-            .map(|rank| {
-                (
-                    rank,
-                    Place {
-                        lane: rank,
-                        level: 1.0,
-                    },
-                )
-            })
-            .collect(),
-    );
-    for link in links {
-        lanes.join(link.earlier, link.later, link.ratio);
-    }
-    while let Some((a, b)) = lanes.bridge() {
-        lanes.join(a, b, 1.0);
+    let mut lanes = Lanes::joined(&filings, &links);
+    // A link that is wrong (a count restated for another reason, or not restated) puts its lane on
+    // another basis than its neighbours, back and forth with every filing. One without which the
+    // filings change basis at least three times less is taken out. Without a true one they change as
+    // often, once less where nothing else shows the split, or twice less where it is of a single
+    // filing that stands on an older basis, as an amended report can.
+    loop {
+        let most = lanes.changes().checked_sub(3);
+        let without = (0..links.len()).filter_map(|at| {
+            let (before, after) = links.split_at_checked(at)?;
+            let lanes = Lanes::joined(&filings, before.iter().chain(after.iter().skip(1)));
+            Some((lanes.changes(), at, lanes))
+        });
+        let best = match most {
+            Some(most) => without
+                .filter(|(changes, ..)| *changes <= most)
+                .min_by_key(|(n, at, _)| (*n, *at)),
+            None => None,
+        };
+        let Some((_, at, mended)) = best else { break };
+        links.remove(at);
+        lanes = mended;
     }
     let newest = lanes.0.values().next_back().map_or(1.0, |place| place.level);
     lanes
@@ -267,6 +270,35 @@ struct Place {
 struct Lanes(BTreeMap<Rank, Place>);
 
 impl Lanes {
+    /// The filings on one basis as far as `links` say, and their lanes joined where that leaves the
+    /// fewest changes.
+    fn joined<'a>(filings: &BTreeSet<Rank>, links: impl IntoIterator<Item = &'a Link>) -> Self {
+        let alone = |&rank: &Rank| {
+            (
+                rank,
+                Place {
+                    lane: rank,
+                    level: 1.0,
+                },
+            )
+        };
+        let mut lanes = Self(filings.iter().map(alone).collect());
+        for link in links {
+            lanes.join(link.earlier, link.later, link.ratio);
+        }
+        while let Some((a, b)) = lanes.bridge() {
+            lanes.join(a, b, 1.0);
+        }
+        lanes
+    }
+
+    /// How often the basis changes from one filing to the next.
+    fn changes(&self) -> usize {
+        let next = self.0.values().skip(1);
+        let pairs = self.0.values().zip(next);
+        pairs.filter(|(a, b)| !near(a.level, b.level, SAME)).count()
+    }
+
     /// Joins the lanes of two filings so that `b` is `ratio` times the basis of `a`.
     fn join(&mut self, a: Rank, b: Rank, ratio: f64) {
         let (Some(&to), Some(&from)) = (self.0.get(&a), self.0.get(&b)) else {

@@ -121,6 +121,31 @@ fn a_ratio_is_read_within_the_rounding_of_the_counts() {
     assert_eq!(company.factors(&[]), [1.05, 1.0]);
 }
 
+/// A year's average restated by a twentieth, and earnings with it, for another reason than a stock
+/// dividend: every annual report before or since would be on another basis than the quarters around it.
+#[test]
+fn a_restated_year_among_unchanged_quarters_is_no_split() {
+    let mut company = Company::default();
+    let filings = [2020, 2021, 2022, 2023, 2024, 2025]
+        .into_iter()
+        .flat_map(|year: i16| [1, 2, 3, 0].map(|quarter| (year, quarter)));
+    for (rank, (year, quarter)) in filings.enumerate() {
+        let before = if (year, quarter) == (2023, 0) {
+            (105.0, 2.0)
+        } else {
+            (100.0, 2.10)
+        };
+        company.states(rank, year, quarter, 100.0, Some(2.10)).states(
+            rank,
+            year.saturating_sub(1),
+            quarter,
+            before.0,
+            Some(before.1),
+        );
+    }
+    assert!(company.factors(&[]).into_iter().all(|factor| factor == 1.0));
+}
+
 /// An amended report repeats its figures as they were, after the split was already shown.
 #[test]
 fn a_filing_on_the_old_basis_after_the_split_is_on_the_old_basis() {

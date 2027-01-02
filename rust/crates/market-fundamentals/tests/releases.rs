@@ -213,7 +213,8 @@ fn company(more: &str) -> (String, sec::Submissions) {
     };
     let facts = format!(
         r#"{{"facts":{{"us-gaap":{{
-            "NetIncomeLoss":{{"label":null,"units":{{"USD":[{},{{"start":"2024-01-01","end":"2024-09-30","val":105,"accn":"0099990001-24-000003","form":"10-Q","filed":"2024-11-02"}}]}}}},
+            "NetIncomeLoss":{{"label":null,"units":{{"USD":[{},{{"start":"2024-01-01","end":"2024-09-30","val":105,"accn":"0099990001-24-000003","form":"10-Q","filed":"2024-11-02"}},
+                {{"start":"2023-01-01","end":"2023-12-31","val":120,"accn":"0099990001-24-000005","form":"10-K","filed":"2025-02-20"}}]}}}},
             "WeightedAverageNumberOfDilutedSharesOutstanding":{{"label":null,"units":{{"shares":[{}]}}}},
             "EarningsPerShareDiluted":{{"label":null,"units":{{"USD/shares":[{}{more}]}}}}}}}}}}"#,
         facts(&|income, _| income.to_string()),
@@ -265,6 +266,18 @@ fn a_quarter_no_report_states_is_read_else_estimated() {
             ]
         );
     }
+}
+
+/// The quarters were restated since, so that the year less them is far from the fourth: its place,
+/// with the years before and after where they belong, says so all the same.
+#[test]
+fn a_figure_proven_by_its_place_is_taken_far_from_the_sums() {
+    let before = r#",{"start":"2023-01-01","end":"2023-12-31","val":1.20,"accn":"0099990001-24-000005","form":"10-K","filed":"2025-02-20"}"#;
+    let release = html(&[&["Diluted", "0.37", "0.41", "1.50", "1.20"]]);
+    assert_eq!(
+        fourth(before, Some(&release)),
+        vec![("0.37".to_owned(), Derivation::Released); 2]
+    );
 }
 
 #[test]
